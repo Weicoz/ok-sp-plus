@@ -325,11 +325,10 @@ class Capture:
     preferred='WGC'
     backends=(('WGC',WindowsGraphicsCaptureMethod),('WGC HDR',WindowsGraphicsCaptureHDRMethod),
               ('窗口 RenderFull',WindowGDI))
-    PROBE_TIMEOUT=1.
+    PROBE_TIMEOUT=1.5
     PROBE_RETRY_TIMEOUT=.5
     PROBE_DELAYS=(.12,.5)
     RETRY_BACKENDS=('WGC','WGC HDR')
-    FALLBACK_RETRY_SECONDS=8.
     def __init__(self, validator=None, health=None):
         self.validator=validator
         self.health=health or CAPTURE_HEALTH
@@ -362,8 +361,9 @@ class Capture:
         # retiring the backend. The delays also cover ok-script's 0.5 s native
         # GPU retry window, so a short hiccup does not switch capture backends.
         frame=self.cam.get_frame_for_probe(self.PROBE_TIMEOUT)
-        # Once a session has produced a frame, the waiting_for_frame path below
-        # already preserves it across one slow empty frame without blocking.
+        # Once a session has produced a frame, the upstream waiting_for_frame
+        # path already allows one more 1.5 s probe on the same session, keeping
+        # the upstream 3.0 s empty-frame tolerance window.
         if name not in self.RETRY_BACKENDS or self.prev is not None:return frame
         for attempt,delay in enumerate(self.PROBE_DELAYS,1):
             if frame is not None:return frame
@@ -458,20 +458,11 @@ class Capture:
             self.sig = sig
             self.method=name
             self.health.opened(name)
-            # Probe the preferred backend periodically even while a fallback
-            # serves frames, so capture returns to WGC after a transient fault.
-            now=time.monotonic()
-            if name==self.preference:
-                self.retry_after=now+45
-            elif self.preference:
-                self.retry_after=max(now+self.FALLBACK_RETRY_SECONDS,
-                                     self.backoff.get(self.preference,0))
-            else:
-                # A one-off WGC drop during a loading screen can leave the
-                # fallback HDR image too dim for the next menu. Retry the
-                # preferred capture early, backing off on repeated failures.
-                tries=self.failures.get(self.requested,0)
-                self.retry_after=now+(min(45,4*2**min(tries-1,4)) if tries else 45)
+            # A one-off WGC drop during a loading screen can leave the
+            # fallback HDR image too dim for the next menu. Retry the
+            # preferred capture early, backing off on repeated failures.
+            tries=self.failures.get(self.requested,0)
+            self.retry_after=time.monotonic()+(min(45,4*2**min(tries-1,4)) if tries else 45)
 
 if __name__ == "__main__":
     cam = Capture()

@@ -524,12 +524,24 @@ class CaptureRecovery(unittest.TestCase):
         out=cam.grab(1)
         np.testing.assert_array_equal(out,self.frame)
         self.assertEqual(wgc.created[0].calls,3)
-        self.assertEqual(wgc.created[0].timeouts,[1.,.5,.5])
+        self.assertEqual(wgc.created[0].timeouts,[1.5,.5,.5])
         self.assertEqual(cam.method,'WGC')
         self.assertEqual(cam.failures,{})
         self.assertEqual(cam.health.snapshot(now=100.)['probe_retries'],{'WGC':2})
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list],[.12,.5])
         self.assertFalse(cam.degraded)
+
+    def test_established_session_keeps_upstream_three_second_tolerance(self):
+        wgc=fake_backend([[self.frame]])
+        cam=Capture(validator=lambda h:True,health=CaptureHealth())
+        cam.backends=(('WGC',wgc),)
+        np.testing.assert_array_equal(cam.grab(1),self.frame)
+        with self.assertRaises(StaleFrame):cam.grab(1)
+        with self.assertRaises(CaptureUnavailable):cam.grab(1)
+        self.assertEqual(wgc.created[0].calls,3)
+        self.assertEqual(wgc.created[0].timeouts,[1.5,1.5,1.5])
+        self.assertEqual(sum(wgc.created[0].timeouts[1:]),3.)
+        self.sleep.assert_not_called()
 
     def test_render_full_probe_is_not_retried(self):
         gdi=fake_backend([[None]*5])
@@ -537,7 +549,7 @@ class CaptureRecovery(unittest.TestCase):
         cam.backends=(('窗口 RenderFull',gdi),)
         with self.assertRaises(CaptureUnavailable):cam.grab(1)
         self.assertEqual(gdi.created[0].calls,1)
-        self.assertEqual(gdi.created[0].timeouts,[1.])
+        self.assertEqual(gdi.created[0].timeouts,[1.5])
         self.assertEqual(cam.health.snapshot(now=100.)['probe_retries'],{})
         self.sleep.assert_not_called()
 
@@ -550,6 +562,7 @@ class CaptureRecovery(unittest.TestCase):
         np.testing.assert_array_equal(cam.grab(1),self.frame)
         self.assertEqual(cam.method,'WGC HDR')
         self.assertEqual(wgc.created[0].calls,3)  # bounded retries only
+        self.assertEqual(cam.retry_after,104.)  # upstream early retry after 1 failure
         health=cam.health.snapshot(now=100.)
         self.assertEqual((health['fallbacks'],health['recoveries']),(1,0))
         self.assertEqual(health['probe_retries'],{'WGC':2})
@@ -579,7 +592,7 @@ class CaptureRecovery(unittest.TestCase):
         np.testing.assert_array_equal(cam.grab(1),frames[0])
         self.assertEqual(cam.method,'WGC HDR')
         self.assertEqual(cam.backoff['WGC'],132.)
-        self.assertEqual(cam.retry_after,132.)
+        self.assertEqual(cam.retry_after,145.)  # early retry, backed off and capped at 45 s
         # 8 s/12 s markers are inside the preferred backend backoff window.
         for now in (108.5,120.):
             self.clock[0]=now
@@ -587,7 +600,7 @@ class CaptureRecovery(unittest.TestCase):
             self.assertEqual(cam.method,'WGC HDR')
             self.assertEqual(len(hdr.created),1)
             self.assertFalse(hdr.created[0].closed)
-        self.clock[0]=133.
+        self.clock[0]=146.
         np.testing.assert_array_equal(cam.grab(1),self.frame)
         self.assertEqual(cam.method,'WGC')
         self.assertTrue(hdr.created[0].closed)

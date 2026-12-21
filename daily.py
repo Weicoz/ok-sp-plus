@@ -1722,6 +1722,8 @@ class Route:
                             raise
                         roam.checkpoint(self,step)
                         self.book.completed_steps.add(step)
+                    elif step not in self.book.completed_steps:
+                        self.book.reward(label,'skipped','跨运行检查点已完成')
             return f'日常结束 · 共领奖 {self.free} 次 · '+self.book.summary()
         finally:
             self.attack.release()

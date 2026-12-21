@@ -165,6 +165,9 @@ class DailyAccounts(TestCase):
         resumed.battle_pass.assert_called_once_with()
         resumed.stages.assert_called_once_with()
         self.assertTrue(self.ledger.completed('stages'))
+        self.assertEqual(resumed.book.rewards['城中漫游'],
+                         {'status':'skipped','detail':'跨运行检查点已完成'})
+        self.assertIn('城中漫游=跳过(跨运行检查点已完成)',resumed.book.summary())
 
     def test_no_stage_skip_if_spending_enabled_or_initial_page_not_world(self):
         self.ledger.checkpoint('estate')
