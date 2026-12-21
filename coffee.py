@@ -32,13 +32,17 @@ def stop_requested(stop):
     return stop.is_set()
 
 
+TASK_RETRY_DELAY=1.0
+
+
 class Bridge:
-    def __init__(self,h,config,stop,background,preview,cursor_sync=True):
+    def __init__(self,h,config,stop,background,preview,cursor_sync=True,*,mouse_guard=False):
         self.h=h
         self.config=config
         self.stop=stop
         self.background=background
         self.cursor_sync=cursor_sync
+        self.mouse_guard=mouse_guard
         self.cam=Capture()
         self.preview=preview
         self.next_preview=0
@@ -51,6 +55,7 @@ class Bridge:
         self.payment_check=None
         self.unpaid_vine=False
         self.vine_report=None
+        self.vine_reader=None
         self.bg_clicked=False
         self.coffee_click=False
         self.coffee_panel=False
@@ -142,7 +147,7 @@ class Bridge:
             raise ValueError('未知交互')
         self._input(move)
 
-    def _entry_ready(self,pixel,entry_check,end,*,sample=.18):
+    def _entry_ready(self,pixel,entry_check,end,*,sample=.18,protected=False):
         """Wait for idle before a refused coffee click, never repeat a sent press here."""
         height,width=physical_shape(self.dims)
         point=client_point(self.dims,pixel)
@@ -151,11 +156,14 @@ class Bridge:
         notice_at=probe_at+4
         while time.monotonic()<end:
             bg=self.check()
-            old=w.GetCursorPos()
+            # With protection, movement alone cannot displace a verified click.
+            # Still wait out any held button or key, including a drag.
+            require_still=not (bg and protected)
+            old=w.GetCursorPos() if require_still else None
             if self.stop.wait(sample):raise core.AbortRequested('事务已停止')
             if w.GetClientRect(self.h)!=(0,0,width,height):
                 raise core.AbortRequested('游戏窗口尺寸变化，已停止事务')
-            if (self.check()!=bg or old!=w.GetCursorPos()
+            if (self.check()!=bg or (require_still and old!=w.GetCursorPos())
                     or any(down(k) for k in (1,2,4,5,6,9,17,18,VIRTUAL['Space'],VIRTUAL['F'],91,92))
                     or (not bg and w.WindowFromPoint(w.ClientToScreen(self.h,point))!=self.h)):
                 previous=None
@@ -177,20 +185,20 @@ class Bridge:
             except (StaleFrame,CaptureUnavailable):
                 previous=None
                 continue
-            if self.check()!=bg or old!=w.GetCursorPos():
+            if self.check()!=bg or (require_still and old!=w.GetCursorPos()):
                 previous=None
                 continue
             if time.monotonic()>=end:break
             if previous==(bg,old):return bg
             previous=(bg,old)
-        raise CoffeeInputBusy('咖啡点击位置仍被遮挡或输入忙，未点击')
+        raise CoffeeInputBusy('点击位置仍被遮挡或输入忙，未点击')
 
     def _input(self,move,pixel=(),*,retry_check=None,entry_check=None):
         bg=self.check()
-        # Only one verified entry or ingredient retry may borrow the cursor.
-        # A later input, especially a reward action, never inherits permission.
+        # The predicate authorizes this one gesture and never a subsequent one.
         coffee_retry=self.coffee_click and move=='click' and retry_check is not None
-        entry=self.coffee_click and move=='click' and entry_check is not None
+        vine=self.vine_report is not None
+        entry=(self.coffee_click or vine) and move=='click' and entry_check is not None
         recoveries=0
         interrupted_moves=0
         recovery_end=None
@@ -199,7 +207,6 @@ class Bridge:
         # Always compare to the frame that authorized the action. A fresh
         # capture updates last_frame, including while waiting for mouse idle.
         before=self.last_frame
-        vine=self.vine_report is not None
         coffee=self.coffee_click and not vine
         issue=''
         skip_retry=False
@@ -209,6 +216,10 @@ class Bridge:
             else:core.log.info(text.replace('识别复核','点击复核'))
         def refreshed(switched=False):
             nonlocal issue,skip_retry,recovering
+            if entry and not switched and bg and (self.cursor_sync or vine):
+                try:skip_retry=not entry_check()
+                except (StaleFrame,CaptureUnavailable):skip_retry=True
+                return not skip_retry
             if coffee_retry:
                 # User activity may have delayed us while the first click took effect.
                 try:skip_retry=not retry_check()
@@ -255,7 +266,7 @@ class Bridge:
                     issue,retry=delayed_click_check(a,b,pixel)
                 else:
                     g=cv2.cvtColor(b,cv2.COLOR_BGR2GRAY)
-                    ok=world(g) if move=='menu' else marker(g)==('close' if move=='F' else 'near')
+                    ok=world(g) if move=='menu' else marker(g,self.vine_reader)==('close' if move=='F' else 'near')
                     issue,retry=('' if ok else '牌桌入口状态变化'),True
                 if not issue:
                     if not (recovering or switched):return True
@@ -273,7 +284,10 @@ class Bridge:
                   allow_covered_input=(self.background and self.cursor_sync and self.payment_check is None
                                        and (coffee or (vine and self.unpaid_vine))),
                   refresh=refreshed,coffee_retry=coffee_retry,
-                  coffee_click=self.coffee_click,card_retry=bool(self.card_retry),vine_entry=move=='menu')
+                  mouse_guard=self.mouse_guard and (coffee or vine) and move=='click',
+                  coffee_click=self.coffee_click,coffee_entry=entry and coffee,
+                  vine_button=vine and move=='click' and (entry or self.mouse_guard),
+                  card_retry=bool(self.card_retry),vine_entry=move=='menu')
         switching=(vine or coffee) and self.last_background is not None and self.last_background!=bg
         notified=False
         while True:
@@ -325,7 +339,8 @@ class Bridge:
                         issue='点击持续被打断，未按下鼠标'
                         break
                     recoveries+=1
-                bg=self._entry_ready(pixel,entry_check,recovery_end,sample=sample)
+                bg=self._entry_ready(pixel,entry_check,recovery_end,sample=sample,
+                                     protected=opts['mouse_guard'] and opts['cursor_sync'])
                 if bg is None:return False
                 continue
             if vine and not bg and not current and not attempt.switched and not attempt.pressed:
@@ -359,7 +374,7 @@ class Bridge:
             # while we were waiting to click. Only the Vine state loop knows
             # how to verify and continue from that page, and this attempt did
             # not press, so let it re-read instead of ending the task.
-            raise ResumablePageChange(detail)
+            raise ResumablePageChange(issue+'，已取消旧页面点击')
         raise core.AbortRequested(detail,final=False)
 
     def key_down(self,key):
@@ -408,15 +423,17 @@ class Coffee(QObject):
     preview=Signal(object)
     def __init__(self):
         super().__init__()
+        self.name = '咖啡工坊'
         self.stop=threading.Event()
         self.thread=None
+        self.ledger=None
 
-    def start(self,background,plan=None,cursor_sync=True):
+    def start(self,background,plan=None,cursor_sync=True,*,mouse_guard=True):
         self.stop.clear()
-        self.thread=threading.Thread(target=self.run,args=(background,plan,cursor_sync),name='Coffee',daemon=True)
+        self.thread=threading.Thread(target=self.run,args=(background,plan,cursor_sync,mouse_guard),name='Coffee',daemon=True)
         self.thread.start()
 
-    def run(self,background,plan=None,cursor_sync=True):
+    def run(self,background,plan=None,cursor_sync=True,mouse_guard=True):
         pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
         handler=CoffeeLog(self.event.emit)
         old=core.log.level
@@ -428,6 +445,7 @@ class Coffee(QObject):
         core.log.setLevel(logging.INFO)
         message='事务已停止'
         try:
+            ledger=self.ledger
             vine_state={}
             def attempt():
                 h=locate()
@@ -442,20 +460,24 @@ class Coffee(QObject):
                 cfg=core.load_config(CONFIG)
                 # Coffee follows the global setting. Vine has its own cursor flag.
                 sync=plan.cursor_sync if isinstance(plan,VinePlan) else cursor_sync
-                bridge=Bridge(h,cfg,self.stop,background,self.preview.emit,cursor_sync=sync)
+                bridge=Bridge(h,cfg,self.stop,background,self.preview.emit,cursor_sync=sync,mouse_guard=mouse_guard)
                 v=None
                 try:
                     if isinstance(plan,VinePlan):
-                        v=Vine(bridge,self.event.emit,plan,Vision())
+                        bridge.vine_reader=Vision()
+                        v=Vine(bridge,self.event.emit,plan,bridge.vine_reader)
+                        v.ledger=ledger
                         if vine_state:
                             for key,value in vine_state.items():setattr(v,key,value)
                             v.resume_keep=bool(vine_state.get('round'))
                         return v.run()
                     # Only the coffee paths use the slower click cadence.
                     bridge.coffee_click=True
-                    bot=CafeBot(cfg,retry_cursor=plan.retry_cursor if plan and not plan.exact_ten else None)
+                    bot=CafeBot(cfg,retry_cursor=plan.retry_cursor if plan and not plan.daily_activity else None)
                     bot.screen=bot.input=bridge
-                    return Affairs(bridge,bot,self.event.emit,plan,Vision()).run()
+                    task=Affairs(bridge,bot,self.event.emit,plan,Vision())
+                    task.ledger=ledger
+                    return task.run()
                 finally:
                     if v is not None:
                         try:
@@ -486,15 +508,15 @@ class Coffee(QObject):
                         self.event.emit(message)
                         break
                     if isinstance(exc,core.BotError):
-                        logging.warning("Coffee task error; retrying in 5s: %s",
+                        logging.warning("Coffee task error; retrying in 1s: %s",
                                         resilience.failure_reason(exc))
                     else:
-                        logging.exception("Coffee task error; retrying in 5s")
-                    self.event.emit(resilience.retry_message(exc,'事务'))
-                    if not resilience.wait_for_retry(self.stop,resilience.RETRY_DELAY):
+                        logging.exception("Coffee task error; retrying in 1s")
+                    self.event.emit(resilience.retry_message(exc,'事务',TASK_RETRY_DELAY))
+                    if not resilience.wait_for_retry(self.stop,TASK_RETRY_DELAY):
                         message='事务已停止'
                         break
-                    self.event.emit('已等待 5 秒，自动继续事务')
+                    self.event.emit(f'已等待 {TASK_RETRY_DELAY:g} 秒，自动继续事务')
         finally:
             try:
                 core.esc_pressed=original_stop
@@ -502,4 +524,5 @@ class Coffee(QObject):
                 core.log.setLevel(old)
             finally:
                 pythoncom.CoUninitialize()
+                self.ledger=None
                 self.finished.emit(message)

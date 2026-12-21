@@ -1,5 +1,7 @@
 name: "ok-sp"
-icon: "icons/ok-sp.png"
+icon: "icons/icon.png"
+uac: true
+website: "https://github.com/Els00Qan/ok-sp"
 profiles:
   - name: "Standard"
     git_url: "https://github.com/Els00Qan/ok-sp.git"

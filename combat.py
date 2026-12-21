@@ -33,31 +33,109 @@ def defense_keys(img):
             keys[move]=key
     return keys
 
-def defense_prompt(img):
+def combat_frame_limit(move):
+    # Allow a little more processing time for defense, never for ordinary attacks.
+    return .20 if move in ('guard','dodge') else .16
+
+
+def defense_strip(raw,layout):
+    """On native 16:10 the cue follows the bottom HUD, not the scaled middle band."""
+    h,w=raw.shape[:2]
+    if len(layout.logical)!=6 or abs(w/h-1.6)>.01:return None
+    scale=w/1280
+    band=raw[h-round(286*scale):h-round(200*scale),round(598*scale):round(682*scale)]
+    return cv2.resize(band,(84,86),interpolation=cv2.INTER_AREA)
+
+
+def _detail(a,sigma=2.):
+    gray=a.astype(np.float32)
+    return gray-cv2.GaussianBlur(gray,(0,0),sigma)
+
+
+# Origins relative to the right-hand legend strip on the 720p HUD.
+_BOSS_LEGENDS=tuple((x,y,_detail(t,1.5)) for x,y,t in (
+    (29,17,SIMPLE_HUD),(52,72,ANCHORS['guard']),(27,100,ANCHORS['dash'])))
+
+
+def _timed_boss_hud(gray):
+    """Recover faint legends on bright arenas only with timer and a boss bar."""
+    from hotel import score
+    if score(gray,'clock')<=.64:return False
+    for top,bottom,inset in ((48,57,3),(61,66,2)):
+        bar=gray[top:bottom+1,470:810].astype(np.float32)
+        rim=(bar[0]+bar[-1])*.5
+        inside=bar[inset:-inset].mean(axis=0)
+        if np.count_nonzero(np.abs(rim-inside)>32)>.48*rim.size:break
+    else:return False
+    side=_detail(gray[315:450,1180:1280],1.5)
+    scores=[]
+    for x,y,t in _BOSS_LEGENDS:
+        h,w=t.shape
+        scores.append(cv2.matchTemplate(side[y-3:y+h+3,x-7:x+w+4],t,cv2.TM_CCOEFF_NORMED))
+    # Require the labels to agree on the same offset, even during skill effects.
+    simple,guard,dash=scores
+    pos=cv2.minMaxLoc(simple+dash+.6*guard)[3]
+    x,y=pos
+    return bool(max(simple[y,x],guard[y,x])>.26 and dash[y,x]>.39)
+
+
+def _edges_match(patch,template):
+    return cv2.matchTemplate(_detail(patch),_detail(template),cv2.TM_CCOEFF_NORMED).max()
+
+
+def defense_prompt(img,*,strip_override=None,stats=None):
     """The transient key and caption are stacked below the player at 720p.
     The legend on the right is always present and cannot trigger an action.
     """
-    center=img[449:508,604:676]
+    # Tolerate small offsets in the short-lived pair during aerial attacks.
+    # Keep both elements tied together, well clear of the permanent legend.
+    left,top=598,434
+    center=img[top:520,left:682] if strip_override is None else strip_override
     g=cv2.cvtColor(center,cv2.COLOR_BGR2GRAY) if center.ndim==3 else center
     matches=[]
     for move in ('guard','dodge'):
         # Match the growing keycap and its caption at the same animation scale.
         for icon,text in zip(ANCHORS['key_'+move],ANCHORS['text_'+move]):
             h,w=icon.shape
-            _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(g[:34],icon,cv2.TM_CCOEFF_NORMED))
-            if score<.72 or g[y:y+h,x:x+w].std()<18:continue
+            # Search only the player-centred strip. A brighter effect outside
+            # this strip must not win the match and mask a valid key.
+            start=640-left-w//2-20
+            strip=g[:66,start:start+w+40]
+            _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(strip,icon,cv2.TM_CCOEFF_NORMED))
+            x+=start
+            patch=g[y:y+h,x:x+w]
+            if score<.56 or patch.std()<16:continue
             cx=x+w//2
-            if abs(cx-36)>12:continue
-            label=g[y+20:y+37,cx-13:cx+13]
-            if cv2.matchTemplate(label,text,cv2.TM_CCOEFF_NORMED).max()>=.53:
-                matches.append((move,(604+cx,449+y+h//2)))
+            label=g[y+19:y+38,cx-14:cx+14]
+            caption=cv2.matchTemplate(label,text,cv2.TM_CCOEFF_NORMED).max()
+            # Keep the original pair, or let a strong cue support a faded one.
+            direct=((score>=.72 and caption>=.53) or (score>=.66 and caption>=.60)
+                    or (score>=.80 and caption>=.48))
+            # A bright gradient may wash out both cues. Require strong local
+            # detail in *both* patches instead of lowering the global thresholds.
+            enhanced=(not direct and caption>=.43 and _edges_match(patch,icon)>=.78
+                      and _edges_match(label,text)>=.70)
+            if stats is not None and (direct or enhanced or (not matches and score>stats.get('icon',0))):
+                stats.update(candidate=move,icon=round(score,3),caption=round(float(caption),3),
+                             enhanced=bool(enhanced),bottom=strip_override is not None)
+            if direct or enhanced:
+                # At the smallest scale, 化解 can partially match 闪避.
+                other='text_dodge' if move=='guard' else 'text_guard'
+                if any(cv2.matchTemplate(label,t,cv2.TM_CCOEFF_NORMED).max()>=max(.60,caption)
+                       for t in ANCHORS[other]):
+                    continue
+                matches.append((move,(left+cx,top+y+h//2)))
                 break
     return matches[0] if len(matches)==1 else ('',())
 
 
-def active(img,*,allow_hotel=False):
+def active(img,*,allow_hotel=False,confirmed_prompt=False):
     gray=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY) if img.ndim==3 else img
     guard,dash,e,q,hp,task=hud_scores(gray)
+    # Slow-motion effects can wash out both right-hand labels. Only the
+    # paired transient key + caption permits weaker legend and skill scores.
+    if confirmed_prompt and hp>.80 and max(guard,dash)>.40 and max(e,q)>.40:
+        return True
     # The simplified HUD dims skills while the preset combo is playing.
     if hp>.70 and max(guard,dash)>.49:
         label=cv2.matchTemplate(gray[310:388,1110:1260],SIMPLE_HUD,cv2.TM_CCOEFF_NORMED).max()
@@ -69,6 +147,7 @@ def active(img,*,allow_hotel=False):
         # themselves. Require the hotel timer, exit icon and enemy objective.
         from hotel import timed_battle
         if timed_battle(gray):return True
+    if hp>.62 and _timed_boss_hud(gray):return True
     if not ((guard>.60 and dash>.55) or (guard>.46 and dash>.72 and task>.64)):
         return False
     if sum([e>.58,q>.56,hp>.70,task>.62])>=2:return True
@@ -148,6 +227,35 @@ class Guard:
         self.last_seen=0
         self.prompt=''
         self.prompt_seen=0
+        self.prompt_gaps=0
+        self.handoff_until=0
+        self.repeat_until=0
+        self.motion_sample=None
+        self.details={}
+        self.last_trace=('',0.)
+
+    def trace(self,journal,stamp,now,bg,capture_ms):
+        """Record recognition separately from dispatch, without saving images."""
+        reason=self.details.get('decision','pair_rejected')
+        if reason not in ('first','repeat'):
+            if reason==self.last_trace[0] and stamp-self.last_trace[1]<1:return
+            if reason=='pair_rejected' and self.details.get('caption',0)<.35:return
+        self.last_trace=(reason,stamp)
+        journal.add('defense',**dict(self.details,decision=reason),background=bool(bg),
+                    capture_ms=capture_ms,processing_ms=round((now-stamp)*1000))
+
+    def switch_focus(self):
+        """Discard timed actions across Alt+Tab, retaining only a recent QTE latch."""
+        prompt,seen=self.prompt,self.prompt_seen
+        self.reset()
+        if prompt:
+            self.prompt,self.prompt_seen=prompt,seen
+            self.handoff_until=seen+.75
+
+    def unsent_prompt(self,move):
+        """A stale frame was dropped before dispatch. Require a fresh QTE."""
+        if move and self.prompt==move and self.details.get('decision')!='repeat':
+            self.prompt=''
 
     def is_red(self,f):
         return bool(f[3]>.21 and f[4]>.52 and predict(f,self.red_model)>=.53)
@@ -166,23 +274,62 @@ class Guard:
             return 'guard',xy
         return '',()
 
-    def observe(self,img,now,delay_ms=200,*,prompts_only=False,allow_hotel=False):
+    def _repeat(self,img,now,move,first):
+        """At most one follow-up on a continuous, changing combat scene."""
+        if first:
+            self.repeat_after=now+(.16 if move=='guard' else .24)
+            self.repeat_until=self.repeat_after+.20
+        elif (not self.repeat_until or now>self.repeat_until or self.prompt_gaps
+              or now-self.prompt_seen>.18):
+            self.repeat_until=0
+            return False
+        # Sample the action above the cue. Changes to the key animation alone
+        # cannot prove that the fight advanced. Never retransmit a frozen frame.
+        sample=img[196:418:8,448:832:8]
+        previous=self.motion_sample
+        self.motion_sample=sample.copy()
+        if first or now<self.repeat_after or previous is None:return False
+        if np.mean(cv2.absdiff(previous,sample))<2.:return False
+        self.repeat_until=0
+        return True
+
+    def observe(self,img,now,delay_ms=200,*,prompts_only=False,allow_hotel=False,strip_override=None):
         """Return status, point and a one-shot action. Never sleep on a pending dodge."""
-        if not active(img,allow_hotel=allow_hotel):
-            # A single obscured HUD frame must not re-arm a held prompt.
+        self.details={}
+        move,xy=defense_prompt(img,strip_override=strip_override,stats=self.details)
+        if not active(img,allow_hotel=allow_hotel,confirmed_prompt=bool(move)):
+            self.repeat_until=0
+            if move:self.details['decision']='hud_missing'
+            self.prompt_gaps=0
+            # Keep tracking an already handled key+caption even if a flare
+            # hides the side HUD. Never arm or fire a new action here.
+            if move and move==self.prompt and (now-self.prompt_seen<=.30 or now<=self.handoff_until):
+                self.prompt_seen=now
             self.pending=None
             self.previous=None
             self.latched=''
             return None
-        move,xy=defense_prompt(img)
         if move:
-            fire=move!=self.prompt or now-self.prompt_seen>.30
+            # Two clear combat frames between prompts can separate rapid hits.
+            # A single missing frame needs a longer gap. A stall or a focus
+            # change alone is not evidence of a second attack.
+            gap=now-self.prompt_seen
+            rearmed=(gap>.30 or (self.prompt_gaps>=2 and gap>=.12)
+                     or (self.prompt_gaps>=1 and gap>=.20))
+            fire=move!=self.prompt or (rearmed and now>self.handoff_until)
+            repeat=prompts_only and self._repeat(img,now,move,fire)
+            self.details['decision']='first' if fire else 'repeat' if repeat else 'latched'
+            self.prompt_gaps=0
+            self.handoff_until=0
             self.prompt=move
             self.prompt_seen=now
             self.pending=None
             self.ready=now+.45
             title='按键提示 · 右键化解' if move=='guard' else '按键提示 · Shift 闪避'
-            return title,tuple(i*2 for i in xy),move if fire else ''
+            return title,tuple(i*2 for i in xy),move if fire or repeat else ''
+        self.repeat_until=0
+        if self.prompt:
+            self.prompt_gaps=min(2,self.prompt_gaps+1)
         if prompts_only:
             self.pending=None
             return '战斗中',(),''

@@ -15,8 +15,8 @@ METHODS=(
     ('WGC HDR','WGC_HDR','开启 HDR 后画面过亮时可尝试。'),
     ('窗口 RenderFull','BitBlt_RenderFull','兼容模式，速度较慢，适合排查黑屏。'),
 )
-INPUTS=((True,'PostMessage','切出后向游戏窗口发送消息，不主动切回游戏。请勿最小化。'),
-        (False,'SendInput','仅在游戏前台发送鼠标和键盘输入。'))
+INPUTS=((True,'允许后台运行 · PostMessage','切出后向游戏窗口发送消息，不主动切回游戏。请勿最小化。'),
+        (False,'仅前台运行 · SendInput','切到其他窗口时暂停任务，切回游戏后继续。'))
 
 
 def configure(p,cfg):
@@ -27,6 +27,7 @@ def configure(p,cfg):
     p.method.setToolTip('优先截图方式。不可用时会自动回退，实际方式见窗口采集。')
     p.show_marks=cfg.get('show_marks',True)
     p.cursor_sync=bool(cfg.get('cursor_sync',True))
+    p.mouse_guard=cfg.get('mouse_guard',True)
 
 
 class WindowPanel(QFrame):
@@ -64,6 +65,14 @@ class WindowPanel(QFrame):
         cursor.addWidget(caption('后台点击时短暂移动鼠标并归位'),1)
         cursor.addWidget(self.cursor)
         content.addLayout(cursor)
+        title='咖啡和红藤后台点击时短暂屏蔽鼠标'
+        self.guard=toggle(p.mouse_guard,title)
+        self.guard.setToolTip('仅在同步光标时生效。每次约 0.1 秒，期间实体鼠标移动、点击和滚轮会被忽略，键盘仍可用。')
+        self.guard.checkedChanged.connect(self.set_guard)
+        guard=QHBoxLayout()
+        guard.addWidget(caption(title),1)
+        guard.addWidget(self.guard)
+        content.addLayout(guard)
         self.marks=toggle(p.show_marks,'在预览中标记交互位置')
         self.marks.checkedChanged.connect(self.set_marks)
         marks=QHBoxLayout()
@@ -115,7 +124,7 @@ class WindowPanel(QFrame):
         self.capture[self.p.capture_preference].setChecked(True)
         self.interact[self.p.buttons['background'].isChecked()].setChecked(True)
         ready=not (self.p.entering or self.p.brewing or self.p.worker.preparing)
-        for widget in (*self.capture.values(),*self.interact.values(),self.marks,self.cursor,self.preview):
+        for widget in (*self.capture.values(),*self.interact.values(),self.marks,self.cursor,self.guard,self.preview):
             widget.setEnabled(ready)
         self.ocr.setEnabled(ready and not self.p.running)
 
@@ -133,7 +142,8 @@ class WindowPanel(QFrame):
         self.raise_()
 
     def prefer(self,key):
-        configure(self.p,dict(capture_preference=key,show_marks=self.p.show_marks,cursor_sync=self.p.cursor_sync))
+        configure(self.p,dict(capture_preference=key,show_marks=self.p.show_marks,cursor_sync=self.p.cursor_sync,
+                              mouse_guard=self.p.mouse_guard))
         self.p.sync()
 
     def input(self,enabled):
@@ -145,6 +155,10 @@ class WindowPanel(QFrame):
 
     def set_cursor(self,enabled):
         self.p.cursor_sync=enabled
+        self.p.sync()
+
+    def set_guard(self,enabled):
+        self.p.mouse_guard=enabled
         self.p.sync()
 
     def navigate(self,page):

@@ -109,9 +109,9 @@ def build_settings(p,cfg):
     from pyappify.updates import uses_launcher
     managed=uses_launcher()
     close_launcher=saved('close_launcher_after_start','启动后关闭启动器')
-    if managed:
-        field(box,'启动后关闭启动器','OK-SP 主窗口打开后，自动关闭本次启动它的 PyAppify 启动器。',close_launcher)
     package=not managed and pyappify.is_package_install()
+    if managed or (package and p.packaged):
+        field(box,'启动后关闭启动器','OK-SP 主窗口打开后，自动关闭本次启动它的应用启动器。',close_launcher)
     title='打开启动器' if managed else '更新设置' if package else '查看版本'
     hint='在 PyAppify 中管理版本和启动选项。' if managed else (
         '设置下载来源和 Mirror 酱 CD-KEY，在「关于」页选择版本。' if package else '查看版本记录和发布页。')

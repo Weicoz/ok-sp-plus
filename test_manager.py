@@ -62,12 +62,13 @@ class ManagerTests(unittest.TestCase):
     def test_close_launcher_preference(self):
         with (patch('app.CONFIG',self.root),patch('app.Worker.loop'),
               patch('app.locate',return_value=0),patch('app.read_only',return_value=False)):
-            for managed,expected in ((True,True),(False,False),(True,False)):
-                with patch('pyappify.updates.uses_launcher',return_value=managed):
+            for managed,package,expected in ((True,False,True),(False,False,False),(False,True,False)):
+                with (patch('pyappify.updates.uses_launcher',return_value=managed),
+                      patch.object(ui.pyappify,'is_package_install',return_value=package)):
                     p=app.Panel()
                     try:
                         option=p.close_launcher_after_start
-                        self.assertEqual(option.parent() is not None,managed)
+                        self.assertEqual(option.parent() is not None,managed or (package and p.packaged))
                         self.assertEqual(option.isChecked(),expected)
                         option.setChecked(False)
                         self.assertFalse(json.loads(p.cfgpath.read_text(encoding='utf8'))['close_launcher_after_start'])
@@ -107,6 +108,43 @@ class ManagerTests(unittest.TestCase):
                         launcher.reset_mock()
                         settings.reset_mock()
                         updater.reset_mock()
+
+    def test_foreground_only_saved_profile_can_resume_from_toolbar(self):
+        cfg=self.root/'settings-standard.json'
+        cfg.write_text('{"background":false,"auto_combat":true,"combat_background":true}',encoding='utf8')
+        with (patch('app.CONFIG',self.root),patch('app.Worker.loop'),
+              patch('app.locate',return_value=10),patch('app.read_only',return_value=False),
+              patch('app.w') as win):
+            win.GetForegroundWindow.return_value=20
+            win.IsIconic.return_value=False
+            p=app.Panel()
+            try:
+                p.timer.stop()
+                p.window_monitor.stop()
+                self.assertEqual(p.connection.text(),'游戏后台')
+                self.assertIn('仅前台',p.input_mode.text())
+                self.assertTrue(p.enable_background.isHidden())
+                p.toggle()
+                self.assertFalse(p.worker.cfg['combat_background'])
+                self.assertFalse(p.enable_background.isHidden())
+                win.IsIconic.return_value=True
+                p.refresh_window()
+                self.assertTrue(p.enable_background.isHidden())
+                win.IsIconic.return_value=False
+                p.refresh_window()
+                p.enable_background.click()
+                self.assertTrue(p.enable_background.isHidden())
+                self.assertTrue(p.worker.live and p.worker.cfg['auto_combat'])
+                self.assertTrue(p.worker.cfg['combat_background'])
+                self.assertEqual(p.input_mode.text(),'PostMessage')
+                self.assertTrue(json.loads(cfg.read_text(encoding='utf8'))['background'])
+                win.SetForegroundWindow.assert_not_called()
+                p.window_panel.refresh()
+                self.assertTrue(p.window_panel.interact[True].isChecked())
+                p.window_panel.interact[False].click()
+                self.assertFalse(p.worker.cfg['background'])
+                self.assertFalse(p.enable_background.isHidden())
+            finally:p.close()
 
     def test_preferences_and_tasks(self):
         with (patch('app.CONFIG',self.root),patch('app.Worker.loop'),
@@ -293,18 +331,31 @@ class ManagerTests(unittest.TestCase):
         flow=daily.Daily()
         flow.stop=Mock()
         flow.stop.wait.return_value=False
-        with (patch('daily.w') as windows,patch('daily.owner',return_value=7),
+        identity=(20,7)
+        with (patch('daily.w') as windows,patch('daily.owner',return_value=identity),
+              patch('daily.game_exit.snapshot',return_value=(Mock(),1,[])) as snapshot,
+              patch('daily.game_exit.cleanup',return_value='') as cleanup,
               patch('daily.down',return_value=False) as down,patch('daily.is_game',return_value=True),
               patch('daily.read_only',return_value=False)):
-            flow.finish(20,7,'结束')
+            flow.finish(20,identity,'结束')
             flow.plan=app.DailyPlan(exit_after=True)
-            flow.finish(20,8,'结束')
+            flow.finish(20,(20,8),'结束')
             down.return_value=True
-            flow.finish(20,7,'结束')
+            flow.finish(20,identity,'结束')
             windows.PostMessage.assert_not_called()
+            snapshot.assert_not_called()
             self.assertFalse(flow.close_assistant)
             down.return_value=False
+            windows.IsWindow.return_value=True
+            self.assertIn('手动确认',flow.finish(20,identity,'结束'))
+            cleanup.assert_not_called()
+            windows.PostMessage.reset_mock()
             windows.IsWindow.return_value=False
-            flow.finish(20,7,'结束')
+            flow.finish(20,identity,'结束')
             windows.PostMessage.assert_called_once_with(20,0x0010,0,0)
+            cleanup.assert_called_once()
             self.assertTrue(flow.close_assistant)
+            flow.close_assistant=False
+            cleanup.side_effect=OSError('无法退出')
+            self.assertIn('已保留助手',flow.finish(20,identity,'结束'))
+            self.assertFalse(flow.close_assistant)

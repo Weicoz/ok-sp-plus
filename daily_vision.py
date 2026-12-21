@@ -1,12 +1,13 @@
 """Silver Palace daily pages and F2 training checks. Coordinates use 1280 x 720."""
 from dataclasses import dataclass
+from training_batch import TrainingBatch
 from pathlib import Path
 import re
 import cv2
 import numpy as np
 from affairs import visible
 from simple_combat import page
-from vision import named_target
+from vision import named_target,interaction_badge,interaction_label
 
 # Cross-checked with the local HUD and the two public dungeon catalogues in 使用说明.md.
 # Keep game titles as configuration keys and OCR targets. The material names
@@ -58,6 +59,12 @@ class Plan:
     monthly_prompt:bool=True
     background:bool=True
     cursor_sync:bool=True
+    training:TrainingBatch|None=None
+    mouse_guard:bool=True
+
+    @property
+    def total_budget(self):
+        return self.training.limit if self.training else self.budget
 
     @property
     def launch_only(self):
@@ -310,6 +317,10 @@ MENU_LABELS={'pass':'侦探行令','plan':'阶段计划','estate':'地产','f2':
 
 def menu_point(img,key,reader=None):
     if scene(img)!='menu':return None
+    if key=='bag' and reader is not None:
+        hits=[(x,y) for text,x,y in reader.words(img,245,230,980,578,.85,1.6)
+              if text=='背包' and abs(x-372)<20 and abs(y-400)<14]
+        return (372,400) if len(hits)==1 else None
     t=T['menu_'+key]
     x,y=map(int,T['xy_menu_'+key])
     h,w=t.shape
@@ -361,12 +372,13 @@ def stage_reward(img):
     pt=locate(gray(img),'plan_claim',(22,510,1245,615),.82)
     return pt if pt and red(img,pt[0]+101,pt[1]-269,12) else ()
 
-def prompt(img,kind):
+def prompt(img,kind,reader=None):
     g=gray(img)
     if kind not in ('open','take'):return False
     word=locate(g,kind,(694,357,800,397),.69)
     if not word and kind=='open':word=locate(g,'open_dim',(710,360,789,393),.74)
     if not word:return False
+    if interaction_label()!='F':return interaction_badge(img,reader)
     return any(locate(g,k,(611,352,651,398),.70) for k in ('key','key_dim'))
 
 def weekly_complete(img):
@@ -540,6 +552,26 @@ def detail(v,img,diagnostics=None):
     if diagnostics is not None:diagnostics['wait']='两帧一致且画面有效'
     return *title,fee,available
 
+def weekly_remaining(v,img,threshold=.78):
+    """Read only the line above the weekly tiers. Zero is a valid result."""
+    for box,scale in (((12,60,225,97),3),((10,61,219,97),5),((20,57,210,96),2.5)):
+        row=sorted((x,y,number(s)) for s,x,y in v.words(img,*box,threshold,scale)
+                   if 24<=x<=200 and abs(y-79)<=7)
+        if not row or len(row)>4 or max(y for _,y,_ in row)-min(y for _,y,_ in row)>5:continue
+        line=''.join(s for _,_,s in row).replace('／','/')
+        match=re.fullmatch(r'本周可收取奖励次数:?([0-3])/3',line)
+        if match:return int(match[1])
+
+
+def weekly_snapshot(v,img):
+    """Read-only probe on a weekly detail screen, including at zero stamina."""
+    if scene(img)!='detail':return
+    title=detail_title(v,img)
+    if not title or title[0] not in GROUPS['重案回顾']:return
+    count=weekly_remaining(v,img)
+    if count is not None:return (*title,count)
+
+
 def weekly_no_reward(v,img):
     """Only the exhausted weekly allowance prompt, never a purchase or refill."""
     rows=sorted(v.words(img,310,210,967,520,.80,2.4),key=lambda p:(p[2]//20,p[1]))
@@ -568,8 +600,7 @@ def weekly_returned_to_detail(v,img,name):
     # The fade after leaving can obscure the standard Start template.
     title=detail_title(v,img)
     if not title or title[0]!=name:return False
-    quota=v.words(img,12,60,225,97,.72,3)
-    if not any(s.replace('：',':')=='本周可收取奖励次数:0/3' for s,_,_ in quota):return False
+    if weekly_remaining(v,img,.72)!=0:return False
     return any(s=='进入历练' and abs(x-1112)<15 and abs(y-659)<9
                for s,x,y in v.words(img,970,620,1220,690,.8,2.5))
 
@@ -837,6 +868,30 @@ def gate(v,img,plan):
         if s!=plan.name:continue
         if any(t==plan.group and abs(u-x)<30 and 10<b-y<45 for t,u,b in words):return x,y
         if s=='狼王的狩猎' and y>=45 and locate(gray(img),'wolf',(x-24,y-45,x+24,y-6),.72):return x,y
+
+def reward_amounts(v,img,items):
+    """Only explicit name × count lines on an independently verified receipt."""
+    from silver_match import ITEMS,clean
+    # Icon-only rewards and ambiguous duplicates use the user's configured
+    # minimum instead. Never interpret the fee, multiplier or bag total.
+    names={clean(ITEMS[k]):k for k in items}
+    values={}
+    rows=[(clean(t),x,y) for t,x,y in v.words(img,126,156,1154,545,.90,1.35)
+          if 126<=x<=1154 and 156<=y<=545]
+    for text,x,y in rows:
+        if text in names:
+            # Some OCR passes split the count from the name on one line.
+            nearby=[t for t,u,b in rows if 25<=u-x<=135 and abs(y-b)<=7]
+            if len(nearby)!=1 or not re.fullmatch(r'[×xX][1-9][0-9]{0,5}',nearby[0]):
+                values[names[text]]=None
+                continue
+            text+=nearby[0]
+        match=re.fullmatch(r'(.+?)[×xX]([1-9][0-9]{0,5})',clean(text))
+        if match and match[1] in names:
+            key=names[match[1]]
+            values[key]=int(match[2]) if key not in values else None
+    return {k:n for k,n in values.items() if n is not None}
+
 
 def receipt(v,img):
     if scene(img)!='result':return None

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from screen import Capture, CaptureHealth, WindowGDI, read_only
+from screen import Capture, CaptureHealth, WindowGDI, read_only, StaleFrame
 
 
 class StaticRenderFull(unittest.TestCase):
@@ -45,6 +45,25 @@ class PermissionFailClosed(unittest.TestCase):
 
 
 class CaptureHealthStats(unittest.TestCase):
+    def test_wgc_one_missed_frame_keeps_session_second_miss_falls_back(self):
+        cam=Capture(validator=lambda _:True,health=CaptureHealth())
+        live,fallback=Mock(),Mock()
+        cam.backends=(('WGC',lambda _:live),('窗口 RenderFull',lambda _:fallback))
+        frame=np.full((80,120,3),20,np.uint8)
+        live.get_frame_for_probe.side_effect=[frame,None,frame+1,None,None]
+        fallback.get_frame_for_probe.return_value=frame+2
+        with patch('screen.w.GetClientRect',return_value=(0,0,120,80)), \
+             patch('screen.win32process.GetWindowThreadProcessId',return_value=(1,123)):
+            cam.grab(12)
+            with self.assertRaises(StaleFrame):cam.grab(12)
+            live.close.assert_not_called()
+            np.testing.assert_array_equal(cam.grab(12),frame+1)
+            with self.assertRaises(StaleFrame):cam.grab(12)
+            np.testing.assert_array_equal(cam.grab(12),frame+2)
+            live.close.assert_called_once()
+            self.assertEqual(cam.method,'窗口 RenderFull')
+            cam.close()
+
     def test_session_frames_rejections_and_events(self):
         h=CaptureHealth()
         with patch('screen.u.GetDpiForWindow',return_value=120):
@@ -79,6 +98,16 @@ class CaptureHealthStats(unittest.TestCase):
                 self.assertEqual(cam.failures['WGC'],n+1)
                 self.assertAlmostEqual(cam.backoff['WGC'],100.+min(60.,2.**n))
         self.assertEqual(cam.backoff['WGC'],160.)
+
+    def test_loading_screen_fallback_retries_wgc_early_then_backs_off(self):
+        cam=Capture(health=CaptureHealth())
+        cam.requested='WGC'
+        with patch('screen.time.monotonic',return_value=100.):
+            for wait in (4,8,16,32,45,45):
+                cam._fail_backend('WGC')
+                cam._open(1,1280,720,(1,1280,720,123),'WGC HDR',Mock())
+                self.assertEqual(cam.retry_after,100+wait)
+                cam.close()
 
     def test_close_records_session_duration(self):
         h=CaptureHealth()

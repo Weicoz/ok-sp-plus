@@ -1,6 +1,7 @@
 """Pixel-only Silver Palace tasks. All locations refer to a 2560 x 1440 canvas."""
 from dataclasses import dataclass
 import re
+import unicodedata
 from pathlib import Path
 import cv2
 from viewport import game_frame
@@ -9,6 +10,35 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent
 ANCHORS = dict(np.load(ROOT / 'anchors.npz'))
 cv2.setNumThreads(2)
+
+
+def interaction_label():
+    """Use the live binding, including after switching profiles or resetting keys."""
+    from actions import VIRTUAL
+    vk=VIRTUAL['F']
+    if 48<=vk<=57 or 65<=vk<=90:return chr(vk)
+    if 112<=vk<=123:return f'F{vk-111}'
+    return {16:'Shift',32:'Space'}.get(vk,'')
+
+
+def keycap_text(s):
+    """Normalize a single OCR token without guessing visually similar keys."""
+    text=unicodedata.normalize('NFKC',s).strip().upper()
+    if (text[:1],text[-1:]) in (('[',']'),('【','】'),('(',')')):
+        text=text[1:-1].strip()
+    return {'空格':'SPACE','空格键':'SPACE','左SHIFT':'SHIFT'}.get(text,text)
+
+
+def interaction_badge(img,reader,rows=()):
+    """Verify only the keycap beside the interaction row on a 720p frame."""
+    key=interaction_label().upper()
+    if not key:return False
+    def badges(words):
+        return [keycap_text(s) for s,x,y in words if abs(x-632)<10 and abs(y-375)<9]
+    found=badges(rows)
+    if not found and reader is not None:
+        found=badges(reader.words(img,590,352,671,399,.82,4))
+    return found==[key]
 
 @dataclass(frozen=True)
 class Seen:
@@ -58,6 +88,27 @@ def normalized(frame):
     h, w = frame.shape[:2]
     return frame if (w,h)==(2560,1440) else cv2.resize(frame, (2560,1440))
 
+def story_cursor(img):
+    """Find the game's gold pointer in a 720p capture, never the desktop cursor."""
+    g=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
+    pointer=ANCHORS['story_cursor']
+    h,w=pointer.shape
+    rows,cols=g.shape[0]-h+1,g.shape[1]-w+1
+    if rows<=0 or cols<=0:return False
+    # Sparse samples from the bright upper wing, hollow centre and shadow
+    # avoid a full-screen template search on every dialogue frame.
+    def plane(x,y):return g[y:y+rows,x:x+cols]
+    candidates=((plane(13,9)>205)&(plane(8,6)>190)&(plane(14,13)>186)
+                &(plane(11,13)<141)&(plane(13,6)<180)&(plane(16,13)<185))
+    if not 0<cv2.countNonZero(candidates)<=1000:return False
+    yy,xx=np.nonzero(candidates)
+    b,green,r=img[yy[:,None]+[6,8,10,13],xx[:,None]+[8,11,13,14],:3].mean(1).T
+    gold=(r>211)&(r-b>=10)&(r-b<60)&(green-b>6)&(abs(r-green)<19)
+    for x,y in zip(xx[gold],yy[gold]):
+        if cv2.matchTemplate(g[y:y+h,x:x+w],pointer,cv2.TM_CCOEFF_NORMED)[0,0]>=.66:
+            return True
+    return False
+
 def story(top, bottom, mid, cfg, pending):
     # A confirmation is valid only after our own skip operation.
     if pending:
@@ -106,6 +157,14 @@ class Vision:
         from onnxocr.onnx_paddleocr import ONNXPaddleOcr
         self.ocr = ONNXPaddleOcr(use_openvino=True, use_angle_cls=False, det_limit_side_len=960)
 
+    def read_digits(self,roi):
+        """Read an already localized number. The detector often skips one digit."""
+        if roi.size==0:return ''
+        rows=self.ocr.ocr(np.ascontiguousarray(roi),det=False,cls=False)[0] or []
+        if len(rows)!=1:return ''
+        text,confidence=rows[0]
+        return text if confidence>=.95 and re.fullmatch('[0-9]+',text) else ''
+
     def words(self, img, x, y, r, b, threshold=.83, scale=1.):
         roi = img[y:b,x:r]
         if roi.ndim==2:
@@ -126,10 +185,6 @@ class Vision:
         world = match(g[90:190,1710:1850],"hud")[0]>.77 and match(g[90:190,2340:2540],"esc")[0]>.77
         if world:return Seen("探索中")
         if not (cfg['skip'] or cfg['talk']):return Seen("等待探索界面")
-        if pending and (cfg['skip'] or cfg['talk']):
-            target=story_summary(self.words(a,380,250,2220,1240,scale=.65),cfg)
-            if target:return Seen("剧情梗概 · 跳过剧情","skip",target)
-            return story([],[],self.words(a,500,390,2060,1110,scale=.75),cfg,True)
         arrows,(sx,sy)=match(g[30:180,2360:2540],"arrows")
         pause,_=match(g[30:180,2230:2370],"pause")
         tip,(tx,ty)=match(g[1250:1400,1210:1350],"tip")
@@ -147,6 +202,15 @@ class Vision:
             if cfg["skip"] or cfg["talk"]:
                 return Seen("跳过剧情","skip",arrow_point)
             return Seen("剧情播放中")
+        if pending:
+            # A missed click leaves the fast-forward icon in place. Only
+            # search for confirmation after the icon actually disappears.
+            words=self.words(a,380,250,2220,1240,scale=.65)
+            target=story_summary(words,cfg)
+            if target:return Seen("剧情梗概 · 跳过剧情","skip",target)
+            if any("剧情梗概" in t or "继续观看" in t for t,_,_ in words):
+                return Seen("等待跳过提示")
+            return story([],[],self.words(a,500,390,2060,1110,scale=.75),cfg,True)
         if pause>.78 and tip>.79 and cfg['talk']:
             return Seen("推进剧情","next",(1228+tx,1270+ty))
         top=self.words(a,0,0,860,235,scale=.8)+self.words(a,1630,0,2560,235,scale=.8)

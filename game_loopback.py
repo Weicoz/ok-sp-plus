@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import threading
+import time
 
 import numpy as np
 
@@ -32,8 +33,31 @@ _AUDCLNT_BUFFERFLAGS_SILENT = 0x2
 _AUDCLNT_S_BUFFER_EMPTY = 0x08890001
 _BUFFER_DURATION = 200000
 _VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK = "VAD\\Process_Loopback"
-_INFINITE = 0xFFFFFFFF
+_WAIT_TIMEOUT = 258
 _WAIT_OBJECT_0 = 0
+
+
+class _DeviceUnavailable(RuntimeError):
+    """Endpoint invalidation and transient audio service errors."""
+
+
+def _audio_error(where, hr):
+    code = hr & 0xFFFFFFFF
+    kind = _DeviceUnavailable if code in (0x88890004, 0x88890010, 0x88890026, 0x80070490) else RuntimeError
+    return kind(f"{where} 失败: 0x{code:08X}")
+
+
+def _wait_activation(kernel, event, stop):
+    deadline = time.monotonic() + 8
+    while not stop.is_set():
+        result = kernel.WaitForSingleObject(event, 50)
+        if result == _WAIT_OBJECT_0:
+            return True
+        if result != _WAIT_TIMEOUT:
+            raise RuntimeError("等待进程音频激活失败")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("等待游戏音频激活超时，请检查输出设备")
+    return False
 
 
 class _GUID(ctypes.Structure):
@@ -365,7 +389,10 @@ class _ActivateHandler:
                 return self._refs
             event = self._event
             self._event = None
+            # Activation may complete after the caller stopped waiting.
+            client, self._client = self._client, ctypes.c_void_p()
             _HANDLERS.pop(self._address, None)
+        _com_release(client)
         if event:
             self._api.kernel32.CloseHandle(event)
         return 0
@@ -419,9 +446,9 @@ class _ActivateHandler:
         try:
             error = None
             client = ctypes.c_void_p()
+            unknown = ctypes.c_void_p()
             try:
                 activate_hr = _HRESULT(0)
-                unknown = ctypes.c_void_p()
                 operation_addr = _address(operation)
                 hr = _vtbl(operation_addr, _AsyncOperation).GetActivateResult(
                     operation_addr,
@@ -429,11 +456,11 @@ class _ActivateHandler:
                     ctypes.byref(unknown),
                 )
                 if hr < 0:
-                    error = f"GetActivateResult 失败: 0x{hr & 0xFFFFFFFF:08X}"
+                    error = _audio_error("GetActivateResult", hr)
                 elif activate_hr.value < 0:
-                    error = f"音频激活失败: 0x{activate_hr.value & 0xFFFFFFFF:08X}"
+                    error = _audio_error("音频激活", activate_hr.value)
                 elif not unknown.value:
-                    error = "音频激活未返回接口"
+                    error = RuntimeError("音频激活未返回接口")
                 else:
                     hr = _vtbl(unknown.value, _IUnknown).QueryInterface(
                         unknown.value,
@@ -441,10 +468,11 @@ class _ActivateHandler:
                         ctypes.byref(client),
                     )
                     if hr < 0 or not client.value:
-                        error = f"获取 IAudioClient 失败: 0x{hr & 0xFFFFFFFF:08X}"
-                _com_release(unknown)
+                        error = _audio_error("获取 IAudioClient", hr)
             except Exception as exc:
-                error = f"音频激活异常: {exc}"
+                error = RuntimeError(f"音频激活异常: {exc}")
+            finally:
+                _com_release(unknown)
             if error:
                 _com_release(client)
                 client = ctypes.c_void_p()
@@ -530,7 +558,7 @@ def capture(pid: int, stop: threading.Event, feed):
     if isinstance(pid, bool) or not isinstance(pid, (int, np.integer)):
         raise TypeError("pid 必须是正整数")
     pid = int(pid)
-    if pid <= 0:
+    if not 0 < pid <= 0xFFFFFFFF:
         raise ValueError("pid 必须是正整数")
     if not isinstance(stop, threading.Event):
         raise TypeError("stop 必须是 threading.Event")
@@ -539,6 +567,19 @@ def capture(pid: int, stop: threading.Event, feed):
     if stop.is_set():
         return
 
+    for delay in (0.5, 1, 2, None):
+        try:
+            return _capture_once(pid, stop, feed)
+        except _DeviceUnavailable:
+            if stop.is_set():
+                return
+            if delay is None:
+                raise
+            if stop.wait(delay):
+                return
+
+
+def _capture_once(pid, stop, feed):
     api = _load_api()
     hr = api.ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
     if hr < 0:
@@ -572,12 +613,12 @@ def capture(pid: int, stop: threading.Event, feed):
             ctypes.byref(operation),
         )
         if hr < 0 or not operation.value:
-            raise RuntimeError(f"ActivateAudioInterfaceAsync 失败: 0x{hr & 0xFFFFFFFF:08X}")
-        if api.kernel32.WaitForSingleObject(handler.event, _INFINITE) != _WAIT_OBJECT_0:
-            raise RuntimeError("等待进程音频激活失败")
+            raise _audio_error("ActivateAudioInterfaceAsync", hr)
+        if not _wait_activation(api.kernel32, handler.event, stop):
+            return
         error, audio_client = handler.take_result()
         if error:
-            raise RuntimeError(error)
+            raise error
         if stop.is_set():
             return
 
@@ -589,7 +630,7 @@ def capture(pid: int, stop: threading.Event, feed):
             pcm = _WAVEFORMATEX(1, 2, 48000, 192000, 4, 16, 0)
             fmt = ctypes.pointer(pcm)
         elif hr < 0 or not mix_ptr:
-            raise RuntimeError(f"GetMixFormat 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            raise _audio_error("GetMixFormat", hr)
         else:
             fmt = mix_ptr
         kind, channels, rate = _parse_format(fmt)
@@ -603,7 +644,7 @@ def capture(pid: int, stop: threading.Event, feed):
             None,
         )
         if hr < 0:
-            raise RuntimeError(f"IAudioClient.Initialize 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            raise _audio_error("IAudioClient.Initialize", hr)
         api.ole32.CoTaskMemFree(ctypes.cast(mix_ptr, ctypes.c_void_p))
         mix_ptr = ctypes.POINTER(_WAVEFORMATEX)()
 
@@ -612,17 +653,17 @@ def capture(pid: int, stop: threading.Event, feed):
             raise RuntimeError("创建音频事件失败")
         hr = client.SetEventHandle(audio_client, audio_event)
         if hr < 0:
-            raise RuntimeError(f"SetEventHandle 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            raise _audio_error("SetEventHandle", hr)
         hr = client.GetService(
             audio_client,
             ctypes.byref(_IID_IAUDIO_CAPTURE_CLIENT),
             ctypes.byref(capture_client),
         )
         if hr < 0 or not capture_client.value:
-            raise RuntimeError(f"GetService(IAudioCaptureClient) 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            raise _audio_error("GetService(IAudioCaptureClient)", hr)
         hr = client.Start(audio_client)
         if hr < 0:
-            raise RuntimeError(f"IAudioClient.Start 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            raise _audio_error("IAudioClient.Start", hr)
         started = True
 
         cap = _vtbl(capture_client, _IAudioCaptureClient)
@@ -632,7 +673,8 @@ def capture(pid: int, stop: threading.Event, feed):
         device_pos = ctypes.c_uint64()
         qpc_pos = ctypes.c_uint64()
         while not stop.is_set():
-            api.kernel32.WaitForSingleObject(audio_event, 20)
+            if api.kernel32.WaitForSingleObject(audio_event, 20) not in (_WAIT_OBJECT_0, _WAIT_TIMEOUT):
+                raise RuntimeError("等待游戏音频数据失败")
             while not stop.is_set():
                 hr = cap.GetBuffer(
                     capture_client,
@@ -645,15 +687,13 @@ def capture(pid: int, stop: threading.Event, feed):
                 if hr == _AUDCLNT_S_BUFFER_EMPTY:
                     break
                 if hr < 0:
-                    raise RuntimeError(f"IAudioCaptureClient.GetBuffer 失败: 0x{hr & 0xFFFFFFFF:08X}")
+                    raise _audio_error("IAudioCaptureClient.GetBuffer", hr)
                 try:
                     mono = _to_mono(data.value, int(frames.value), int(flags.value), kind, channels)
                 finally:
                     rel = cap.ReleaseBuffer(capture_client, frames.value)
                 if rel < 0:
-                    raise RuntimeError(
-                        f"IAudioCaptureClient.ReleaseBuffer 失败: 0x{rel & 0xFFFFFFFF:08X}"
-                    )
+                    raise _audio_error("IAudioCaptureClient.ReleaseBuffer", rel)
                 if not frames.value:
                     break
                 if not stop.is_set():

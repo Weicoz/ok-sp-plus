@@ -38,6 +38,16 @@ def table_prompt():
 
 
 class Navigation(unittest.TestCase):
+    def test_folded_world_after_hotel_needs_all_three_keycaps(self):
+        from daily_vision import _KEYCAPS
+        for missing in (None,'mini_h','mini_alt','mini_tab'):
+            g=canvas()
+            for key in ('mini_h','mini_tab','mini_alt'):
+                if key!=missing:paste(g,_KEYCAPS[key],*_KEYCAPS['xy_'+key])
+            self.assertEqual(entrance(g),'world' if missing is None else '')
+        with patch('vine_entry.active',return_value=True):
+            self.assertFalse(entrance(world_frame()))
+
     def test_centered_menu_requires_icon_and_label(self):
         from simple_combat import T as simple
         g=canvas()

@@ -7,7 +7,7 @@ import numpy as np
 from affairs import gray720, interaction_key
 
 from combat import active
-from daily_vision import has
+from daily_vision import has,world_key
 from simple_combat import menu_gear, page
 from vision import locate, named_target
 from vine_vision import BANK, match
@@ -46,6 +46,9 @@ def travel_target(g,reader=None):
 
 def world(g):
     if active(g):return False
+    # After leaving the hotel the shortcut bar folds over bright scenery.
+    # Require the same three world keycaps as daily navigation in that case.
+    if all(world_key(g,k) for k in ('mini_alt','mini_tab','mini_h')) and not page(g):return True
     if not has(g,'mini_h',.70):return False
     if not (has(g,'mini_tab',.70) or match(g,'venue',.85)):return False
     return page(g)=='world' or has(g,'mini_alt',.70)
@@ -75,8 +78,8 @@ TABLE_TEXT=cv2.resize(UI['venue_far'],None,fx=.77,fy=.77,interpolation=cv2.INTER
 TABLE_ICON=cv2.resize(UI['front_icon'],None,fx=.51,fy=.51,interpolation=cv2.INTER_AREA)
 
 
-def marker(g):
-    if interaction_key(g):
+def marker(g,reader=None):
+    if interaction_key(g,reader):
         if (locate(g,TABLE_TEXT,(698,360,775,392),.78)
                 and locate(g,TABLE_ICON,(667,360,703,392),.76)
                 and not active(g) and any(has(g,k,.70) for k in ('mini_h','mini_tab','mini_alt'))):
@@ -144,7 +147,7 @@ def activate_entry(label,point,read_target,send,pause,report,*,retry=None):
 def entrance(g,reader=None):
     if menu_target(g,reader):return 'game_menu'
     if affairs_target(g,reader):return 'city'
-    if marker(g):return 'venue'
+    if marker(g,reader):return 'venue'
     if world(g):return 'world'
     return ''
 
@@ -162,15 +165,22 @@ PATH={
 def reach_table(bot,state):
     while state in PATH:
         label,target,expected=PATH[state]
-        bot.report(label)
         if target is None:
             bot.wait(lambda a,g:entrance(g)=='world','未确认大世界，未发送菜单键',3)
+            bot.report(label)
             bot.b.interact('menu')
             bot.pause(.4)
         else:
             point,_=bot.wait(lambda a,g:target(g,bot.v),f'未确认「{label}」入口，请检查游戏是否响应',12)
-            activate_entry(label,point,lambda:target(gray720(bot.sample()),bot.v),
-                           lambda p:bot.click(*p,0),bot.pause,bot.report)
+            bot.report(label)
+            def current():
+                return target(gray720(bot.sample()),bot.v)
+            def send(p,offset=False):
+                x,y=p
+                if offset and state=='game_menu':x,y=x-38,y-17
+                return bot.click(x,y,0,entry_check=lambda:same_entry(current(),p))
+            activate_entry(label,point,current,send,bot.pause,bot.report,retry=lambda p:send(p,True))
+            bot.report(f'已尝试「{label}」，等待目标页面')
         state=expected
     if state!='venue':
         raise BotError('未知的红藤入口')

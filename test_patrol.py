@@ -11,6 +11,8 @@ from PySide6.QtWidgets import QApplication, QWidget
 import win32con as wc
 
 import patrol
+import numpy as np
+import patrol_position as position
 
 
 class FakeToggle:
@@ -49,6 +51,15 @@ class Base(unittest.TestCase):
 
 
 class Routes(Base):
+    def test_duplicate_name_preserves_first_recording(self):
+        with TemporaryDirectory() as root:
+            route=patrol.write_route(root,'花园',[{'keys':['W'],'ms':500}])
+            original=route.read_bytes()
+            with self.assertRaisesRegex(ValueError,'同名'):
+                patrol.write_route(root,'花园',[{'keys':['D'],'ms':250}])
+            self.assertEqual(route.read_bytes(),original)
+            self.assertEqual(list(Path(root).resolve().iterdir()),[route])
+
     def test_roundtrip_whitelist_and_limits(self):
         with TemporaryDirectory() as root:
             folder=Path(root)/'routes'
@@ -114,6 +125,116 @@ class Routes(Base):
 
 
 class Input(Base):
+    def test_blocked_releases_original_key_before_any_recovery(self):
+        p=self.make_patrol(self.enterContext(TemporaryDirectory()))
+        win,process,user=self.target_mocks(foreground=99)
+        job=patrol._Job('play')
+        job.mark_frame(time.monotonic()+10)
+        with (patch('patrol.w',win),patch('patrol.win32process',process),
+              patch('patrol.win32api',user),patch('patrol.send') as physical,
+              patch('patrol.down',return_value=False)):
+            p._press('W',10,2,True,job)
+            job.blocked.set()
+            with self.assertRaises(patrol._Blocked):
+                p._play_ok(job,10,2,(1280,720),True)
+            self.assertIsNone(p._input)
+            self.assertFalse(job.blocked.is_set())
+            self.assertEqual([c.args[:3] for c in win.PostMessage.call_args_list],
+                             [(10,wc.WM_KEYDOWN,ord('W')),(10,wc.WM_KEYUP,ord('W'))])
+            physical.assert_not_called()
+
+    def test_yaw_and_recovery_only_post_to_original_window(self):
+        p=self.make_patrol(self.enterContext(TemporaryDirectory()))
+        win,process,user=self.target_mocks(foreground=99)
+        job=patrol._Job('play')
+        job.mark_frame(time.monotonic()+10)
+        with (patch('patrol.w',win),patch('patrol.win32process',process),
+              patch('patrol.win32api',user),patch('patrol.send') as physical,
+              patch('patrol.down',return_value=False),patch('patrol.is_game',return_value=True)):
+            p._yaw(job,10,2,(1280,720),True,2)
+            self.assertEqual([c.args for c in win.PostMessage.call_args_list],
+                             [(10,wc.WM_MOUSEMOVE,0,360<<16|x) for x in (640,671)])
+            win.PostMessage.reset_mock()
+            win.GetForegroundWindow.return_value=10
+            p._play_steps(job,10,2,(1280,720),dict(name='r',duration_ms=60,
+                steps=[dict(keys=('D',),ms=60)],correction=True),False)
+            self.assertEqual([c.args[:3] for c in win.PostMessage.call_args_list],
+                             [(10,wc.WM_KEYDOWN,ord('D')),(10,wc.WM_KEYUP,ord('D'))])
+            win.PostMessage.reset_mock()
+            def replace(*args):
+                process.GetWindowThreadProcessId.return_value=(1,999)
+            win.PostMessage.side_effect=replace
+            with self.assertRaises(patrol._Stop):p._yaw(job,10,2,(1280,720),True,2)
+            self.assertEqual(win.PostMessage.call_count,1)
+            physical.assert_not_called()
+            user.SetCursorPos.assert_not_called()
+            win.SetForegroundWindow.assert_not_called()
+
+    def test_remapped_arrow_keyup_uses_original_key_and_window(self):
+        p=self.make_patrol(self.enterContext(TemporaryDirectory()))
+        win,process,user=self.target_mocks(foreground=99)
+        with (patch('patrol.w',win),patch('patrol.win32process',process),
+              patch('patrol.win32api',user),patch('patrol.send') as physical,
+              patch.dict(patrol.VIRTUAL,walk=wc.VK_UP)):
+            p._press('W',10,2,True)
+            patrol.VIRTUAL['walk']=ord('W')
+            self.assertTrue(p._release_all())
+            physical.assert_not_called()
+            self.assertEqual([c.args[:3] for c in win.PostMessage.call_args_list],
+                             [(10,wc.WM_KEYDOWN,wc.VK_UP),(10,wc.WM_KEYUP,wc.VK_UP)])
+            self.assertTrue(all(c.args[3]&0x01000000 for c in win.PostMessage.call_args_list))
+
+    def test_record_keeps_internal_pauses_and_discards_initial_and_final_idle(self):
+        with TemporaryDirectory() as root:
+            p=self.make_patrol(root)
+            win,process,user=self.target_mocks()
+            job=patrol._Job('record')
+            job.mark_frame(10)
+            samples=iter(((),('W',),(),(),('D',),(),()))
+            held=()
+            def state(key):
+                nonlocal held
+                if key==wc.VK_F8:
+                    held=next(samples,None)
+                    return held is None
+                return any(key==patrol.VK[k] for k in held)
+            with (patch('patrol.w',win),patch('patrol.win32process',process),
+                  patch('patrol.time') as clock,patch('patrol.down',side_effect=state)):
+                clock.monotonic.side_effect=[10+i*.1 for i in range(8)]
+                steps,total,_=p._record_loop(job,10,2,(1280,720))
+            self.assertEqual(total,400)
+            recorded=patrol.load_route(patrol.write_route(root,'停顿',steps))
+            self.assertEqual([(s['keys'],s['ms']) for s in recorded['steps']],
+                             [(('W',),100),((),200),(('D',),100)])
+
+    def test_release_retries_in_original_window_and_retains_failed_keys(self):
+        with TemporaryDirectory() as root:
+            p=self.make_patrol(root)
+            win,process,user=self.target_mocks(foreground=99)
+            with (patch('patrol.w',win),patch('patrol.win32process',process),
+                  patch('patrol.win32api',user),patch('patrol.send') as physical):
+                p._press('W',10,2,True)
+                p._press('A',10,2,True)
+                win.PostMessage.side_effect=[OSError(),False,None,False,False,False]
+                self.assertFalse(p._release_all())
+                self.assertEqual(p._input['keys'],['W'])
+                win.PostMessage.side_effect=None
+                self.assertTrue(p._release_all())
+                self.assertIsNone(p._input)
+                physical.assert_not_called()
+                self.assertTrue(all(c.args[0]==10 for c in win.PostMessage.call_args_list))
+
+    def test_failed_press_still_sends_release(self):
+        with TemporaryDirectory() as root:
+            p=self.make_patrol(root)
+            win,process,user=self.target_mocks()
+            with (patch('patrol.w',win),patch('patrol.win32process',process),
+                  patch('patrol.win32api',user)):
+                win.PostMessage.side_effect=[OSError(),None]
+                with self.assertRaises(OSError):p._press('W',10,2,True)
+                self.assertEqual(win.PostMessage.call_args.args[1],wc.WM_KEYUP)
+                self.assertIsNone(p._input)
+
     def test_background_messages_are_scoped_to_original_game_window(self):
         with TemporaryDirectory() as root:
             p=self.make_patrol(root)
@@ -178,7 +299,183 @@ class Input(Base):
                 with patch('patrol.down',side_effect=lambda vk:vk==wc.VK_F8):
                     with self.assertRaises(patrol._Stop):
                         p._play_loop(job,10,2,(1280,720),route,False)
+                with patch('patrol.down',side_effect=lambda vk:vk==wc.VK_LWIN):
+                    with self.assertRaisesRegex(patrol._Stop,'组合键'):
+                        p._play_loop(job,10,2,(1280,720),route,False)
                 self.assertIsNone(p._input)
+
+
+class Positions(Base):
+    def setUp(self):
+        self.folder=Path(self.enterContext(TemporaryDirectory()))
+        self.p=self.make_patrol(self.folder)
+        self.img=np.random.default_rng(478).integers(0,256,(720,1280,3),dtype=np.uint8)
+        self.img[180:510]=np.repeat(np.repeat(self.img[:33,:128],10,axis=0),10,axis=1)
+        self.steps=[dict(keys=('W',),ms=5000)]
+        self.points=[dict(ms=i*2500,signature=position.encode(self.sample(5*i))) for i in range(3)]
+        self.route=patrol.route_document('码头',self.steps,self.points)
+
+    def sample(self,shift,vertical=0):
+        frame=self.img.copy()
+        frame[:150]=np.roll(frame[:150],(2*vertical,2*shift),axis=(0,1))
+        return position.signature(frame)
+
+    def play(self,*samples,segment=0,blocked=False):
+        job=Mock()
+        job.latest.side_effect=[(float('inf'),s) for s in samples]
+        self.actions=[]
+        def record(*args):
+            self.actions.extend(args[-2]['steps'])
+            if blocked and len(self.actions)==1:raise patrol._Blocked('wall')
+        with patch.object(self.p,'_play_ok'),patch.object(self.p,'_play_steps',side_effect=record):
+            return self.p._play_loop(job,10,2,(1280,720),dict(self.route,segment=segment),True)
+
+    def test_landmarks_recorded_by_time_not_by_step(self):
+        job=patrol._Job('record')
+        job.mark_frame(1,self.sample(0))
+        job.first_movement(1)
+        job.mark_frame(2,self.sample(2))
+        job.mark_frame(3.5,self.sample(5))
+        job.mark_frame(6,self.sample(10))
+        self.assertEqual(job.finish_landmarks(5000),self.points)
+        self.assertEqual(job.finish_landmarks(2500),self.points[:2])
+
+    def test_fast_movement_uses_observed_velocity_near_landmark(self):
+        job=patrol._Job('record')
+        job.mark_frame(1,self.sample(0))
+        job.first_movement(1)
+        job.mark_frame(3.1,self.sample(20))
+        job.mark_frame(3.5,self.sample(24))
+        points=job.finish_landmarks(2500)
+        self.assertEqual(points[-1]['velocity'],[4,0,400])
+        self.route=patrol.route_document('码头',[dict(keys=('W',),ms=2500)],points)
+        self.play(self.sample(0),self.sample(22),self.sample(24))
+        self.assertEqual(self.actions[-1],dict(keys=('W',),ms=200))
+        points[-1]['velocity']=[4,0,1500]
+        with self.assertRaises(ValueError):patrol.import_route(self.folder,self.route)
+
+    def test_private_landmarks_local_only_share_does_not_overwrite(self):
+        path=patrol.write_route(self.folder,'码头',self.steps,self.points)
+        self.p._reload_routes()
+        self.assertEqual(self.p.segment_combo.count(),2)
+        self.assertEqual(patrol.load_route(path)['landmarks'],self.points)
+        exported=patrol.export_route(self.folder,'码头')
+        self.assertEqual(exported,patrol.route_document('码头',self.steps))
+        self.assertEqual(patrol.import_route(self.folder,exported,save=True),'码头')
+        self.assertEqual(patrol.load_route(path)['landmarks'],self.points)
+        other=self.folder/'import'
+        self.assertEqual(patrol.import_route(other,exported),'码头')
+        self.assertFalse(other.exists())
+        self.assertEqual(patrol.import_route(other,exported,save=True),'码头')
+        exported['steps'][0]['keys']=['S']
+        with self.assertRaises(ValueError):patrol.import_route(other,exported,save=True)
+        self.assertEqual(patrol.load_route(other/path.name)['steps'],self.steps)
+
+    def test_invalid_landmark_or_inserted_interaction_rejected(self):
+        for bad in ([],self.points[1:],self.points[::-1],[dict(ms=0,signature='not-a-map')]):
+            with self.assertRaises(ValueError):patrol.import_route(self.folder,dict(self.route,landmarks=bad))
+        self.route['steps'][0]['keys']=['F']
+        with self.assertRaises(ValueError):patrol.import_route(self.folder,self.route)
+
+    def test_wrong_position_blank_map_or_camera_never_moves(self):
+        wrong=self.sample(0)
+        wrong[-256:]*=-1
+        symbol=self.sample(0)
+        symbol[:-256]=0
+        symbol[:-256].reshape(48,48)[10:17,10:17]=12
+        self.assertIsNone(position.offset(symbol,symbol))
+        for bad in (self.sample(3),wrong,np.zeros_like(wrong)):
+            with self.assertRaises(patrol._Stop):self.play(bad)
+            self.assertEqual(self.actions,[])
+
+    def test_resume_from_verified_landmark_only_runs_remaining_time(self):
+        self.assertEqual(self.play(self.sample(5),self.sample(10),segment=1),2500)
+        self.assertEqual(self.actions,[dict(keys=('W',),ms=2500)])
+
+    def test_corrects_once_in_measured_direction_and_checks_again(self):
+        for shift,key in ((8,'W'),(12,'S')):
+            self.play(self.sample(5),self.sample(shift),self.sample(10),segment=1)
+            self.assertEqual(self.actions[-1],dict(keys=(key,),ms=250))
+        with self.assertRaises(patrol._Stop):
+            self.play(self.sample(5),self.sample(8),self.sample(8),segment=1)
+        self.assertEqual(len(self.actions),2)
+        self.assertIsNone(position.correction(self.sample(5),self.sample(10),(0,3),self.steps))
+
+    def test_corrects_lateral_drift_and_rejects_divergence_and_turns(self):
+        s=self.sample
+        self.play(s(5),s(8,-3),s(8),s(10),segment=1)
+        self.assertEqual([step['keys'] for step in self.actions],[('W',),('D',),('W',)])
+        with self.assertRaisesRegex(patrol._Stop,'未靠近'):
+            self.play(s(5),s(8,-3),s(8,4),segment=1)
+        self.assertEqual(len(self.actions),2)
+        wrong=s(8)
+        wrong[-256:]*=-1
+        with self.assertRaisesRegex(patrol._Stop,'视角不明'):
+            self.play(s(5),wrong,segment=1)
+        self.assertEqual(len(self.actions),1)
+        turns=[dict(keys=(k,),ms=1250) for k in 'WA']
+        self.assertIsNone(position.correction(s(5),s(10),(0,3),turns,lateral=True))
+
+    def test_yaw_requires_both_flanks_and_progress_at_same_location(self):
+        s=self.sample
+        tilted=s(0)
+        sides=tilted[-256:].reshape(2,8,16)
+        sides[:]=np.roll(sides,2,axis=2)
+        with patch.object(self.p,'_yaw') as turn:
+            self.play(tilted,s(0),s(5),s(10))
+            self.assertEqual(turn.call_args.args[-1],2)
+            with self.assertRaisesRegex(patrol._Stop,'视角未恢复'):self.play(tilted,tilted)
+            self.assertEqual(self.actions,[])
+            with self.assertRaisesRegex(patrol._Stop,'转向后位置不符'):self.play(tilted,s(4))
+            self.assertEqual(turn.call_count,3)
+            sides[1]=np.roll(sides[1],-4,axis=1)
+            with self.assertRaisesRegex(patrol._Stop,'未核实录制视角'):self.play(tilted)
+            self.assertEqual(turn.call_count,3)
+
+    def test_escape_requires_side_then_forward_progress(self):
+        s=self.sample
+        self.play(s(5),s(6),s(6,2),s(8,2),s(10,2),s(10),segment=1,blocked=True)
+        self.assertEqual([(d['keys'][0],d['ms']) for d in self.actions],
+                         [('W',2500),('D',200),('W',250),('W',250),('A',250)])
+        for side in [s(6),s(6,-2)]:
+            with self.assertRaisesRegex(patrol._Stop,'侧移无效'):
+                self.play(s(5),s(6),side,segment=1,blocked=True)
+            self.assertEqual(len(self.actions),2)
+        with self.assertRaisesRegex(patrol._Stop,'仍受阻'):
+            self.play(s(5),s(6),s(6,2),s(6,2),segment=1,blocked=True)
+        self.assertEqual(len(self.actions),3)
+
+    def test_rejoin_only_adjacent_verified_straight(self):
+        self.route['landmarks'][2]['signature']=position.encode(self.sample(18))
+        self.play(self.sample(0),self.sample(18))
+        self.assertEqual(self.actions,[dict(keys=('W',),ms=2500)])
+        self.route['steps']=[dict(keys=[k],ms=2500) for k in 'WD']
+        with self.assertRaisesRegex(patrol._Stop,'小地图不匹配'):
+            self.play(self.sample(0),self.sample(18))
+        self.assertEqual(len(self.actions),1)
+
+    def test_stale_render_is_never_treated_as_wall(self):
+        for moving_actor in [True,False]:
+            win,process,user=self.target_mocks(foreground=99)
+            job=patrol._Job('play')
+            job.arm(1)
+            job.stop.wait=Mock(side_effect=[False,True])
+            cam=Mock()
+            after=self.img.copy()
+            if moving_actor:after[250:570,492:788]=255
+            cam.grab.side_effect=[self.img,after]
+            with (patch('patrol.Capture',return_value=cam),patch('patrol.locate',return_value=10),
+                  patch('patrol.is_game',return_value=True),patch('patrol.w',win),
+                  patch('patrol.win32process',process),patch('patrol.win32api',user),
+                  patch('patrol.navigation',return_value='world'),patch('patrol.active',return_value=False),
+                  patch('patrol.time') as clock):
+                clock.monotonic.side_effect=[1,1,3,3]
+                self.p._input={'keys':['W']}
+                try:self.p._capture(job)
+                finally:self.p._input=None
+            self.assertEqual(job.blocked.is_set(),moving_actor)
+            self.assertNotEqual(job.abort.is_set(),moving_actor)
+            cam.close.assert_called_once()
 
 
 class Monitor(Base):
@@ -205,9 +502,17 @@ class Monitor(Base):
               patch('patrol.is_game',return_value=True),patch('patrol.w',win),
               patch('patrol.win32process',process),patch('patrol.win32api',user),
               patch('patrol.navigation',return_value=state),patch('patrol.active',return_value=combat)):
-            p=self.make_patrol(Path(TemporaryDirectory().name))
+            p=self.make_patrol(Path(self.enterContext(TemporaryDirectory())))
             p._monitor(job)
         return job,cam
+
+    def test_slow_detection_cannot_refresh_old_capture(self):
+        with patch('patrol.time') as clock:
+            clock.monotonic.side_effect=[10,11+patrol.FRAME_MAX_AGE]
+            job,cam=self.run_monitor('world',False)
+        self.assertFalse(job.ready)
+        self.assertIn('识别超时',job.failure())
+        self.assertTrue(cam.closed)
 
     def test_monitor_rejects_lost_world_and_combat(self):
         job,cam=self.run_monitor('menu',False)

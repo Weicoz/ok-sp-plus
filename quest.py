@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 import cv2
 import numpy as np
-from vision import ROOT, Seen, match
+from vision import ROOT, Seen, match, interaction_label, keycap_text
 
 with np.load(ROOT/'quest_hud.npz') as data:
     T={k:data[k] for k in data}
@@ -66,9 +66,10 @@ def read_quest(v,img):
         text=cleaned(''.join(t for t,_,_ in v.words(img,55,182,465,211,.72,3.)))
     return Objective(line(170,10),text,distance)
 
-def interaction(obj,text,point):
+def interaction(obj,text,point,*,require_name=False):
     """Match the selected F row to this objective, including named NPCs."""
     if not text or RISK.search(text+obj.text) or complete(obj.text):return False
+    if require_name and re.search('领奖|领取|宝箱|拾取|采集|收取|交付',text):return False
     close=obj.distance is not None and obj.distance<=6
     if not close:return False
     if text in ('对话','交谈','询问','搭话','交互','谈话') and TALK.search(obj.text):
@@ -78,13 +79,24 @@ def interaction(obj,text,point):
                   '激活 点亮 启动','阅读 查看信件'):
         vals=words.split()
         if text in vals and any(w in obj.text for w in vals):return True
-    return bool(TALK.search(obj.text) and point and abs(point[0]-640)<155 and point[1]<290
+    return bool(not require_name and TALK.search(obj.text) and point and abs(point[0]-640)<155 and point[1]<290
                 and re.fullmatch(r'[\u4e00-\u9fff·]{2,10}',text)
                 and not re.search('进入|打开|开启|挑战|使用|清除|交互|翻找|拾取|搭乘|骑乘|离开|完成|选择|兑换|查看',text))
 
+def custom_badge(v,img,center,top,bottom):
+    """A single, unambiguous keycap in the prompt column (720p)."""
+    key=interaction_label().upper()
+    if not key or v is None:return None
+    tokens=[(keycap_text(s),x,y) for s,x,y in v.words(img,center-37,top,center+37,bottom,.84,3.)
+            if abs(x-center)<12 and top<=y<bottom]
+    if len(tokens)==1 and tokens[0][0]==key:
+        return tokens[0][1:]
+
+
 def option(v,img,g):
-    """A single F dialogue line, never a branch or a confirmation."""
-    f=score(g,'storykey',(730,280,810,590))
+    """A single dialogue line, never a branch or a confirmation."""
+    custom=interaction_label()!='F'
+    f=0 if custom else score(g,'storykey',(730,280,810,590))
     speech=score(g,'speech',(790,278,865,608))
     second=score(g,'more',(785,485,875,632))
     if second>.72:return Seen('对话有多个选项 · 等待手动选择')
@@ -93,8 +105,14 @@ def option(v,img,g):
     rows={round(y/32) for t,x,y in words if len(t)>=2}
     text=''.join(t for t,x,y in sorted(words,key=lambda w:w[1]))
     if len(rows)>1:return Seen('对话有多个选项 · 等待手动选择')
-    if f<.78 or speech<.79 or not rows or RISK.search(text) or len(text)>32:
+    if speech<.79 or not rows or RISK.search(text) or len(text)>32:
         return Seen('等待手动确认对话选项')
+    if custom:
+        cap=custom_badge(v,img,770,270,590)
+        if not cap or any(abs(y-cap[1])>13 for _,_,y in words):
+            return Seen('等待核对单句对话交互键')
+        return Seen('单句对话 · '+text,'F',(2*cap[0],2*cap[1]))
+    if f<.78:return Seen('等待手动确认对话选项')
     return Seen('单句对话 · '+text,'F',(1540,930))
 
 def menu(v,img):
@@ -185,12 +203,18 @@ class Quest:
             point=marker(gray)
             self.pos=point
             if RISK.search(obj.text):return Seen(obj.text+' · 等待手动处理')
-            quality,(dx,dy)=match(cv2.resize(gray[230:498,580:670],(180,536)),'f')
-            if quality>.76:
-                x,y=1160+dx+18,460+dy+18
+            custom=interaction_label()!='F'
+            if custom:
+                cap=custom_badge(v,img,632,230,498) if obj.distance is not None and obj.distance<=6 else None
+                prompt=(2*cap[0],2*cap[1]) if cap else None
+            else:
+                quality,(dx,dy)=match(cv2.resize(gray[230:498,580:670],(180,536)),'f')
+                prompt=(1160+dx+18,460+dy+18) if quality>.76 else None
+            if prompt:
+                x,y=prompt
                 options=v.words(img,x//2+73,y//2-23,x//2+269,y//2+23,.81,2.6)
                 text=cleaned(''.join(t for t,cx,cy in options if abs(cy-y//2)<11))
-                if interaction(obj,text,point):
+                if interaction(obj,text,point,require_name=custom):
                     return Seen('任务交互 · '+text,'F',(x,y))
                 if not (cfg['navigate'] and obj.distance and obj.distance>6
                         and point and WALK.search(obj.text) and not complete(obj.text)):
@@ -200,6 +224,7 @@ class Quest:
             if not (WALK.search(obj.text) or TALK.search(obj.text)):
                 return Seen(obj.text+' · 等待明确指引')
             if TALK.search(obj.text) and point and abs(point[0]-640)<150 and point[1]<190 and obj.distance is not None and obj.distance<=4:
+                if custom:return Seen('等待核对任务交互键 · '+interaction_label())
                 return Seen('询问标记人物 · '+obj.text,'F',(point[0]*2,point[1]*2))
             if '休息至' in obj.text and obj.distance is not None and obj.distance<=2:
                 return Seen(obj.text+' · 等待床边的休息提示')

@@ -5,16 +5,81 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from actions import DEFAULTS, normalize_story_settings
+from actions import DEFAULTS, Gate, normalize_story_settings
 import vision
 from vision import ANCHORS, Vision, Seen, story_summary
-from worker import Worker
+from worker import Worker, story_pointer, story_recheck
+from viewport import Viewport
 
 
 def story_frame():
     frame=np.random.default_rng(1).integers(0,50,(1440,2560,3),dtype=np.uint8)
     return frame
 
+
+def pointer_frame():
+    frame=np.zeros((720,1280,3),np.uint8)
+    pointer=ANCHORS['story_cursor']
+    frame[330:352,610:632]=pointer[:,:,None]
+    frame[330:352,610:632,0]=(pointer*.88).astype('uint8')
+    return frame
+
+
+class CursorGate(unittest.TestCase):
+    def test_background_ignores_desktop_cursor_and_arrow_alone(self):
+        visible=pointer_frame()
+        hidden=np.zeros_like(visible)
+        with patch('worker.w') as win:
+            win.GetForegroundWindow.return_value=2
+            win.GetCursorInfo.return_value=(1,3,(320,200))
+            self.assertFalse(story_pointer(1,True,hidden))
+            self.assertTrue(story_pointer(1,True,visible))
+            self.assertFalse(story_pointer(1,True,visible[:,:,::-1].copy()))
+            win.GetCursorInfo.assert_not_called()
+            win.GetForegroundWindow.return_value=1
+            win.WindowFromPoint.return_value=2
+            self.assertFalse(story_pointer(1,False,hidden))
+            win.WindowFromPoint.return_value=1
+            win.ScreenToClient.return_value=(320,200)
+            win.GetClientRect.return_value=(0,0,1280,720)
+            self.assertTrue(story_pointer(1,False,hidden))
+            win.GetCursorInfo.return_value=(0,3,(320,200))
+            self.assertFalse(story_pointer(1,False,hidden))
+
+    def test_cursor_must_still_be_visible_before_input(self):
+        prior=pointer_frame()
+        cam=Mock()
+        layout=Viewport.detect(prior)
+        seen=Seen('跳过剧情','skip',(2450,104))
+        with patch('worker.w.GetForegroundWindow',return_value=2):
+            cam.grab.return_value=prior.copy()
+            self.assertTrue(story_recheck(cam,1,True,layout,prior,seen))
+            cam.grab.return_value[38:70,1200:1250]=255
+            self.assertFalse(story_recheck(cam,1,True,layout,prior,seen))
+            cam.grab.return_value=np.zeros_like(prior)
+            self.assertFalse(story_recheck(cam,1,True,layout,prior,seen))
+            from screen import StaleFrame
+            cam.grab.side_effect=StaleFrame('waiting')
+            self.assertFalse(story_recheck(cam,1,True,layout,prior,seen))
+
+    def test_all_story_actions_need_two_visible_observations(self):
+        for action in ('skip','next','space','confirm'):
+            gate=Gate()
+            seen=Seen('剧情',action,() if action=='space' else (2400,120))
+            for i,visible in enumerate([False,False,True,False,True]):
+                self.assertIsNone(gate.choose(seen,DEFAULTS,i*.05,cursor_visible=visible))
+            self.assertEqual(gate.choose(seen,DEFAULTS,.25,cursor_visible=True),
+                             'Space' if action=='space' else 'click')
+
+    def test_summary_can_advance_before_same_button_retry(self):
+        gate=Gate()
+        arrow=Seen('跳过剧情','skip',(2450,104))
+        summary=Seen('剧情梗概 · 跳过剧情','skip',(1670,1125))
+        gate.record(arrow,'click',1.)
+        for now in [1.06,1.18,1.25]:
+            self.assertIsNone(gate.choose(arrow,DEFAULTS,now,cursor_visible=True))
+        self.assertIsNone(gate.choose(summary,DEFAULTS,1.30,cursor_visible=True))
+        self.assertEqual(gate.choose(summary,DEFAULTS,1.35,cursor_visible=True),'click')
 
 class StorySkip(unittest.TestCase):
     def test_arrows_alone_are_enough_for_skip(self):
@@ -64,6 +129,13 @@ class FastForwardTalk(unittest.TestCase):
         seen=v.scan(frame,dict(DEFAULTS,talk=True,skip=False))
         self.assertEqual((seen.action,seen.point),('skip',point))
         self.assertIn('跳过剧情',seen.label)
+
+    def test_pending_arrow_can_retry_without_waiting_for_ocr(self):
+        frame,point=self.arrow_frame()
+        v=Vision.__new__(Vision)
+        v.words=Mock(return_value=[])
+        self.assertEqual(v.scan(frame,DEFAULTS,True).point,point)
+        v.words.assert_not_called()
 
     def test_weaker_arrow_is_enough_when_pause_icon_corroborates(self):
         frame,point=self.arrow_frame()
@@ -161,7 +233,7 @@ class SetupDeferral(unittest.TestCase):
         w.configure(dict(DEFAULTS,auto_combat=True,skip=True,talk=True,background=True),
                     False,prepare=True)
         clicked=threading.Event()
-        def finish(_):return clicked.is_set()
+        def finish(_):return clicked.is_set() or cam.return_value.grab.call_count>8
         with (patch('worker.Capture') as cam,patch('worker.Vision') as vis,patch('worker.w') as win,
               patch('worker.is_game',return_value=True),patch('worker.locate',return_value=1),
               patch('worker.read_only',return_value=False),patch('worker.Setup') as setup,
@@ -170,7 +242,11 @@ class SetupDeferral(unittest.TestCase):
             win.GetForegroundWindow.return_value=2
             win.IsWindow.return_value=True
             win.IsIconic.return_value=False
-            cam.return_value.grab.return_value=np.zeros((720,1280,3),np.uint8)
+            # No cursor for two frames. It then disappears at the first
+            # pre-click recheck; only the final three frames authorize input.
+            hidden=np.zeros((720,1280,3),np.uint8)
+            visible=pointer_frame()
+            cam.return_value.grab.side_effect=[hidden,hidden,visible,visible,hidden,visible,visible,visible]
             setup.return_value.observe.return_value=None
             setup.return_value.propose.return_value=None
             setup.return_value.verified=False
@@ -178,6 +254,7 @@ class SetupDeferral(unittest.TestCase):
             send.side_effect=lambda *a,**k:clicked.set() or True
             w.loop()
         self.assertEqual(send.call_args.args[1],'click')
+        self.assertEqual(cam.return_value.grab.call_count,8)
         vis.return_value.scan.assert_called()
 
     def _setup_wait_worker(self, seen, threshold, stop_after):

@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import actions
 from key_bindings import (ACTIONS, CATALOG, DEFAULTS, FILE, OPTIONS, KeyBindings,
@@ -28,6 +28,27 @@ class KeyBase(TestCase):
 
 
 class Validation(KeyBase):
+    def test_preserves_legacy_bindings_and_reloads_swapped_movement(self):
+        original={'F':'G','todo':'F3'}
+        self.assertEqual(recover_bindings(original),dict(DEFAULTS,**original))
+        bindings=dict(DEFAULTS,walk='Up',left='D',right='A',back='K')
+        self.assertEqual(recover_bindings(bindings),bindings)
+        for key in ('F8','Escape','Ctrl','Shift','Space','8','F3','F'):
+            with self.assertRaises(ValueError):validate_binding('walk',key,bindings)
+
+    def test_arrow_key_includes_extended_flag_and_near_alias(self):
+        kb=KeyBindings(None,self.folder)
+        self.assertEqual(kb.set_binding('walk','Up'),'Up')
+        self.assertEqual(actions.SCANS['near'],actions.SCANS['walk'])
+        self.assertEqual(actions.VIRTUAL['near'],0x26)
+        with patch('actions.u.SendInput',return_value=1) as send:
+            actions.send('near',False)
+            actions.send('walk',True)
+        self.assertEqual([(c.args[1]._obj.event.key.scan,c.args[1]._obj.event.key.flags)
+                          for c in send.call_args_list],[(0x48,9),(0x48,11)])
+        kb.reset()
+        self.assertEqual(actions.VIRTUAL['near'],ord('W'))
+
     def test_key_codes_match_action_defaults(self):
         self.assertEqual(key_codes('F'),(0x21,ord('F')))
         self.assertEqual(key_codes(' f '),(0x21,ord('F')))
@@ -70,6 +91,99 @@ class Validation(KeyBase):
         self.assertEqual(out['hotel_card'],'2')
         self.assertEqual(out['dodge'],'Shift')
         self.assertEqual(recover_bindings([]),DEFAULTS)
+
+
+class Prompts(KeyBase):
+    def test_quest_requires_matching_badge_and_matching_named_target(self):
+        from quest import Quest,Objective
+        obj=Objective('桥上的调查','询问莉莉丝',3)
+        with (patch('quest.score',return_value=.93),patch('quest.marker',return_value=(640,150)),
+              patch('quest.read_quest',return_value=obj),patch('quest.match') as template):
+            for badges,text,ok in [
+                    ([('G',632,375)],'莉莉丝',True),
+                    ([('F',632,375)],'莉莉丝',False),
+                    ([('G',632,375),('F',632,405)],'莉莉丝',False),
+                    ([('G',632,375)],'陌生人',False),
+                    ([('G',632,375)],'商店',False),
+                    ([], '莉莉丝',False)]:
+                self.v.words.side_effect=[badges,[(text,742,375)]]
+                seen=Quest().scan(self.img,self.v,dict(navigate=True),10,True)
+                self.assertEqual(bool(seen.action),ok)
+                if ok:self.assertEqual((seen.action,seen.point),('F',(1264,750)))
+            obj.text='开启宝箱'
+            self.v.words.side_effect=[[('G',632,375)],[('开启宝箱',742,375)]]
+            self.assertFalse(Quest().scan(self.img,self.v,dict(navigate=True),10,True).action)
+            template.assert_not_called()
+
+    def test_single_dialogue_requires_same_row_without_alternatives(self):
+        from quest import option
+        with patch('quest.score',side_effect=lambda g,k,r: .95 if k=='speech' else .1):
+            for key,y,ok in [('G',465,True),('F',465,False),('G',490,False)]:
+                self.v.words.side_effect=[[('发生什么事',892,465)],[(key,770,y)]]
+                self.assertEqual(bool(option(self.v,self.img,self.img[:,:,0]).action),ok)
+            for words in [[('前往商店',892,465)],[('选项一',892,465),('选项二',892,515)]]:
+                self.v.words.side_effect=[words]
+                self.assertFalse(option(self.v,self.img,self.img[:,:,0]).action)
+
+    def test_custom_badge_normalization_and_ambiguity(self):
+        from vision import interaction_badge
+        for key,text in [('G','【ｇ】'),('F3','[Ｆ３]'),('F3','f3'),('H','(H)')]:
+            self.kb.set_binding('F',key)
+            self.assertTrue(interaction_badge(self.img,None,[(text,632,375)]))
+            self.assertFalse(interaction_badge(self.img,None,[(text,632,375),('F',632,375)]))
+            self.assertFalse(interaction_badge(self.img,None,[(text,732,375)]))
+            self.assertFalse(interaction_badge(self.img,None,[(text+'领取',632,375)]))
+
+    def setUp(self):
+        super().setUp()
+        import numpy as np
+        self.img=np.zeros((720,1280,3),dtype=np.uint8)
+        self.v=Mock()
+        self.kb=KeyBindings(None,self.folder)
+        self.kb.set_binding('F','G')
+
+    def test_daily_requires_matching_key_and_action(self):
+        import daily_vision as dv
+        with patch('daily_vision.locate',return_value=(718,375)) as match:
+            for key,x,ok in [('F',632,False),('G',702,False),('G',632,True)]:
+                self.v.words.return_value=[(key,x,375)]
+                for what in ('open','take'):
+                    self.assertEqual(dv.prompt(self.img,what,self.v),ok)
+            match.return_value=None
+            self.assertFalse(dv.prompt(self.img,'open',self.v))
+            match.return_value=(718,375)
+            self.kb.reset()
+            self.v.words.reset_mock()
+            self.assertTrue(dv.prompt(self.img,'open',self.v))
+            self.v.words.assert_not_called()
+
+    def test_hotel_entry_chest_and_hourglass(self):
+        import hotel,hotel_chest,hotel_entry
+        g=self.img[:,:,0]
+        with (patch('hotel_entry.dv.navigation',return_value='world'),
+              patch('hotel.room',return_value='lobby'),patch('hotel.score',return_value=.94),
+              patch('daily_vision.prompt',return_value=False)):
+            for key,ok in [('G',True),('F',False)]:
+                self.v.words.return_value=[(key,632,375),('希尔伯特旅馆',748,375)]
+                self.assertEqual(bool(hotel_entry.interaction(self.img,self.v)),ok)
+                self.assertEqual(hotel.room_objective(g,self.v,self.img)=='start',ok)
+                self.v.words.return_value=[(key,632,375),('住宿激励',733,375)]
+                self.assertEqual(hotel_chest.chest_prompt(self.v,self.img),ok)
+
+    def test_checkout_requires_two_consecutive_matching_badges(self):
+        from hotel import Checkout
+        checkout=Checkout()
+        with patch('hotel.chest_prompt',return_value=False):
+            for key,expected in [('G',''),('F',''),('G',''),('G','F')]:
+                self.v.words.return_value=[(key,632,375),('退房离店',718,375)]
+                self.assertEqual(checkout.approach(self.v,self.img).action,expected)
+
+    def test_coffee_and_vine_reject_wrong_or_ambiguous_key(self):
+        from affairs import interaction_key
+        g=self.img[:,:,0]
+        for keys,ok in [('G',True),('F',False),('GF',False),('',False)]:
+            self.v.words.return_value=[(k,632,375) for k in keys]
+            self.assertEqual(interaction_key(g,self.v),ok)
 
 
 class Storage(KeyBase):

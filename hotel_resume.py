@@ -1,34 +1,110 @@
 """Recover a lost hotel exit without ever registering or checking out."""
 import re
-from hotel_setup import TIERS, ROMAN, names, level_info, tier_target
+import numpy as np
+from hotel_setup import TIERS, ROMAN, names, level_info, tier_target, StayRetry
 from hotel_route import PREFIX, floor_number
 from vision import Seen
 
 SEARCH_TIMEOUT=10.
-PAUSE_LABEL=PREFIX+'找门超时 · 打开暂停菜单'
+CROSSING_TIMEOUT=20.
+CROSSING_LIMIT=30.
+PROGRESS_WINDOW=5.
+PAUSE_LABEL=PREFIX+'找门或过门超时 · 打开暂停菜单'
 
 
-def pause_choice(v,img,floor):
+def three_stems(img,x,y):
+    if not isinstance(img,np.ndarray):return False
+    bars=img[y:y+10,x:x+16].mean(axis=2)>145
+    peaks=np.flatnonzero(bars.sum(axis=0)>=8)
+    groups=np.split(peaks,np.flatnonzero(np.diff(peaks)>1)+1)
+    return (len(groups)==3 and all(len(b)<=2 for b in groups)
+            and all(abs(b.mean()-p)<=1.5 for b,p in zip(groups,(2,7,11)))
+            and bars.sum()<=63)
+
+
+def room_context(v,img):
+    # The 2x room label often drops one stroke of III at 1440p.
+    rows=names(v,img,(24,156,262,184),2.5)
+    # On a dark door the last I can disappear in every OCR pass. Require
+    # three thin, separated gold stems at the actual HUD label, not a
+    # cached preference. A diagonal V must not count as another stem.
+    for tier in TIERS:
+        if not any(tier+'难度'+s in rows for s in ('I','II','IIII','IIIII','')):continue
+        start=158+15*(len(tier)-6)
+        if three_stems(img,start,166):
+            return tier,3
+    found=[(tier,i) for tier in TIERS for i in range(1,len(ROMAN))
+           if tier+'难度'+ROMAN[i] in rows]
+    return found[0] if len(found)==1 else None
+
+
+def pause_choice(v,img,floor,expected=None):
     header=names(v,img,(18,25,337,250))
     if '暂停中' not in header or '进度' not in header:return
     progress=[s for s in header if re.fullmatch(r'[1-9][0-9]?/(?:8|12)',s)]
-    if len(progress)!=1:return
+    if not progress:
+        progress=names(v,img,(29,131,119,164),3)
+    if len(progress)!=1 or not re.fullmatch(r'[1-9][0-9]?/(?:8|12)',progress[0]):return
     current,total=map(int,progress[0].split('/'))
     if current!=floor or current>=total:return
     # In a full header OCR pass the narrow I of IV can disappear.
-    difficulty=names(v,img,(27,200,269,244),2.5)
-    contexts=[(tier,i) for tier in TIERS for i in range(1,len(ROMAN))
-              if tier+'难度'+ROMAN[i] in difficulty]
-    if len(contexts)!=1:return
-    rows=v.words(img,22,500,306,686,.84,2)
-    hits=[(x,y) for t,x,y in rows if t=='保留进度' and 90<x<180 and abs(y-597)<12]
-    if (len(hits)==1 and any(t=='继续' and y<555 for t,x,y in rows)
-            and any(t in ('退出战斗','退出旅馆') and y>642 for t,x,y in rows)):
-        return contexts[0],hits[0]
+    # A thin I can also vanish at 2.5x. Retry only the difficulty line;
+    # never infer a rank from the absence of a numeral.
+    missing=set()
+    extra_strokes=set()
+    # At 1440p enlarged III often turns into quotes or four/five strokes.
+    # Try 2x before the larger crops when 2.5x cannot identify a rank.
+    for scale in (2.5,2,3,3.5):
+        difficulty=names(v,img,(27,200,269,244),scale)
+        contexts=[(tier,i) for tier in TIERS for i in range(1,len(ROMAN))
+                  if tier+'难度'+ROMAN[i] in difficulty]
+        if len(contexts)>1:return
+        if contexts:
+            tier,rank=contexts[0]
+            if rank in (1,2) and three_stems(img,165+16*(len(tier)-6),218):
+                contexts=[(tier,3)]
+            if expected and expected!=contexts[0]:return
+            break
+        missing.update(tier for tier in TIERS if tier+'难度' in difficulty)
+        extra_strokes.update(tier for tier in TIERS
+                             if any(tier+'难度'+s in difficulty for s in ('IIII','IIIII')))
+    else:
+        # At 1440p the cropped III can gain strokes at every scale. Require
+        # the registered rank, full header and actual glyphs to agree.
+        if not expected:return
+        tier,rank=expected
+        if extra_strokes:
+            if tier+'难度"I' in header:
+                header=names(v,img,(18,25,337,250),1.5)
+            if (extra_strokes!={tier} or missing-{tier} or rank!=3
+                    or tier+'难度III' not in header
+                    or not three_stems(img,165+16*(len(tier)-6),218)):return
+        elif missing!={tier}:return
+        contexts=[expected]
+    for scale in (2,2.5):
+        rows=v.words(img,22,500,306,686,.84,scale)
+        hits=[(x,y) for t,x,y in rows if t=='保留进度' and 90<x<180 and abs(y-597)<12]
+        if len(hits)>1:return
+        if not hits or not any(t in ('退出战斗','退出旅馆') and y>642 for t,x,y in rows):continue
+        # The first line sometimes disappears in the full menu at 1080p.
+        # Re-read just that line instead of relaxing the three-button check.
+        if (any(t=='继续' and y<555 for t,x,y in rows)
+                or names(v,img,(81,516,157,562),1.5)==['继续']):
+            return contexts[0],hits[0]
+
+
+def weekly_overlay(v,img):
+    """Week rollover can cover the saved-room controls with a reward grid."""
+    rows=v.words(img,345,196,965,310,.8,2)
+    if not any(t=='每周报酬' and abs(x-452)<16 and abs(y-231)<10 for t,x,y in rows):return
+    if [t for t,x,y in rows if abs(y-275)<8]!=['500','1000','1500','2000','2500','3000']:return
+    if any(t=='功绩进度' and abs(x-1070)<22 and abs(y-505)<12
+           for t,x,y in v.words(img,994,469,1247,580,.8,2)):
+        return (640,577)  # blank strip below the reward grid, above difficulty tabs
 
 
 def renew(v,img,context):
-    if level_info(v,img)!=context:return
+    if not context or level_info(v,img)!=context:return
     rows=v.words(img,705,590,1275,702,.9,1.5)
     if any(s in ('登记入住','配置阵容') for s,_,_ in rows):return
     hits=[(x,y) for s,x,y in rows if s=='续订客房' and 750<x<1240 and 610<y<685]
@@ -38,30 +114,74 @@ def renew(v,img,context):
 class DoorRecovery:
     def __init__(self):
         self.used=set()
+        self.repeated=set()
+        self.retry=StayRetry()
+        self.menu_retry=StayRetry()
+        self.weekly_closed=False
         self.phase=''
         self.last=None
         self.since=self.floor=None
+        self.last_verified=None
+        self.crossing=False
+        self.extended=False
+        self.progress_at=None
         self.halted=False
-        self.context=None
+        self.context=self.expected=self.candidate=None
         self.until=self.deadline=0.
 
     def interrupt(self):
+        self.retry.cancel()
+        self.menu_retry.cancel()
         self.last=None
         self.since=None
+        self.last_verified=None
+        self.crossing=False
+        self.extended=False
+        self.progress_at=None
 
-    def watch(self,floor,searching,now):
+    def watch(self,floor,verified,now,*,approaching=False,progress=False,entry=None,reader=None,img=None):
         if self.phase:return
-        if not searching or not floor or self.floor!=floor:
-            self.since=None
-            self.last=None
+        # An unreadable fraction during walking must not keep restarting
+        # the timeout. Never act on the cached floor or carry a pending Esc.
+        flicker=(verified and not floor) or (self.crossing and not verified and floor==self.floor)
+        if flicker and self.last_verified is not None and now-self.last_verified<=1.5:
+            self.last=self.candidate=None
+            return
+        if not verified or not floor or self.floor!=floor:self.interrupt()
         self.floor=floor
-        if not searching or not floor:return
+        if not verified or not floor:return
+        self.last_verified=now
+        # Allow a full approach after a long search. Repeated corrections,
+        # or losing and reacquiring the crest, must not renew that allowance.
+        if approaching and not self.crossing:
+            self.crossing=True
+            self.last=None
+            self.since=now
         if self.since is None:self.since=now
-        if now-self.since<SEARCH_TIMEOUT:return
-        if floor in self.used:return self.stop('本层已尝试恢复，仍未找到门，请手动过门')
+        if self.crossing and self.last is None:
+            if progress:self.progress_at=now
+            if (now-self.since>=CROSSING_TIMEOUT and self.progress_at is not None
+                    and now-self.progress_at<=PROGRESS_WINDOW):
+                self.extended=True
+        timeout=(CROSSING_LIMIT if self.extended else CROSSING_TIMEOUT) if self.crossing else SEARCH_TIMEOUT
+        if now-self.since<timeout:return
+        # After a successful renewal the camera may finally show the exit.
+        # Permit one more reset for a failed crossing, never loop on a blind search.
+        if floor in self.repeated:return self.stop('本层已恢复两次，仍未过门，请手动过门')
+        if floor in self.used and not self.crossing:
+            return self.stop('本层恢复后仍未找到门，请手动过门')
+        # Use the actual registered difficulty, never a preference. When
+        # taking over mid-run require two consecutive room readings.
+        current=entry or (room_context(reader,img) if reader is not None else None)
         if self.last!=('pause',floor):
+            self.candidate=current
             self.last=('pause',floor)
-            return Seen(PREFIX+'找门超时 · 再次核对选门目标')
+            reason='过门超时' if self.crossing else '找门超时'
+            return Seen(PREFIX+reason+' · 再次核对选门目标')
+        if current!=self.candidate:
+            self.candidate=current
+            return Seen(PREFIX+'再次核对原层级和难度')
+        self.expected=current
         return Seen(PAUSE_LABEL,'menu')
 
     def stop(self,text):
@@ -79,40 +199,96 @@ class DoorRecovery:
         """Do not reuse a cached menu hit after the mouse idle wait."""
         if not self.last or not self.context:return False
         key,previous=self.last
+        if key=='weekly':
+            return not self.weekly_closed and weekly_overlay(v,img)==previous
         if key=='save':
-            choice=pause_choice(v,img,self.floor)
-            if not choice or choice[0]!=self.context:return False
-            point=choice[1]
+            choice=pause_choice(v,img,self.floor,self.expected)
+            point=choice[1] if choice and choice[0]==self.context else None
         elif key=='tier':
             point=tier_target(v,img,self.context[0])
         elif key=='renew':
             point=renew(v,img,self.context)
+            if self.phase=='renew' and not self.retry.matches(point):
+                self.retry.cancel()
+                return False
         else:return False
-        return bool(point and max(abs(x-y) for x,y in zip(point,previous))<=6)
+        valid=bool(point and max(abs(x-y) for x,y in zip(point,previous))<=6)
+        if key in ('save','tier') and key==self.phase and not valid:self.menu_retry.cancel()
+        return valid
 
     def record(self,now):
         key=self.last[0]
+        if key=='weekly':
+            self.weekly_closed=True
+            self.last=None
+            self.until=now+1.2
+            return
+        first=key!=self.phase
         if key=='pause':
+            self.retry=StayRetry()
+            if self.floor in self.used:self.repeated.add(self.floor)
             self.used.add(self.floor)
             self.context=None
+        if key in ('save','tier'):
+            if first:self.menu_retry=StayRetry()
+            self.menu_retry.record(self.last[1],now)
+        if key=='renew':self.retry.record(self.last[1],now)
         self.phase=key
         self.last=None
         self.until=now+(.45 if key=='pause' else 1.2)
         # Both saving and renewing can include a long loading screen.
-        self.deadline=now+(9 if key=='pause' else 60)
+        # An already verified save button can still wait up to ten seconds
+        # for the user's cursor to become idle. Its position is rechecked.
+        if first:self.deadline=now+(20 if key=='pause' else 60)
+
+    def same_menu_point(self,v,img):
+        if self.phase=='save':
+            choice=pause_choice(v,img,self.floor,self.context)
+            if choice and choice[0]==self.context:return choice[1]
+        elif self.phase=='tier':
+            return tier_target(v,img,self.context[0])
 
     def observe(self,v,img,g,stage,now):
-        if now>=self.deadline:return self.stop('未能确认保留进度或续订客房，已停止，未结算')
+        if now>=self.deadline:
+            reason={'pause':('已识别保留进度，未能完成点击，请检查鼠标是否空闲'
+                             if self.context else '未能核对暂停页进度、难度或保留进度按钮'),
+                    'save':'保留进度后未找到原层级或续订客房',
+                    'tier':'未确认原层级和难度的续订客房按钮',
+                    'renew':'续订后未确认返回原房间'}
+            return self.stop(f'第 {self.floor} 间 · '+reason.get(self.phase,'未能确认恢复页面')+'，已停止，未结算')
+        if self.phase=='renew':
+            if stage or v is None:self.retry.cancel()
+            point=self.retry.poll(now,lambda:renew(v,img,self.context))
+            if point:
+                self.last=('renew',point)
+                return Seen(PREFIX+'续订客房','click',tuple(2*n for n in point))
+        if self.phase in ('save','tier') and self.menu_retry.point:
+            if stage or v is None:self.menu_retry.cancel()
+            point=self.menu_retry.poll(now,lambda:self.same_menu_point(v,img))
+            if point:
+                self.last=(self.phase,point)
+                label='保留进度' if self.phase=='save' else '返回'+self.context[0]
+                return Seen(PREFIX+label,'click',tuple(2*n for n in point))
+            if self.menu_retry.point:return Seen(PREFIX+'等待恢复页面更新')
         if now<self.until or v is None:return Seen(PREFIX+'等待恢复页面更新')
+        if self.phase in ('save','tier') and not stage:
+            blank=weekly_overlay(v,img)
+            if blank:
+                if self.weekly_closed:return self.stop('每周报酬仍遮挡续订，请手动关闭')
+                return self.confirm('weekly','点击空白处关闭每周报酬',blank)
         if self.phase=='pause':
-            choice=pause_choice(v,img,self.floor)
+            choice=pause_choice(v,img,self.floor,self.expected)
             if choice:
                 context,pt=choice
                 if self.context!=context:self.last=None
                 self.context=context
                 return self.confirm('save','保留进度',pt)
         elif self.phase=='renew':
-            if stage in ('doors','approach','start') and floor_number(g,img,v)==self.floor:
+            if stage in ('doors','approach','start','event') and floor_number(g,img,v)==self.floor:
+                current=room_context(v,img)
+                if current and self.context and current!=self.context:
+                    self.last=None
+                    return Seen(PREFIX+'续订后层级或难度不符，等待重新核对')
                 if self.last==('returned',self.floor):
                     self.phase=''
                     self.interrupt()
@@ -126,4 +302,5 @@ class DoorRecovery:
                 pt=tier_target(v,img,self.context[0])
                 if pt:return self.confirm('tier','返回'+self.context[0],pt)
         self.last=None
-        return Seen(PREFIX+'等待核对暂停菜单、续订客房或原房间')
+        target={'pause':'暂停菜单和保留进度','save':'已保存的原层级','tier':'续订客房','renew':'返回原房间'}
+        return Seen(PREFIX+f'第 {self.floor} 间 · 等待核对'+target.get(self.phase,'恢复页面'))

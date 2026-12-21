@@ -50,6 +50,13 @@ class Takeover(TestCase):
     def clicks(self):
         return [c.args[0] for c in self.b.click.call_args_list]
 
+    def test_failed_score_requires_complete_set_of_labels(self):
+        from affairs import service_screen
+        keys=('failed','score_label','score_orders','score_continue')
+        self.assertEqual(service_screen(scene(*keys)),'failed_score')
+        for missing in keys:
+            self.assertNotEqual(service_screen(scene(*(key for key in keys if key!=missing))),'failed_score')
+
     def test_score_requires_labels_and_continue_prompt_not_just_complete(self):
         from affairs import service_screen
         labels=('complete','score_label','score_orders','score_continue')
@@ -255,7 +262,7 @@ class Takeover(TestCase):
         self.bot._run_session.assert_not_called()
 
     def test_no_old_reward_actions_in_daily_task(self):
-        self.task.plan=Plan('peak',1,10,exact_ten=True)
+        self.task.plan=Plan('peak',1,10,daily_activity=True)
         for page in (reward(),self.paid,dialog()):
             self.route(page)
             with patch('affairs.time.monotonic',side_effect=count(0,1)):

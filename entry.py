@@ -15,7 +15,7 @@ from win32com.shell import shell, shellcon
 from PySide6.QtCore import QObject, Signal
 from screen import (Capture, cv2, is_game, locate, psutil,
                     read_only, w, win32api, win32process)
-from actions import down, send, wc
+from actions import down, send, wc, _attack_app_state
 from simple_combat import page
 from vision import Vision
 from viewport import Viewport, client_point, game_frame, physical_shape, task_frame
@@ -201,7 +201,7 @@ def title_caption(tokens):
     return ''.join(s for _,s in parts).replace(' ','').upper()
 
 
-def classify(rows,launcher=False,reward=(),*,read_title=None):
+def classify(rows,launcher=False,reward=(),*,read_title=None,read_logo=None):
     """OCR centres use 1280 x 720 coordinates. Only positive matches can click."""
     rows=[(re.sub(r'\s+','',s),x,y) for s,x,y in rows]
     words=''.join(s for s,_,_ in rows)
@@ -257,9 +257,23 @@ def classify(rows,launcher=False,reward=(),*,read_title=None):
     # The CN title screen has an English caption, often split into 2–3 OCR boxes.
     if (one('登出',1190,287,1275,337) and one('公告',1190,159,1275,203)
             and one('设置',1190,224,1275,269)):
-        # Full-frame OCR sometimes drops TO. Require the complete caption even
-        # on retry and never act on the side menu alone.
-        if title_caption(rows)=='CLICKTOSTART' or (read_title and title_caption(read_title())=='CLICKTOSTART'):
+        caption=title_caption(rows)
+        if caption=='CLICKTOSTART':
+            return Cue('enter',(640,509))
+        local=title_caption(read_title()) if read_title else ''
+        if local=='CLICKTOSTART':
+            return Cue('enter',(640,509))
+        # CN 1.0.0.36 can show the title without any start caption. Only
+        # accept the unobstructed logo, complete side menu and version footer.
+        if (not caption and not local
+                and one('修复',1190,354,1275,408) and one('退出',1190,638,1275,693)
+                and one(r'版本号[:：]\d+(?:\.\d+){2,3}',24,655,205,709)
+                and not re.search('登录|登陆|账号|帐号|验证|协议|连接|异常|断线|错误|维护|重连',words)
+                and not any(290<x<990 and 130<y<600
+                            and not (580<=x<=700 and 295<=y<=358 and re.fullmatch('[白门日]银之城',s))
+                            and not (560<=x<=720 and 355<=y<=390 and s.upper()=='SILVERPALACE')
+                            for s,x,y in rows)
+                and (one('白银之城',580,295,700,358) or (read_logo and read_logo()))):
             return Cue('enter',(640,509))
     btn=one(ENTRY,275,414,1205,693)
     if btn:
@@ -318,7 +332,12 @@ def recognize(img,launcher,reader):
         rows=reader.words(small,466,478,815,542,.78,2.5)
         if title_caption(rows)=='CLICKTOSTART':return rows
         return reader.words(small,470,480,810,537,.78,1.5)
-    return classify(reader.words(small,0,0,1280,720,.79),launcher,read_title=read_title)
+    def read_logo():
+        # Animation behind the lettering can hide the logo from full-frame OCR.
+        labels=reader.words(small,450,230,835,420,.70,1)
+        return any(s=='白银之城' and 580<=x<=700 and 295<=y<=358 for s,x,y in labels)
+    return classify(reader.words(small,0,0,1280,720,.79),launcher,read_title=read_title,
+                    read_logo=read_logo)
 
 
 class Flow:
@@ -383,6 +402,26 @@ def multiple_game_windows():
     windows=[]
     w.EnumWindows(lambda h,_:windows.append(h) if is_game(h) else None,None)
     return len(windows)>1
+
+
+def sole_current_game(pids):
+    """Only ignore older, windowless clients. A minimized game still counts."""
+    h=locate()
+    if not h:return None
+    try:
+        _,pid=owner(h)
+        if pid not in pids:return None
+        started=psutil.Process(pid).create_time()
+        if any(psutil.Process(other).create_time()>=started for other in pids-{pid}):
+            return None
+        windows=[]
+        w.EnumWindows(lambda handle,_:windows.append(handle),None)
+        for other in windows:
+            if other!=h and w.GetClassName(other)=='UnrealWindow' and owner(other)[1] in pids:
+                return None
+        return h,pid,started
+    except (w.error,psutil.Error):
+        return None
 
 
 def is_launcher(hwnd,path):
@@ -474,8 +513,17 @@ def click(identity,point,shape,stop,valid,background=False,*,idle_cursor=None):
 
 def retry_monthly(identity,cue,layout,stop,refresh,*,cursor_sync=True):
     """Retry a verified monthly page once without activating the game."""
-    h=identity[0]
     if cue.kind not in CARDS or not cue.monthly_days:return 'changed'
+    return _retry_background(identity,cue,layout,stop,refresh,cursor_sync)
+
+
+def retry_title(identity,cue,layout,stop,refresh,*,cursor_sync=True):
+    if cue.kind!='enter' or not cue.point:return 'changed'
+    return _retry_background(identity,cue,layout,stop,refresh,cursor_sync,title=True)
+
+
+def _retry_background(identity,cue,layout,stop,refresh,cursor_sync,*,title=False):
+    h=identity[0]
     def ready():
         return (not stop.is_set() and is_game(h) and owner(h)==identity and not read_only(h)
                 and w.GetForegroundWindow()!=h and not w.IsIconic(h) and w.IsWindowEnabled(h)
@@ -489,7 +537,19 @@ def retry_monthly(identity,cue,layout,stop,refresh,*,cursor_sync=True):
             return 'busy'
     if not ready() or not refresh() or not ready():return 'changed'
     if cursor_sync and (old!=w.GetCursorPos() or last!=win32api.GetLastInputInfo()):return 'changed'
-    sent=click(identity,cue.point,layout,stop,is_game,True,idle_cursor=old)
+    if title:
+        # A background title screen may ignore both ordinary and aligned clicks.
+        # Send the app notification only on this verified retry. Never take focus.
+        target=win32process.GetWindowThreadProcessId(h)
+        if target[1]!=identity[1] or not _attack_app_state(h,target,True):return 'changed'
+        try:
+            if stop.wait(.12) or not ready():return 'changed'
+            sent=click(identity,cue.point,layout,stop,is_game,True,idle_cursor=old)
+            if sent:stop.wait(.15)
+        finally:
+            _attack_app_state(h,target,False)
+    else:
+        sent=click(identity,cue.point,layout,stop,is_game,True,idle_cursor=old)
     return 'sent' if sent else 'changed'
 
 
@@ -583,6 +643,7 @@ class Entry(QObject):
 
     def loop(self,path,folder):
         background=getattr(getattr(self,'plan',None),'background',False)
+        self.game_launcher_path=path
         valid_path=None
         valid_launcher=lambda h:is_launcher(h,valid_path)
         cams=(Capture(),Capture(validator=valid_launcher))
@@ -590,7 +651,7 @@ class Entry(QObject):
         pending_card=None
         card_retried=set()
         monthly_kind=''
-        allow_start=getattr(getattr(self,'plan',None),'launch',True)
+        allow_start=getattr(getattr(self,'plan',None),'launch',True) and not getattr(self,'account_locked',False)
         previous_layout=None
         last=''
         def show(text):
@@ -605,6 +666,7 @@ class Entry(QObject):
         deadline=started+300
         loading_limit=started+1200
         overlap_since=None
+        candidate=None
         focus_tried=set()
         manual_login=None
         retried_config=False
@@ -638,16 +700,22 @@ class Entry(QObject):
                 if binding() is not None:
                     if not locate():return '绑定窗口已关闭或最小化，请还原游戏或重新绑定'
                     pids={binding()[1]}
+                matched=None
                 if len(pids)>1:
-                    # Closed clients may linger after a patch. Do not focus,
-                    # launch or click until only one process remains.
                     if multiple_game_windows():return '发现多个游戏窗口，请只保留一个'
                     if overlap_since is None:overlap_since=now
                     if now-overlap_since>=RESTART_GRACE:return '多个游戏进程仍未退出，已停止'
-                    flow.previous=None
-                    show('等待旧游戏进程退出，暂不操作')
-                    continue
-                overlap_since=None
+                    matched=None if flow.wait_exit else sole_current_game(pids)
+                    if not candidate or candidate[0]!=matched:
+                        candidate=(matched,now)
+                        flow.previous=None
+                        world_since=None
+                    if not matched or now-candidate[1]<2:
+                        show('正在核对唯一游戏窗口' if matched else
+                             f'检测到 {len(pids)} 个游戏进程，等待确认唯一窗口（最多 {int(RESTART_GRACE)} 秒）')
+                        continue
+                else:
+                    overlap_since=candidate=None
                 if flow.wait_exit:
                     pid,when=flow.wait_exit
                     if pid in pids:
@@ -664,6 +732,7 @@ class Entry(QObject):
                     opened=False
                 if watch and now>watch[0]:return watch[1]
                 h=locate()
+                if matched and (h!=matched[0] or owner(h)!=matched[:2]):continue
                 if binding() is not None and not h:return '当前会话的游戏窗口不可用，已停止'
                 launcher=not h
                 if h:
@@ -683,7 +752,9 @@ class Entry(QObject):
                     if valid_path is None:
                         show('游戏未启动 · 正在检查官方启动器')
                         valid_path=path if official(path) else discover()
-                        if valid_path:valid_path=launcher_entry(valid_path)
+                        if valid_path:
+                            valid_path=launcher_entry(valid_path)
+                            self.game_launcher_path=valid_path
                         # Recheck the game after potentially slow shortcut discovery.
                         if game_pids() or locate():continue
                     if not valid_path:return '未找到官方启动器，请在「设置 → 游戏启动器」选择 Launcher.exe 或 SilverPalaceLauncherCN.exe'
@@ -744,12 +815,19 @@ class Entry(QObject):
                 if not launcher:img=layout.frame(img)
                 cue=self.detect(img,launcher,reader)
                 if self.stop.is_set():return STOP
+                if matched and (cue.kind not in ('world','resume') or sole_current_game(pids)!=matched):
+                    flow.previous=None
+                    world_since=None
+                    show('存在其他游戏进程，仅接手已进入游戏的唯一窗口')
+                    continue
                 if not valid(h) or (w.GetForegroundWindow()!=h)!=bg or owner(h)!=identity or w.IsIconic(h):
                     flow.previous=None
                     continue
                 if pending_card and (not bg or pending_card[:2]!=(identity,layout)
                                      or not pending_card[2].matches(cue)):
                     pending_card=None
+                if getattr(self,'account_locked',False) and cue.kind in (*LOGIN_HINTS,'enter','confirm'):
+                    return '轮换期间登录状态改变，请重新核对账号'
                 auto_login=(cue.kind=='saved_login' and not launcher and allow_start and
                             cue.point and cue.account_key is not None and self.login_sent is None)
                 if cue.kind in LOGIN_HINTS and not auto_login:
@@ -850,7 +928,19 @@ class Entry(QObject):
                 if now-captured>1.3 or (not bg and pressed()):continue
                 if cue.kind=='confirm':save('confirm',img)
                 retry=cue.kind=='enter' and flow.pending_enter is not None
-                if not click(identity,cue.point,layout,self.stop,valid,bg):
+                if retry and bg and not launcher:
+                    def refresh_title():
+                        try:raw=cams[0].grab(h)
+                        except RuntimeError:return False
+                        return (Viewport.detect(raw)==layout and
+                                cue.matches(self.detect(layout.frame(raw),False,reader)))
+                    attempt=retry_title(identity,cue,layout,self.stop,refresh_title,
+                                        cursor_sync=getattr(self.plan,'cursor_sync',True))
+                    if attempt!='sent':
+                        flow.previous=None
+                        if attempt=='busy':show('游戏入口 · 等待鼠标空闲后复核标题页')
+                        continue
+                elif not click(identity,cue.point,layout,self.stop,valid,bg):
                     flow.previous=None
                     show('窗口状态变化，重新识别' if background else '请保持目标窗口在前台，等待鼠标空闲')
                     continue

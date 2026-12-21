@@ -2,6 +2,7 @@
 import ctypes
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import game_mute
 
@@ -68,6 +69,43 @@ class FakeBackend:
 class GameMuteBehavior(unittest.TestCase):
     def assert_released(self,backend):
         self.assertTrue(all(proxy.released for proxy in backend.created))
+
+    def test_switch_outputs_and_retry_only_owned_instance(self):
+        backend=FakeBackend()
+        speaker=backend.add(100,'speaker')
+        gm=game_mute.GameMute(backend)
+        gm.tick(100,True)
+        backend.states.remove(speaker)
+        headset=backend.add(100,'headset')
+        original=backend.add(100,'original',muted=True)
+        gm.tick(100,True)
+        self.assertTrue(headset.muted)
+        speaker.fail_next_set=True
+        gm.tick(100,False)
+        self.assertTrue(speaker.muted)
+        self.assertFalse(headset.muted)
+        gm.tick(100,False)
+        backend.states.append(speaker)
+        gm.tick(100,False)
+        self.assertFalse(speaker.muted)
+        self.assertTrue(original.muted)
+        self.assert_released(backend)
+
+    def test_rebind_before_failed_restore_retries(self):
+        backend=FakeBackend()
+        game=backend.add(100,'game')
+        unrelated=backend.add(200,'game',muted=True)
+        gm=game_mute.GameMute(backend)
+        gm.tick(100,True)
+        game.fail_next_get=True
+        gm.tick(100,False)
+        gm.tick(100,True)
+        self.assertTrue(game.muted)
+        gm.close()
+        self.assertFalse(game.muted)
+        self.assertTrue(unrelated.muted)
+        self.assertEqual(backend.set_calls,[('game',True),('game',False)])
+        self.assert_released(backend)
 
     def test_mutes_only_target_pid_and_restores_on_mute_false(self):
         backend=FakeBackend()
@@ -152,6 +190,8 @@ class GameMuteBehavior(unittest.TestCase):
         gm.tick(100,True)
         gm.tick('bad',True)
         self.assertFalse(a.muted)
+        gm.tick(100.1,True)
+        self.assertFalse(a.muted)
         gm.close()
         gm.close()
         gm.tick(100,True)
@@ -176,6 +216,7 @@ class GameMuteBehavior(unittest.TestCase):
         backend.fail_sessions=False
         good.fail_next_set=True
         gm.close()
+        self.assertFalse(good.muted)
         self.assertEqual(backend.closed,1)
         self.assert_released(backend)
         self.assertTrue(any('静音' in line or '恢复' in line for line in logs.output))
@@ -195,6 +236,35 @@ class GameMuteBehavior(unittest.TestCase):
 
 
 class CoreAudioVtable(unittest.TestCase):
+    def test_one_disconnected_device_or_session_does_not_block_others(self):
+        backend=game_mute._CoreAudio()
+        def collect(handle,index,pid,result):
+            if index==0:raise OSError("session disconnected")
+            result.append((handle,index,pid))
+        with patch.object(game_mute.os,'name','nt'),patch.object(game_mute,'_release'), \
+             patch.object(backend,'_ensure'),patch.object(backend,'_create_enumerator',return_value=1), \
+             patch.object(backend,'_endpoints',return_value=2),patch.object(backend,'_count',return_value=2), \
+             patch.object(backend,'_item',side_effect=[OSError("unplugged"),3]), \
+             patch.object(backend,'_manager',return_value=4),patch.object(backend,'_session_enum',return_value=5), \
+             patch.object(backend,'_collect',collect):
+            self.assertEqual(backend.sessions(42),[(5,1,42)])
+
+    def test_shared_process_session_with_matching_pid_is_not_muted(self):
+        backend=game_mute._CoreAudio()
+        def invoke(ptr,index,restype,types,args):
+            if index==4:
+                args[1]._obj.value=101
+                return 0
+            self.assertEqual(index,14)
+            args[0]._obj.value=42
+            return 0x0889000D
+        result=[]
+        with patch.object(game_mute,'_release'),patch.object(game_mute,'_com_call',invoke), \
+             patch.object(game_mute,'_query_interface',return_value=10) as query:
+            backend._collect(1,0,42,result)
+        self.assertFalse(result)
+        query.assert_called_once()
+
     def test_session_uses_volume_slots_and_releases_once(self):
         state={'muted':False,'calls':[],'released':0}
         def set_mute(_this,mute,_event):

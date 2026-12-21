@@ -8,11 +8,176 @@ Windows WASAPI Process Loopback 只采集指定游戏 PID，并将单声道 PCM 
 from __future__ import annotations
 
 import math
+import json
+from pathlib import Path
 import threading
+import time
+from bisect import bisect_left
 
 import numpy as np
+from config_store import atomic_write_text
 
 __all__ = ["SoundObserver"]
+
+
+class _CueSamples:
+    """Fixed training set followed by prospective validation, never game input."""
+    TRAIN = 20
+    VERIFY = 50
+    NEGATIVES = 300
+    BANDS = 32
+    WINDOW = .08
+    EXCLUDE = .35
+
+    def __init__(self, folder):
+        self.path = Path(folder) / 'combat_audio.json' if folder else None
+        self.reset()
+        if not self.path or not self.path.exists():
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding='utf8'))
+            if not isinstance(data, dict) or data['version'] != 1:
+                raise ValueError
+            train, counts = data['train'], data['counts']
+            if not isinstance(train, list) or len(train) != 2:
+                raise ValueError
+            for samples in train:
+                if not isinstance(samples, list) or len(samples) > self.TRAIN:
+                    raise ValueError
+                if any(not isinstance(row, list) or len(row) != self.BANDS or
+                       any(type(v) is not int or not 0 <= v <= 255 for v in row)
+                       or not any(row) for row in samples):
+                    raise ValueError
+            matrix = np.asarray(counts)
+            if matrix.shape != (3, 3) or matrix.dtype.kind != 'i' or np.any((matrix < 0) | (matrix > 10**9)):
+                raise ValueError
+            if matrix.any() and min(map(len, train)) < self.TRAIN:
+                raise ValueError
+            self.train, self.counts = train, matrix.astype(np.int64)
+        except (ValueError, KeyError, TypeError, OSError, OverflowError):
+            self.error = '本机声音样本无法读取，请清空后重新观察'
+            self.blocked = True
+
+    def reset(self):
+        self.train = [[], []]
+        self.model = None
+        self.counts = np.zeros((3, 3), dtype=np.int64)
+        self.dirty = self.blocked = False
+        self.error = ''
+        self.saved_at = 0.
+        self.interrupt()
+
+    def interrupt(self):
+        self.rate = None
+        self.unsupported = False
+        self.tail = np.empty(0, np.float32)
+        self.pending = self.control = None
+        self.last_mark = -math.inf
+
+    def save(self, force=False):
+        if not self.path or not self.dirty or self.blocked:
+            return
+        now = time.monotonic()
+        if not force and now - self.saved_at < 10:
+            return
+        self.saved_at = now
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            # No PCM, device IDs, process IDs, window handles or timestamps.
+            data = dict(version=1, train=self.train, counts=self.counts.tolist())
+            atomic_write_text(self.path, json.dumps(data, separators=(',', ':')))
+            self.dirty = False
+            self.error = ''
+        except OSError:
+            self.error = '本机声音样本保存失败，当前统计仅在内存中'
+
+    def mark(self, when, label):
+        self.control = None  # discard a control just before a real cue
+        if when - self.last_mark >= self.EXCLUDE:
+            self.pending = label
+        elif self.pending is not None and self.pending != label:
+            self.pending = None  # two different labels in one window
+        self.last_mark = when
+
+    def features(self, segment):
+        # 80 ms at any supported sample rate gives 20 FFT bins per 250 Hz band.
+        if float(np.max(np.abs(segment))) < .002:
+            return None
+        power = np.abs(np.fft.rfft(segment * np.hanning(len(segment)))) ** 2
+        bands = power[:self.BANDS*20].reshape(self.BANDS, 20).sum(axis=1)
+        if bands.sum() < 1e-9:
+            return None
+        return np.rint(np.sqrt(bands / bands.sum()) * 255).astype(np.uint8).tolist()
+
+    def feed(self, mono, rate, start):
+        if self.blocked or rate < 16000:
+            self.interrupt()
+            self.unsupported = rate < 16000
+            return
+        if self.rate is not None and self.rate != rate:
+            self.interrupt()
+        self.rate = rate
+        self.unsupported = False
+        size = round(rate * self.WINDOW)
+        start -= self.tail.size / rate
+        audio = np.concatenate((self.tail, mono))
+        end = (len(audio) // size) * size
+        for i in range(0, end, size):
+            when = start + (i + size) / rate
+            if self.pending is not None:
+                self.add(self.pending, self.features(audio[i:i+size]))
+                self.pending = None
+            elif self.control is not None:
+                if when - self.control[0] >= self.EXCLUDE:
+                    self.add(2, self.control[1])
+                    self.control = None
+            elif self.EXCLUDE + self.WINDOW <= when - self.last_mark <= 8:
+                # Sample only near combat prompts, never count menus or long
+                # stretches of digital silence as correct rejections.
+                sample = self.features(audio[i:i+size])
+                if sample is not None:
+                    self.control = when, sample
+        self.tail = audio[end:].copy()
+
+    def add(self, label, sample):
+        if min(map(len, self.train)) < self.TRAIN:
+            if label != 2 and sample is not None and len(self.train[label]) < self.TRAIN:
+                self.train[label].append(sample)
+                self.dirty = True
+            return
+        if self.model is None:
+            means = np.mean(self.train, axis=1)
+            self.model = means / np.linalg.norm(means, axis=1, keepdims=True)
+        prediction = 2
+        if sample is not None:
+            scores = self.model @ sample / np.linalg.norm(sample)
+            if max(scores) >= .90 and abs(scores[0] - scores[1]) >= .12:
+                prediction = int(np.argmax(scores))
+        self.counts[label, prediction] += 1
+        self.dirty = True
+
+    def report(self):
+        actual = self.counts.sum(axis=1)
+        predicted = self.counts.sum(axis=0)
+        fp = self.counts[2, :2].sum() / max(1, actual[2])
+        passed = actual[2] >= self.NEGATIVES and fp <= .01 and not self.error and not self.unsupported
+        lines = []
+        for i, name in enumerate(('化解', '闪避')):
+            precision = self.counts[i, i] / max(1, predicted[i])
+            recall = self.counts[i, i] / max(1, actual[i])
+            passed = passed and actual[i] >= self.VERIFY and precision >= .98 and recall >= .95
+            rates = f'精确率 {precision:.1%}，召回率 {recall:.1%}' if actual[i] else '等待验证'
+            lines.append(f'{name} · 训练 {len(self.train[i])}/{self.TRAIN}，独立验证 {actual[i]} 次，{rates}')
+        controls = f'误报率 {fp:.1%}' if actual[2] else '等待验证'
+        lines.append(f'未检测到画面提示的对照 {actual[2]} 次，{controls}')
+        lines.append(f'每类验证至少 {self.VERIFY} 次，精确率 ≥98%，召回率 ≥95%，'
+                     f'对照至少 {self.NEGATIVES} 次且误报率 ≤1%')
+        lines.append('验证达标 · 仅观察，未启用发键' if passed else '尚未达标 · 仅观察，不发键')
+        if self.error:
+            lines.append(self.error)
+        if self.unsupported:
+            lines.append('当前采样率低于 16 kHz，仅显示峰值统计，暂停频谱验证')
+        return lines
 
 
 class SoundObserver:
@@ -28,7 +193,7 @@ class SoundObserver:
     MIN_MARKS = 5
     MIN_AUDIO_S = 2.0
 
-    def __init__(self, *, align_window=ALIGN_WINDOW_S, threshold=PEAK_THRESHOLD):
+    def __init__(self, *, align_window=ALIGN_WINDOW_S, threshold=PEAK_THRESHOLD, folder=None):
         self._align_window = float(align_window)
         self._threshold = float(threshold)
         if not (math.isfinite(self._align_window) and self._align_window > 0):
@@ -39,6 +204,7 @@ class SoundObserver:
         self._pid = None
         self._running = False
         self._stopped = False
+        self._samples = _CueSamples(folder)
         self._reset_locked()
 
     @property
@@ -52,9 +218,14 @@ class SoundObserver:
             return self._running
 
     def _reset_locked(self):
+        self._samples.interrupt()
         self._marks = []
         self._peaks = []
         self._audio_seconds = 0.0
+        self._gap_seconds = 0.0
+        self._last_feed = time.monotonic()
+        self._last_signal = None
+        self._skipped = 0
         self._armed = True
         self._last_peak = -math.inf
 
@@ -63,7 +234,7 @@ class SoundObserver:
         if isinstance(pid, bool) or not isinstance(pid, (int, np.integer)):
             raise TypeError("pid 必须是正整数")
         pid = int(pid)
-        if pid <= 0:
+        if not 0 < pid <= 0xFFFFFFFF:
             raise ValueError("pid 必须是正整数")
         with self._lock:
             self._reset_locked()
@@ -76,6 +247,21 @@ class SoundObserver:
         with self._lock:
             self._running = False
             self._stopped = True
+            self._samples.interrupt()
+            self._samples.save(force=True)
+
+    def clear_samples(self):
+        with self._lock:
+            # A capture callback can still arrive before the next UI tick.
+            self._running = False
+            self._stopped = True
+            self._samples.reset()
+            self._reset_locked()
+            if self._samples.path:
+                try:
+                    self._samples.path.unlink(missing_ok=True)
+                except OSError:
+                    self._samples.error = '声音样本文件清理失败'
 
     def mark(self, action: str):
         """记录 guard/dodge 画面提示出现的时刻（当前音频流时间）。"""
@@ -85,9 +271,13 @@ class SoundObserver:
         if move not in self.ACTIONS:
             raise ValueError("action 仅支持 guard 或 dodge")
         with self._lock:
-            if self._stopped:
+            if not self._running:
                 return
-            self._marks.append((self._audio_seconds, move))
+            if time.monotonic() - self._last_feed > self._align_window:
+                self._skipped += 1
+                return
+            self._marks.append((self._audio_seconds + self._gap_seconds, move))
+            self._samples.mark(self._audio_seconds + self._gap_seconds, self.ACTIONS.index(move))
 
     @staticmethod
     def _sample_rate(value):
@@ -137,9 +327,22 @@ class SoundObserver:
         rate = self._sample_rate(sample_rate)
         mono = self._mono(pcm)
         with self._lock:
-            if self._stopped or mono.size == 0:
+            if not self._running or mono.size == 0:
                 return
-            started = self._audio_seconds
+            now = time.monotonic()
+            duration = mono.size / rate
+            gap = now - self._last_feed - duration
+            if gap > self._align_window:
+                # Never pair an old visual cue with the first sound after
+                # a device change. Gaps are not counted as captured samples.
+                self._gap_seconds += gap
+                self._armed = True
+                self._samples.interrupt()
+            self._last_feed = now
+            if np.max(np.abs(mono)) > 1e-5:
+                self._last_signal = now
+            started = self._audio_seconds + self._gap_seconds
+            self._samples.feed(mono, rate, started)
             frame = max(1, int(round(rate * self.FRAME_S)))
             hop = max(1, int(round(rate * self.HOP_S)))
             release = self._threshold * self.RELEASE_RATIO
@@ -156,12 +359,16 @@ class SoundObserver:
                             self._last_peak = when
                 elif level < release:
                     self._armed = True
-            self._audio_seconds = started + mono.size / rate
+            self._audio_seconds += duration
 
     def _stats(self):
         pairs = []
         for mark_index, (mark_at, _action) in enumerate(self._marks):
-            for peak_index, peak_at in enumerate(self._peaks):
+            first = bisect_left(self._peaks, mark_at - self._align_window - 1e-9)
+            for peak_index in range(first, len(self._peaks)):
+                peak_at = self._peaks[peak_index]
+                if peak_at > mark_at + self._align_window + 1e-9:
+                    break
                 delta = abs(peak_at - mark_at)
                 if delta <= self._align_window + 1e-9:
                     pairs.append((delta, mark_index, peak_index))
@@ -192,16 +399,25 @@ class SoundObserver:
         """返回中文统计；样本不足时明确提示。"""
         with self._lock:
             stats = self._stats()
+            self._samples.save()
+            validation = self._samples.report()
             pid = self._pid
             if self._running:
                 state = f"观察中（PID={pid}）"
+                now = time.monotonic()
+                if not self._audio_seconds or now - self._last_feed > 2:
+                    state += " · 等待游戏音频数据"
+                elif self._last_signal is None or now - self._last_signal > 2:
+                    state += " · 当前音频静音，请检查游戏音量"
             elif self._stopped:
                 state = "已停止"
             else:
                 state = "未启动"
+            skipped = self._skipped
             enough = (
                 stats["marks"] >= self.MIN_MARKS
                 and stats["audio_seconds"] >= self.MIN_AUDIO_S
+                and self._last_signal is not None
             )
         lines = [
             "音频观察（仅记录，不发键）",
@@ -222,9 +438,11 @@ class SoundObserver:
                 f"{label}({action})：提示 {total} 次，命中 {hit} 次，漏报 {total - hit} 次"
             )
         lines.append(f"对齐窗口：±{self._align_window * 1000:.0f} 毫秒")
+        if skipped:
+            lines.append(f"音频中断期间跳过 {skipped} 次画面提示")
         if not enough:
             lines.append(
                 f"样本不足：至少需要 {self.MIN_MARKS} 次提示和 "
                 f"{self.MIN_AUDIO_S:.0f} 秒音频，当前结论仅供参考"
             )
-        return "\n".join(lines)
+        return "\n".join(lines + validation)

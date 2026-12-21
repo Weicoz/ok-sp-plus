@@ -47,6 +47,27 @@ class CoffeeEntry(unittest.TestCase):
             return frames[self.b.interact.call_count+self.b.click.call_count]
         self.b.grab.side_effect=current
 
+    def test_daily_hub_requires_home_and_recognized_destination(self):
+        import daily,daily_vision as dv
+        city=canvas()
+        paste(city,UI['affairs'],609,259)
+        paste(city,UI['city_title'],68,30)
+        for frame,expected in [(city,'city_activity'),(scene('heading','card'),'city_affairs')]:
+            self.assertFalse(daily.coffee_hub(cv2.cvtColor(frame,cv2.COLOR_GRAY2BGR),None))
+            paste(frame,dv.T['home'],*dv.T['xy_home'])
+            img=cv2.cvtColor(frame,cv2.COLOR_GRAY2BGR)
+            self.assertEqual(daily.start_stage(img,None,dv.Plan()),expected)
+
+    def test_daily_only_skips_when_city_is_still_verified(self):
+        from affairs import Plan,CafePageTimeout,CafeHubBlocked
+        self.task.plan=Plan('peak',1,10,daily_activity=True)
+        self.task.entry_point=(641,268)
+        self.task.wait=Mock(side_effect=[('city',None),CafePageTimeout('万能事务')])
+        self.task.entry_target=Mock(return_value=self.task.entry_point)
+        with self.assertRaises(CafeHubBlocked):self.task.enter()
+        self.assertEqual(self.b.click.call_count,2)
+        self.assertFalse(self.task.spent)
+
     def test_full_route_with_one_short_step(self):
         menu=canvas()
         for k,x,y in (('menu',238,202),('gear',1039,217)):
@@ -184,12 +205,12 @@ class CoffeeEntry(unittest.TestCase):
 
     def test_no_cursor_sync_on_daily_or_when_disabled(self):
         from affairs import Plan
-        for plan in (Plan('daily',1,0),Plan('peak',1,10,exact_ten=True)):
+        for plan in (Plan('daily',1,0),Plan('peak',1,10,daily_activity=True)):
             self.task.plan=plan
             self.task.click_entry('game_menu','城中动向',(300,400),retry=True)
             self.assertEqual(self.b.click.call_args.args,((262,383),))
             self.assertNotIn('retry_check',self.b.click.call_args.kwargs)
-            self.assertEqual('entry_check' in self.b.click.call_args.kwargs,not plan.exact_ten)
+            self.assertIn('entry_check',self.b.click.call_args.kwargs)
 
     def test_f8_during_pre_click_delay(self):
         self.route(scene('heading','card'))
@@ -300,12 +321,27 @@ class CoffeeEntry(unittest.TestCase):
 
     def test_daily_roam_start_stays_single_press(self):
         from affairs import Plan
-        self.task.plan=Plan('peak',1,10,exact_ten=True)
+        self.task.plan=Plan('peak',1,10,daily_activity=True)
         self.bot.analyzer.detect_entry.return_value.is_menu=True
-        self.feed(scene('cafe','peak','peak_start'))
+        self.route(scene('cafe','peak','peak_start'),canvas())
+        self.bot.analyzer.analyze.return_value.step='step1'
         with patch('affairs.balance',return_value=10):
             self.assertEqual(self.task.enter(),'peak')
-        self.b.click.assert_called_once_with(self.b.config.entry.click)
+        self.b.click.assert_called_once()
+        self.assertIn('entry_check',self.b.click.call_args.kwargs)
+
+    def test_daily_roam_missed_start_verifies_then_retries_once(self):
+        from affairs import Plan
+        self.task.plan=Plan('peak',1,30,daily_activity=True,retry_cursor=True)
+        self.bot.analyzer.detect_entry.return_value.is_menu=True
+        menu=scene('cafe','peak','peak_start')
+        self.route(menu,menu,canvas())
+        self.bot.analyzer.analyze.return_value.step='step1'
+        with patch('affairs.balance',return_value=12):
+            self.assertEqual(self.task.enter(),'peak')
+        self.assertEqual(self.b.click.call_count,2)
+        self.assertIn('retry_check',self.b.click.call_args.kwargs)
+        self.assertEqual((self.task.done,self.task.spent),(0,0))
 
     def test_failure_is_distinct_from_paid_receipt(self):
         labels=('failed','failure_note','obtained','exit','retry')
@@ -399,7 +435,7 @@ class CoffeeEntry(unittest.TestCase):
 
     def test_daily_roam_and_unconfigured_session_keep_failure_page(self):
         from affairs import Plan
-        for plan in (None,Plan('peak',1,10,exact_ten=True)):
+        for plan in (None,Plan('peak',1,10,daily_activity=True)):
             self.task.plan=plan
             self.feed(scene('failed','failure_note','obtained','exit','retry'))
             with self.assertRaisesRegex(core.BotError,'营业失败'):

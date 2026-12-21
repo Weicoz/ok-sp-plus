@@ -20,7 +20,7 @@ TASKS = {
     'daily': Task('每日任务', '可从登录、月卡、历练、派遣或奖励页接手', Icon.CALENDAR, 'manual'),
     'coffee': Task('咖啡工坊', '日常与峰值营业，可从导航、制作或结算页接手', Icon.CAFE, 'manual'),
     'auto_combat': Task('自动战斗', '简化模式进攻，跟随「后台运行」设置', Icon.GAME, 'trigger', 'battle'),
-    'talk': Task('跳过剧情', '检测到跳过按钮、右上角快进或剧情梗概时自动点击并确认', Icon.CHAT, 'trigger'),
+    'talk': Task('跳过剧情', '游戏光标出现后，自动点击跳过按钮、右上角快进或剧情梗概中的跳过剧情', Icon.CHAT, 'trigger'),
     'quest': Task('跟随追踪任务', '根据任务目标和紫色标记移动', Icon.MOVE, 'trigger', 'explore'),
     'hotel': Task('希尔伯特旅馆', '推荐编队、自动过门与房间战斗', Icon.HOME, 'manual', 'battle'),
 }
@@ -226,7 +226,7 @@ class Tasks(QWidget):
             self.p.entry_note('尚未启动，核对预算后点右上角「运行任务」')
             return
         if key=='vine' and self.p.vine_claim.isChecked() and not self.p.brewing:
-            notice='将忽略体力预算，领到不足 5 点' if self.p.vine_rounds.value()==0 else '已开启体力领奖，请核对预算'
+            notice='已开启领奖，将消耗空闲行程至不足 5 点'
             self.p.vine_status.setText(notice+'。确认后点击右上角「自动闯关」。')
             return
         if key=='coffee' and self.p.cafe_claim.isChecked() and not self.p.brewing:
@@ -245,6 +245,7 @@ class Tasks(QWidget):
             button.refresh()
             name = ('停止' if stop else '查看消耗预算' if paid else action.text())
             if k=='vine' and paid and not stop:name='查看领奖设置'
+            if k=='coffee' and paid and not stop:name='查看保留体力设置'
             button.setToolTip(self.spec[k].name+' · '+name)
             button.setAccessibleName(button.toolTip())
         for k, action in self.actions.items():

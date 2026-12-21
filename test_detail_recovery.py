@@ -41,17 +41,23 @@ class Details(TestCase):
 
     def test_switch_waits_for_new_target_and_rechecks_cost(self):
         plan=dv.Plan(group='重案回顾',name='告别与焚毁',budget=60,tier=3)
-        r=Mock(plan=plan,at_detail=True)
+        from daily import Ledger
+        r=Mock(plan=plan,at_detail=True,book=Ledger(plan))
         old=(plan.name,2,60,180)
         def stable(read,reason):
-            self.assertIsNone(read(None))
+            # The first check re-reads weekly quota even when the caller already
+            # verified the title. After switching, reject a stale difficulty.
+            if r.click.called:self.assertIsNone(read(None))
             return read(None)
         r.stable.side_effect=stable
-        with patch.object(dv,'detail',side_effect=[old,(plan.name,3,60,180)]):
+        with patch.object(dv,'detail',side_effect=[old,old,(plan.name,3,60,180)]), \
+                patch.object(dv,'weekly_remaining',side_effect=[3,2]):
             Route.enter(r,old)
+        self.assertEqual(r.book.weekly_remaining,2)
         self.assertEqual(r.click.call_args_list,[call(106,224),call(1110,660)])
         r.click.reset_mock()
-        with patch.object(dv,'detail',side_effect=[old,(plan.name,3,30,180)]):
+        with patch.object(dv,'detail',side_effect=[old,old,(plan.name,3,30,180)]), \
+                patch.object(dv,'weekly_remaining',return_value=2):
             with self.assertRaisesRegex(RuntimeError,'消耗不符'):Route.enter(r,old)
         r.click.assert_called_once_with(106,224)
 

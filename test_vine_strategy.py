@@ -6,6 +6,52 @@ from unittest import TestCase
 from vine_rules import DECK,Rules,best,pattern,plan,_choices
 
 
+class GrowthStrategy(TestCase):
+    cards='AY AR QY TR TG 7B 6Y 4G'.split()
+
+    def test_growth_shop_is_opt_in_and_role_specific(self):
+        from vine import SEALS,shop_order
+        from collections import Counter
+        for mode in ('smart','flush','classic'):
+            self.assertNotIn('孤行之冠',shop_order(mode,Counter(),hero=5))
+        for hero,level,second in ((5,1,'同乐之冠'),(5,2,'饱和集'),(2,1,'二进之冠')):
+            order=shop_order('growth',Counter(),hero=hero,difficulty=level)
+            self.assertEqual(order[:2],('孤行之冠',second))
+            self.assertFalse(set(order)&SEALS)
+
+    def test_requires_confirmed_crown_and_keeps_a_winning_hand(self):
+        for mode in ('growth','smart'):
+            self.assertEqual(plan(self.cards,Rules(),150,4,3,strategy=mode)[1].name,'双发')
+        rules=Rules(informants=('orphan',))
+        move=plan(self.cards,rules,300,4,2,strategy='growth')[1]
+        self.assertEqual((move.name,len(move.picks),move.score),('散证',5,357))
+        rules.unscored=4
+        finish=plan(self.cards,rules,750,1,0,strategy='growth')[1]
+        self.assertEqual(finish.name,'双发')
+        self.assertEqual(finish.score,82*18)
+
+    def test_only_unpaired_non_straight_non_flush(self):
+        from vine_rules import growth_choice
+        rules=Rules(informants=('orphan','alliance'))
+        for hand in ('AY 2G 3Y 4B 5R','6Y 7G 8Y 9B TR','AY AR 3G 4B 7R','AY 8R 7Y 5R 2Y'):
+            self.assertIsNone(growth_choice(hand.split(),rules))
+        self.assertIsNone(growth_choice(self.cards,Rules()))
+
+    def test_growth_only_once_after_progress(self):
+        from vine import Vine,VinePlan
+        from types import SimpleNamespace
+        game=Vine(SimpleNamespace(),None,VinePlan(strategy='growth'),None)
+        game.pending_growth=(2,3)
+        game.confirm_growth(2,3)
+        self.assertEqual(game.unscored,0)
+        game.confirm_growth(2,2)
+        game.confirm_growth(2,1)
+        self.assertEqual(game.unscored,4)
+        game.pending_growth=(2,1)
+        game.confirm_growth(3,4)
+        self.assertEqual(game.unscored,8)
+
+
 class Strategy(TestCase):
     cards=tuple('AY AR QY TR TG 7B 6Y 4G'.split())
 
@@ -142,6 +188,41 @@ class QuickStrategy(TestCase):
         self.assertTrue(set(move.picks)<=set(range(8)))
         self.assertEqual(self.decide(hand,900,plays=1,discards=1).name,'弃牌')
 
+    def test_planning_does_not_depend_on_machine_speed_or_nested_redraw(self):
+        from unittest.mock import patch
+        with patch('vine_rules.time.monotonic') as timer,patch('vine_rules._redraw') as nested:
+            self.decide('AY AR QB QG 9G 7B 6Y 4G',1200,plays=2,effects=('pair_mult',))
+        timer.assert_not_called()
+        nested.assert_not_called()
+
+    def test_ten_cards_keep_four_of_a_suit_and_drop_at_most_five(self):
+        hand='AY 9Y 6Y 2Y KR 8R 3G 7G TB 4B'
+        move=self.decide(hand,1500,plays=3,discards=2,strategy='flush')
+        self.assertEqual((move.name,move.picks),('弃牌',(5,6,7,8,9)))
+
+    def test_do_not_break_a_made_flush_to_draw_another(self):
+        hand='AY QY 9Y 5Y 2Y JR 8R 6R 4G 3B'
+        for strategy in ('smart','flush'):
+            move=self.decide(hand,1300,plays=3,discards=2,strategy=strategy,effects=('blood',))
+            self.assertEqual((move.name,move.picks),('同族',(0,1,2,3,4)))
+
+    def test_last_stand_saves_double_pair_for_tripled_final_play(self):
+        cards='AB KY KB 9Y 9G 6R 5G 4G'.split()
+        rules=Rules(informants=('last_stand',),discards=2)
+        for strategy in ('classic','smart','flush'):
+            first=plan(cards,rules,489,2,2,strategy=strategy)[1]
+            self.assertEqual((first.picks,first.score),((0,),21))
+            last=plan(cards[1:],rules,468,1,2,strategy=strategy)[1]
+            self.assertEqual((last.name,last.score),('双发',468))
+        self.assertFalse(rules.last_play)
+
+    def test_final_play_always_tries_redraw_before_a_certain_loss(self):
+        for strategy in ('smart','flush'):
+            move=self.decide('AY QY 9Y 5Y 2Y JR 8R 6R 4G 3B',5000,
+                             plays=1,discards=1,strategy=strategy)
+            self.assertEqual(move.name,'弃牌')
+            self.assertTrue(1<=len(move.picks)<=5)
+
     def test_full_forecast_compares_a_synergy_play_without_discards(self):
         from unittest.mock import patch
         cards='AB KY KB 9Y 9G 6R 5G 4G'.split()
@@ -190,6 +271,27 @@ class QuickStrategy(TestCase):
 
 
 class FullRoundRollout(TestCase):
+    def test_first_simulated_refill_uses_the_actual_plays_left(self):
+        from vine_rules import Choice,_play_out
+        cards='AB KY KB 9Y 9G 6R 5G 4G'.split()
+        rules=Rules(informants=('last_stand',))
+        move=Choice('散证',(0,),21)
+        self.assertEqual(_play_out(cards,rules,489,2,0,('2R',),move,full=True),(489,0))
+        self.assertEqual(_play_out(cards,rules,489,3,0,('2R',),move,full=True),(177,1))
+
+    def test_paired_decks_exclude_seen_cards_and_balance_first_draw(self):
+        from vine_rules import _samples,FACE_CARDS
+        cards='AY 9Y 6Y 2Y 8R 3G 7G TB'.split()
+        seen=FACE_CARDS | {'9R','8G'}
+        available=set(DECK)-seen-set(cards)
+        decks=_samples(cards,seen,48)
+        self.assertEqual(decks,_samples(cards,seen,48))
+        self.assertEqual(len(decks),48)
+        self.assertEqual({d[0] for d in decks[:len(available)]},available)
+        for deck in decks:
+            self.assertEqual(len(deck),len(available))
+            self.assertEqual(set(deck),available)
+
     def test_low_score_play_can_preserve_kings_for_the_last_hand(self):
         try:
             from vine_rules import Choice,_play_out

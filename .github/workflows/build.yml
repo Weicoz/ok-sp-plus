@@ -24,8 +24,18 @@ jobs:
         with:
           fetch-depth: 0
 
+      - uses: actions/checkout@v6
+        with:
+          repository: ok-oldking/pyappify-action
+          ref: b5cdc88a19d855e43e60810f1d93e1638f991323
+          path: .ci-pyappify
+          persist-credentials: false
+
+      - name: Enable the native launcher for HTTP and ZIP packages
+        run: python .github/scripts/native_launcher.py .ci-pyappify
+
       - name: Build with PyAppify Action
-        uses: ok-oldking/pyappify-action@b5cdc88a19d855e43e60810f1d93e1638f991323
+        uses: ./.ci-pyappify
         with:
           version: v2.0.1
           add_version_name: true

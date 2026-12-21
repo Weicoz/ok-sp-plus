@@ -1,0 +1,280 @@
+diff --git a/src-tauri/src/app_service.rs b/src-tauri/src/app_service.rs
+index ac85797..cedd628 100644
+--- a/src-tauri/src/app_service.rs
++++ b/src-tauri/src/app_service.rs
+@@ -430,6 +430,26 @@ async fn backup_invalid_app_config(config_path: &Path) -> Result<PathBuf> {
+ #[tauri::command]
+ pub async fn load_app() -> Result<App, Error> {
+     let _load_guard = APP_LOAD_LOCK.lock().await;
++    // HTTP and ZIP installations have no Git checkout. Keep the display state
++    // in memory only. The package updater owns the installed version.
++    if let Some(dir) = crate::portable::package_dir() {
++        let mut app = crate::portable::read_saved(&dir)?;
++        let manifest: serde_json::Value =
++            serde_json::from_slice(&fs::read(dir.join("pyappify-package.json"))?)?;
++        if app.name != "ok-sp" || manifest["app"].as_str() != Some(app.name.as_str()) {
++            return Err(err!("Unexpected package identity"));
++        }
++        app.current_version = manifest["version"].as_str().map(str::to_owned);
++        app.available_versions = app.current_version.iter().cloned().collect();
++        app.icon = "icons/icon.png".to_string();
++        app.installed = true;
++        app.running = is_app_running(&app.name).await;
++        app.auto_start = false;
++        app.update_method = "HTTP_PACKAGE".to_string();
++        *APP.lock().await = Some(app.clone());
++        emit_app().await;
++        return Ok(app);
++    }
+     {
+         let app = APP.lock().await.clone();
+         if app.is_some() {
+@@ -678,7 +698,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
+         }
+
+         info!("Auto-starting app '{}' after delay.", app_name);
+-        if let Err(e) = start_app(app_handle, app_name.clone()).await {
++        if let Err(e) = start_app(app_handle, app_name.clone(), None).await {
+             error!("Auto-start for app '{}' failed: {:?}", app_name, e);
+         }
+     });
+@@ -1694,7 +1714,17 @@ except BaseException as _error:
+ }
+
+ #[tauri::command]
+-pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Error> {
++pub async fn start_app(app_handle: AppHandle, app_name: String, settings: Option<bool>) -> Result<(), Error> {
++    if let Some(dir) = crate::portable::package_dir() {
++        let lock = get_app_lock(&app_name).await?;
++        let _guard = lock.lock().await;
++        crate::portable::start_package(&dir, settings.unwrap_or(false))?;
++        if !check_running_on_start(&app_name).await? {
++            return Err(err!("OK-SP did not start"));
++        }
++        emit_success_finish!(app_name);
++        return Ok(());
++    }
+     AUTO_START_CANCELLED.store(true, AtomicOrdering::SeqCst);
+     *AUTO_START_CHECKED.lock().await = true;
+     info!("Attempting to start app: {}", app_name);
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 0843519..b5f2392 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -700,7 +700,7 @@ pub async fn run() {
+                     const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+                     let _ = std::process::Command::new("icacls")
+-                        .args([".", "/grant", "Users:(OI)(CI)F"])
++                        .args(["EBWebView", "/grant", "Users:(OI)(CI)M"])
+                         .current_dir(cwd)
+                         .creation_flags(CREATE_NO_WINDOW)
+                         .output();
+@@ -752,7 +752,9 @@ pub async fn run() {
+                 tokio::spawn(app_service::periodically_update_app_running_status(
+                     app_handle.clone(),
+                 ));
+-                tokio::spawn(app_service::watch_app_config_changes());
++                if portable::package_dir().is_none() {
++                    tokio::spawn(app_service::watch_app_config_changes());
++                }
+                 if let Some(options) = initial_request {
+                     tauri::async_runtime::spawn(handle_forwarded_request(options));
+                 }
+diff --git a/src-tauri/src/portable.rs b/src-tauri/src/portable.rs
+index 3c3e343..11f7350 100644
+--- a/src-tauri/src/portable.rs
++++ b/src-tauri/src/portable.rs
+@@ -1,9 +1,31 @@
+-//! Portable archives start the bundled interpreter without starting Tauri.
++//! Interactive HTTP and ZIP installs use Tauri. Tasks still start the bundled interpreter.
+ use anyhow::{ensure, Context, Result};
+ use pyappify_core::{app::App, path::find_script_or_executable, process::RemovePythonEnvsExt};
+ use std::{env, fs, path::Path, process::Command};
+ use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
++pub fn package_dir() -> Option<std::path::PathBuf> {
++    let exe = env::current_exe().ok()?;
++    let dir = exe.parent()?.join("data/apps").join(exe.file_stem()?);
++    dir.join("pyappify-package.json").is_file().then_some(dir)
++}
++
++pub fn read_saved(dir: &Path) -> Result<App> {
++    let data = fs::read(dir.join("app.json")).context("Missing app.json")?;
++    let mut saved: serde_json::Value = serde_json::from_slice(&data)?;
++    // Legacy portable builds wrote null for this optional timestamp.
++    if let Some(fields) = saved.as_object_mut() {
++        if fields.get("last_start").is_some_and(serde_json::Value::is_null) {
++            fields.remove("last_start");
++        }
++    }
++    Ok(serde_json::from_value(saved)?)
++}
++
++pub fn start_package(dir: &Path, settings: bool) -> Result<()> {
++    launch(&env::current_exe()?, dir, true, settings)
++}
++
+ pub fn try_launch() -> bool {
+     let Ok(exe) = env::current_exe() else {
+         return false;
+@@ -13,10 +35,19 @@ pub fn try_launch() -> bool {
+     };
+     let app_dir = root.join("data/apps").join(name);
+     let package = app_dir.join("pyappify-package.json").is_file();
+-    if !package && !app_dir.join("pyappify-portable.json").is_file() {
++    if package && env::args_os().len() == 1 {
++        return false;
++    }
++    let task = env::args_os().skip(1).any(|arg| {
++        let s = arg.to_string_lossy();
++        matches!(s.as_ref(), "-t" | "--task" | "--headless" | "--self-test")
++            || s.starts_with("--schedule-wake=") || s.starts_with("--task=")
++    });
++    if !package && !app_dir.join("pyappify-portable.json").is_file()
++        && !(task && app_dir.join("app.json").is_file()) {
+         return false;
+     }
+-    if let Err(error) = launch(&exe, &app_dir, package) {
++    if let Err(error) = launch(&exe, &app_dir, package, false) {
+         let message = format!("Could not start the portable app.\n\n{error:#}\n\nExtract the complete archive and try again.\0");
+         let wide = message.encode_utf16().collect::<Vec<_>>();
+         unsafe {
+@@ -32,9 +63,9 @@ pub fn try_launch() -> bool {
+     true
+ }
+
+-fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
++fn launch(exe: &Path, dir: &Path, package: bool, settings: bool) -> Result<()> {
+     let state = dir.join("app.json");
+-    let saved: App = serde_json::from_slice(&fs::read(&state).context("Missing app.json")?)?;
++    let saved = read_saved(dir)?;
+     let working = dir.join("working");
+     let yaml = working.join("pyappify.yml");
+     let config = if yaml.is_file() {
+@@ -96,6 +127,12 @@ fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
+     }
+     if package {
+         command.env("PYAPPIFY_PACKAGE_DIR", dir);
++        if args.is_empty() {
++            command.env("OKSP_NATIVE_PARENT", std::process::id().to_string());
++            if settings {
++                command.env("OKSP_OPEN_UPDATES", "1");
++            }
++        }
+     } else if !dir.join("repo").exists() {
+         if let Some(version) = &saved.current_version {
+             command
+diff --git a/src-tauri/src/utils/window.rs b/src-tauri/src/utils/window.rs
+index b58412b..1b2529f 100644
+--- a/src-tauri/src/utils/window.rs
++++ b/src-tauri/src/utils/window.rs
+@@ -210,9 +210,9 @@ pub fn update_start_menu_shortcuts(
+     let shortcut_path = shortcut_dir.join(format!("{shortcut_name}.lnk"));
+     write_app_shortcut(
+         &shortcut_path,
+-        &target_path,
+-        arguments,
+-        &working_dir,
++        &std::env::current_exe()?,
++        None,
++        &std::env::current_dir()?,
+         &shortcut_name,
+         icon_path.as_deref(),
+         run_as_admin,
+diff --git a/src/App.tsx b/src/App.tsx
+index d6c4996..503b537 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -160,7 +160,7 @@ function App() {
+         );
+     };
+
+-    const handleStartApp = async (appName: string) => {
++    const handleStartApp = async (appName: string, settings = false) => {
+         clearMessages();
+         setActionLoading(appName, true);
+         setStartingAppName(appName);
+@@ -168,7 +168,7 @@ function App() {
+         setIsStartAppProcessRunning(true);
+         setInlineConsoles(prev => ({...prev, [appName]: 'start'}));
+
+-        await invokeTauriCommandWrapper<void>("start_app", {appName}, () => {},
++        await invokeTauriCommandWrapper<void>("start_app", {appName, settings}, () => {},
+             (errorMessage, rawError) => {
+                 console.error(`Failed to start app ${appName}:`, rawError);
+                 addConsoleLog({message: `ERROR: Failed to start app: ${errorMessage}`, app_name: appName, error: true, finished: true});
+@@ -658,7 +658,7 @@ function App() {
+                         selectedTargetVersion={selectedTargetVersions[app.name] || ''}
+                         onOpenWebsite={handleOpenWebsite}
+                         onPreferenceChange={(updateMethod, autoStart) => handleAppPreferenceChange(app.name, updateMethod, autoStart)}
+-                        onStart={() => handleStartApp(app.name)}
++                        onStart={settings => handleStartApp(app.name, settings)}
+                         onStop={() => handleStopApp(app.name)}
+                         onOpenConsole={() => handleOpenRunningAppConsole(app.name)}
+                         onInstall={() => handleInstallClick(app)}
+diff --git a/src/AppCard.tsx b/src/AppCard.tsx
+index 818b29c..920906f 100644
+--- a/src/AppCard.tsx
++++ b/src/AppCard.tsx
+@@ -66,7 +66,7 @@ interface AppCardProps {
+     selectedTargetVersion: string;
+     onOpenWebsite: () => void;
+     onPreferenceChange: (updateMethod: string | null, autoStart: boolean | null) => void;
+-    onStart: () => void;
++    onStart: (settings?: boolean) => void;
+     onStop: () => void;
+     onOpenConsole: () => void;
+     onInstall: () => void;
+@@ -115,6 +115,7 @@ export default function AppCard({
+ }: AppCardProps) {
+     const {t} = useTranslation();
+
++    const httpPackage = app.update_method === 'HTTP_PACKAGE';
+     const isEffectivelyInstalling = app.running && !app.installed;
+     const persistedActionType = getVersionActionType(
+         app.update_target_version ?? '',
+@@ -177,7 +178,7 @@ export default function AppCard({
+                                 ) : (
+                                     <Typography variant="h6" noWrap>{app.name}</Typography>
+                                 )}
+-                                {app.installed && !app.running && (
++                                {!httpPackage && app.installed && !app.running && (
+                                     <FormControlLabel
+                                         sx={{m: 0}}
+                                         control={(
+@@ -228,7 +229,7 @@ export default function AppCard({
+                                     {consoleButton}
+                                 </>
+                             ) : (
+-                                <Button variant="contained" color="success" startIcon={actionIcon(<PlayArrow/>)} onClick={onStart} disabled={disableRowActions || !app.current_version}>{t("Start App")}</Button>
++                                <Button variant="contained" color="success" startIcon={actionIcon(<PlayArrow/>)} onClick={() => onStart()} disabled={disableRowActions || !app.current_version}>{t("Start App")}</Button>
+                             )
+                         ) : isEffectivelyInstalling ? (
+                             consoleButton
+@@ -241,7 +242,7 @@ export default function AppCard({
+                         {app.installed && !app.running && app.profiles?.length > 1 && (
+                             <Button variant="outlined" color="secondary" size="small" startIcon={actionIcon(<Cached/>)} onClick={onChangeProfile} disabled={disableRowActions}>{t("Change Profile")}</Button>
+                         )}
+-                        {app.installed && (
++                        {!httpPackage && app.installed && (
+                             <Tooltip title={t('Delete')}>
+                                 <span>
+                                     <IconButton color="error" onClick={onDelete} disabled={disableRowActions || app.running} sx={outlinedIconButtonSx}>
+@@ -270,7 +271,15 @@ export default function AppCard({
+                             flexDirection: inlineConsoleKind ? 'column' : undefined,
+                         }}
+                     >
+-                        {!app.running && (
++                        {!app.running && httpPackage && (
++                            <Stack direction="row" spacing={2} sx={{alignItems: 'center'}}>
++                                <Button variant="outlined" onClick={() => onStart(true)} disabled={disableRowActions}>
++                                    打开助手更新设置
++                                </Button>
++                                <Typography variant="body2">GitHub / Mirror 酱 · 在助手「关于」页选择版本</Typography>
++                            </Stack>
++                        )}
++                        {!app.running && !httpPackage && (
+                             <Stack direction={{xs: 'column', sm: 'row'}} spacing={1} sx={{alignItems: {xs: 'stretch', sm: 'center'}}}>
+                                 <FormControl size="small" sx={{minWidth: {xs: '100%', sm: 220}}} disabled={disableUpdateControls}>
+                                     <InputLabel>{t('Update Method')}</InputLabel>

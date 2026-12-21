@@ -1,7 +1,6 @@
 """Persistent, validated key bindings that update actions.SCANS and VIRTUAL.
 
-Only the seven gameplay/navigation keys below are configurable. Movement keys,
-F8/Esc and other fixed keys stay reserved. The page is mounted by the host.
+The short forward step always follows the forward binding. F8/Esc stay reserved.
 """
 from pathlib import Path
 import json
@@ -15,10 +14,12 @@ from panel_kit import Button, caption, label, layout, rule, scroll, surface
 
 FILE='key_bindings.json'
 LABELS={'F':'交互','settings_prev':'菜单左','settings_next':'菜单右',
-        'todo':'待办','hotel_card':'旅馆选卡','Space':'跳跃','dodge':'闪避'}
+        'todo':'待办','hotel_card':'旅馆选卡','Space':'跳跃','dodge':'闪避',
+        'walk':'前进与短步','left':'向左','back':'后退','right':'向右'}
 ACTIONS=tuple(LABELS)
 DEFAULTS={'F':'F','settings_prev':'Q','settings_next':'E','todo':'F2',
-          'hotel_card':'2','Space':'Space','dodge':'Shift'}
+          'hotel_card':'2','Space':'Space','dodge':'Shift',
+          'walk':'W','left':'A','back':'S','right':'D'}
 
 _LETTERS='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
 _LETTER_SCANS=(0x1E,0x30,0x2E,0x20,0x12,0x21,0x22,0x23,0x17,0x24,0x25,0x26,0x32,
@@ -70,7 +71,10 @@ def validate_binding(action,key,current=None):
     if action not in DEFAULTS:
         raise ValueError(f'未知的按键操作：{action}')
     name=normalize_key(key)
-    if name in MOVEMENT_KEYS:
+    if action in ('walk','left','back','right'):
+        if name not in MOVEMENT_KEYS and name not in _LETTERS:
+            raise ValueError('移动键只允许字母或方向键')
+    elif name in MOVEMENT_KEYS:
         raise ValueError(f'{name} 是移动键，不能绑定')
     if name in RESERVED_KEYS:
         raise ValueError(f'{name} 是保留键，不能绑定')
@@ -100,6 +104,10 @@ def recover_bindings(data):
     result=dict(DEFAULTS)
     if not isinstance(data,dict):
         return result
+    # Validate the whole map first. Applying rows one by one loses swaps
+    # such as A and D, because the other row still holds its default.
+    try:return validate_bindings({**result,**data})
+    except ValueError:pass
     for action in ACTIONS:
         if action not in data:
             continue
@@ -114,8 +122,9 @@ def recover_bindings(data):
 def build_maps(bindings):
     """Pure helper returning the SCANS and VIRTUAL updates for bindings."""
     data=validate_bindings(bindings)
-    return ({action:CATALOG[data[action]][0] for action in ACTIONS},
-            {action:CATALOG[data[action]][1] for action in ACTIONS})
+    data['near']=data['walk']
+    return ({action:CATALOG[key][0] for action,key in data.items()},
+            {action:CATALOG[key][1] for action,key in data.items()})
 
 
 def apply_bindings(bindings,target=None):
@@ -265,8 +274,8 @@ class KeyBindings:
         self.hint_label=label('游戏键位须一致：修改后请同时在游戏内改为相同按键，'
                               '否则助手发出的按键不会生效。',13,True,wrap=True)
         box.addWidget(self.hint_label)
-        box.addWidget(caption('可设置交互、菜单左/右、待办、旅馆选卡、跳跃和闪避。'
-                              '不能重复，不能使用移动键以及 F8、Esc 等保留键。'))
+        box.addWidget(caption('移动支持字母或方向键，巡游录制和回放跟随当前设置。交互提示须与所选键一致。'
+                              '按键不能重复，W、A、S、D 和方向键仅供移动使用，F8、Esc 保留。'))
         body.addWidget(label('按键绑定',15,True))
         rows=surface('inset')
         body.addWidget(rows)

@@ -169,8 +169,13 @@ class _CoreAudio:
             process=DWORD()
             hr=_com_call(control2,14,HRESULT,(ctypes.POINTER(DWORD),),(ctypes.byref(process),))
             _check(hr)
-            if process.value!=pid:return
-            key=self._session_string(control2,13) or self._session_string(control2,12) or '#%d'%index
+            # A positive AUDCLNT_S_NO_SINGLE_PROCESS can still supply a PID.
+            # Muting that session could also silence an unrelated application.
+            if hr!=0 or process.value!=pid:return
+            # Only the session instance ID survives enumeration/order changes
+            # without confusing a replacement session with one we muted.
+            key=self._session_string(control2,13)
+            if not key:return
             volume=_query_interface(control2,IID_ISimpleAudioVolume)
             result.append(_Session(pid,key,volume))
             volume=None
@@ -194,7 +199,12 @@ class _CoreAudio:
                     manager=self._manager(device)
                     sessions=self._session_enum(manager)
                     for j in range(self._count(sessions)):
-                        self._collect(sessions,j,pid,result)
+                        try:self._collect(sessions,j,pid,result)
+                        except OSError:logging.debug('跳过已失效的音频会话',exc_info=True)
+                except OSError:
+                    # A hot-unplug between enumeration and Activate should not
+                    # discard sessions already found on other output devices.
+                    logging.debug('跳过已失效的音频输出设备',exc_info=True)
                 finally:
                     _release(sessions)
                     _release(manager)
@@ -226,6 +236,7 @@ class GameMute:
         self._managed={}
         self._already=set()
         self._cancelled=set()
+        self._retry={}
 
     def _release_session(self,session):
         try:session.release()
@@ -233,14 +244,35 @@ class GameMute:
 
     def _restore(self):
         managed,self._managed=self._managed,{}
-        for session in managed.values():
+        for key,session in managed.items():
             try:
                 if session.muted:
                     session.set_mute(False)
-            except Exception:logging.debug('恢复音频会话失败',exc_info=True)
+            except Exception:
+                # The old COM proxy may have expired during a device switch.
+                # Keep only its identity and retry with fresh proxies.
+                self._retry[key]=5
+                logging.debug('恢复音频会话失败，稍后重试',exc_info=True)
             finally:self._release_session(session)
         self._already.clear()
         self._cancelled.clear()
+
+    def _retry_restore(self,active_pid=0):
+        for pid in {key[0] for key in self._retry if key[0]!=active_pid}:
+            try:
+                for session in self._backend.sessions(pid):
+                    try:
+                        key=(session.pid,session.key)
+                        if session.pid!=pid or key not in self._retry:continue
+                        if session.muted:session.set_mute(False)
+                        del self._retry[key]
+                    except Exception:logging.debug('重试恢复音频会话失败',exc_info=True)
+                    finally:self._release_session(session)
+            except Exception:logging.debug('重新查找待恢复的音频会话失败',exc_info=True)
+            for key in list(self._retry):
+                if key[0]!=pid:continue
+                self._retry[key]-=1
+                if not self._retry[key]:del self._retry[key]
 
     def _apply(self,pid,sessions):
         for session in sessions:
@@ -248,7 +280,14 @@ class GameMute:
             try:
                 if getattr(session,'pid',None)!=pid:continue
                 key=(pid,getattr(session,'key',''))
-                if key in self._cancelled or key in self._already:continue
+                if not key[1] or key in self._cancelled or key in self._already:continue
+                if key in self._retry:
+                    if session.muted:
+                        self._managed[key]=session
+                        keep=True
+                    else:self._cancelled.add(key)
+                    del self._retry[key]
+                    continue
                 if key in self._managed:
                     if not session.muted:
                         old=self._managed.pop(key)
@@ -272,11 +311,10 @@ class GameMute:
 
     def tick(self,pid,mute):
         if self._closed:return
-        try:
-            pid=int(pid) if not isinstance(pid,bool) else 0
-        except (TypeError,ValueError):pid=0
-        if pid<0:pid=0
+        # Never truncate a fractional or oversized identifier to another app.
+        if type(pid) is not int or not 0<pid<=0xffffffff:pid=0
         mute=bool(mute) and pid>0
+        if self._retry:self._retry_restore(pid if mute else 0)
         if not mute:
             try:self._restore()
             finally:
@@ -297,7 +335,9 @@ class GameMute:
 
     def close(self):
         if self._closed:return
-        try:self._restore()
+        try:
+            self._restore()
+            if self._retry:self._retry_restore()
         finally:
             self._pid=0
             self._active=False

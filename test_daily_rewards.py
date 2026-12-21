@@ -614,7 +614,7 @@ class EmptyFrameInRoute(unittest.TestCase):
         r=self.route()
         raw=np.full((720,1280,3),30,np.uint8)
         r.cam.grab.side_effect=[CaptureUnavailable('窗口画面不可用，等待游戏恢复'),raw]
-        layout=SimpleNamespace(frame=lambda img:img)
+        layout=SimpleNamespace(frame=lambda img:img,logical=())
         with patch('daily.w.GetForegroundWindow',return_value=1), \
              patch('daily.Viewport.detect',return_value=layout), \
              patch('daily.task_frame',side_effect=lambda img:img), \

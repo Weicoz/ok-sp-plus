@@ -45,6 +45,17 @@ class Navigation(unittest.TestCase):
             next(b for b in p.pages['settings'].findChildren(Button) if b.text()=='窗口设置').click()
             show.assert_called_once_with()
 
+    def test_mouse_protection_default_and_opt_out(self):
+        p=self.p
+        self.assertTrue(p.window_panel.guard.isChecked())
+        p.window_panel.guard.setChecked(False)
+        p.window_panel.prefer(p.capture_preference)
+        self.assertFalse(p.mouse_guard)
+        self.assertFalse(json.loads(p.cfgpath.read_text(encoding='utf8'))['mouse_guard'])
+        with patch.object(p.coffee,'start') as play:
+            p.start_vine()
+            self.assertFalse(play.call_args.kwargs['mouse_guard'])
+
     def test_navigation_only(self):
         p=self.p
         with patch.object(p.daily,'begin') as daily,patch.object(p.coffee,'start') as play:
@@ -112,9 +123,9 @@ class Navigation(unittest.TestCase):
                 plan=run.call_args.kwargs['vine']
                 self.assertEqual((plan.advance,plan.max_starts,plan.claim),(bool(index),99,False))
             p.vine_claim.setChecked(True)
-            self.assertTrue(rounds.isEnabled())
-            self.assertFalse(p.vine_budget.isEnabled())
-            self.assertIn('忽略体力预算',p.vine_fee.text())
+            self.assertFalse(rounds.isEnabled())
+            self.assertFalse(hasattr(p,'vine_budget'))
+            self.assertIn('不足 5 点',p.vine_fee.text())
             run.reset_mock()
             p.tasks.quick['vine'].click()
             run.assert_not_called()
@@ -126,11 +137,12 @@ class Navigation(unittest.TestCase):
             plan=run.call_args.kwargs['vine']
             self.assertTrue(plan.advice and not plan.claim)
             rounds.setValue(3)
-            self.assertTrue(p.vine_budget.isEnabled())
-            p.vine_budget.setValue(10)
             p.vine_go.click()
             plan=run.call_args.kwargs['vine']
-            self.assertEqual((plan.budget,plan.max_starts,plan.until_empty),(10,2,False))
+            self.assertEqual((plan.budget,plan.max_starts,plan.until_empty),(0,None,True))
+            p.vine_claim.setChecked(False)
+            self.assertTrue(rounds.isEnabled())
+            self.assertEqual(rounds.value(),3)
 
     def test_auto_stop_alerts_once_without_taking_focus(self):
         p=self.p

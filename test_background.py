@@ -6,6 +6,80 @@ from actions import background_input, DEFAULTS, perform, BasicAttack
 from vision import Seen
 
 class Background(unittest.TestCase):
+    def test_foreground_hotel_card_uses_the_selected_number_without_mouse_motion(self):
+        import actions
+        cfg=dict(DEFAULTS,hotel=True,hotel_start=True,hotel_route=True)
+        with (patch('actions.w') as win,patch('actions.down',return_value=False),
+              patch('actions.is_game',return_value=True),patch('actions.send') as send,
+              patch('actions.win32api.SetCursorPos') as cursor,patch('actions.duration',return_value=0)):
+            win.GetForegroundWindow.return_value=10
+            win.GetClientRect.return_value=(0,0,1280,720)
+            for vk,x,expected in [('2',664,'1'),('2',1280,'2'),('2',1876,'3'),('G',664,'G')]:
+                send.reset_mock()
+                seen=Seen('希尔伯特旅馆 · 选卡','hotel_card',(x,444))
+                with patch.dict(actions.VIRTUAL,hotel_card=ord(vk)):
+                    self.assertTrue(perform(10,'hotel_card',seen,cfg,lambda:True,(720,1280)))
+                self.assertEqual([(c.args,c.kwargs) for c in send.call_args_list],
+                                 [(('hotel_card',up),dict(vk=ord(expected))) for up in (False,True)])
+            cursor.assert_not_called()
+
+    def test_hotel_search_widens_only_the_scan_without_moving_the_cursor(self):
+        from actions import post_turn
+        with (patch('actions.w') as win,patch('actions.win32api.SetCursorPos') as cursor):
+            for width in (1280,2560):
+                for search,x,expected in ((True,1860,522*width//1280),(False,1860,width*29//100),
+                                          (False,1360,72*width//1280)):
+                    win.PostMessage.reset_mock()
+                    seen=Seen('门标','turn_right',(x,400))
+                    cfg=dict(hotel=True,hotel_route=True,hotel_search=search)
+                    self.assertTrue(post_turn(10,'turn_right',seen,(width*9//16,width),cfg,lambda:True))
+                    moves=[call.args[3]&65535 for call in win.PostMessage.call_args_list]
+                    self.assertEqual(moves,[width//2,width//2+expected])
+            cursor.assert_not_called()
+
+    def test_hotel_recenter_balances_middle_button_on_cancel_without_desktop(self):
+        with (patch('actions.w') as win,patch('actions.u') as user,patch('actions.time.sleep'),
+              patch('actions.is_game',return_value=True),patch('actions.down',return_value=False),
+              patch('actions.win32api.SetCursorPos') as cursor,
+              patch('actions.win32process.GetWindowThreadProcessId',return_value=(123,456))):
+            win.GetForegroundWindow.return_value=20
+            win.IsIconic.return_value=False
+            win.GetClientRect.return_value=(0,0,1280,720)
+            cfg=dict(background=True,hotel=True,hotel_start=True,hotel_route=True,hotel_reframe=True)
+            for cancel in (None,wc.WM_KEYDOWN,wc.WM_MBUTTONDOWN):
+                win.PostMessage.reset_mock()
+                def allowed():return all(c.args[1]!=cancel for c in win.PostMessage.call_args_list)
+                seen=Seen('希尔伯特旅馆 · 侧移寻找门标','left',(1280,720))
+                self.assertEqual(background_input(10,'left',seen,cfg,allowed,(720,1280)),not cancel)
+                middle=[] if cancel==wc.WM_KEYDOWN else [wc.WM_MBUTTONDOWN,wc.WM_MBUTTONUP]
+                self.assertEqual([c.args[1] for c in win.PostMessage.call_args_list],
+                                 [wc.WM_ACTIVATEAPP,wc.WM_KEYDOWN,*middle,wc.WM_KEYUP,wc.WM_ACTIVATEAPP])
+            win.SetForegroundWindow.assert_not_called()
+            cursor.assert_not_called()
+            user.SendInput.assert_not_called()
+
+    def test_scoped_yaw_releases_client_state_on_cancel_without_desktop_input(self):
+        from actions import post_turn
+        with (patch('actions.w') as win,patch('actions.u') as user,patch('actions.time.sleep'),
+              patch('actions.win32api.SetCursorPos') as cursor,
+              patch('actions.win32process.GetWindowThreadProcessId',return_value=(123,456))):
+            win.GetForegroundWindow.return_value=20
+            for cfg in (dict(hotel=True,hotel_route=True),dict(daily_nav=True,weekly_nav=True)):
+                for cancelled in (False,True):
+                    win.PostMessage.reset_mock()
+                    seen=Seen('转向','turn_left',(800,360))
+                    checks=iter([True,True,not cancelled,True])
+                    self.assertEqual(post_turn(10,'turn_left',seen,(720,1280),cfg,
+                                               checks.__next__,owner=(123,456)),not cancelled)
+                    messages=[c.args for c in win.PostMessage.call_args_list]
+                    self.assertEqual(messages[0],(10,wc.WM_ACTIVATEAPP,1,123))
+                    self.assertEqual(messages[-1],(10,wc.WM_ACTIVATEAPP,0,123))
+                    self.assertEqual([m[1] for m in messages[1:-1]],[wc.WM_MOUSEMOVE]*(1 if cancelled else 2))
+                    if not cancelled:self.assertLess(messages[2][3]&0xffff,640)
+            win.SetForegroundWindow.assert_not_called()
+            cursor.assert_not_called()
+            user.SendInput.assert_not_called()
+
     def test_weekly_trial_revalidates_and_retries_only_before_press(self):
         with (patch('actions.w') as win,patch('actions.is_game',return_value=True),
               patch('actions.win32process.GetWindowThreadProcessId',return_value=(123,456)),
@@ -187,6 +261,11 @@ class Background(unittest.TestCase):
                     self.assertTrue(room(key))
                     self.assertNotIn(wc.WM_ACTIVATE,[m for m,_,_ in events[start:]])
                 self.assertEqual(events[-2][1],ord('2'))
+                for x,key in ((684,'1'),(1280,'2'),(1876,'3'),(664,'1'),(1896,'3')):
+                    card=Seen('希尔伯特旅馆 · 按快捷键选卡','hotel_card',(x,444))
+                    self.assertTrue(background_input(h,'hotel_card',card,hotel,lambda:True,(720,1280)))
+                    w.PumpWaitingMessages()
+                    self.assertEqual([(m,k) for m,k,_ in events[-2:]],[(256,ord(key)),(257,ord(key))])
                 from hotel_resume import PAUSE_LABEL
                 self.assertFalse(room('menu'))
                 self.assertTrue(background_input(h,'menu',Seen(PAUSE_LABEL,'menu'),hotel,lambda:True,(720,1280)))
@@ -198,6 +277,15 @@ class Background(unittest.TestCase):
                 w.PumpWaitingMessages()
                 self.assertEqual([(m,k) for m,k,_ in events[start:]],
                                  [(256,87),(256,65),(257,65),(257,87)])
+                for label,point,side in [('向右斜穿金色门槛',(1342,160),68),
+                                         ('向右斜穿金色门槛',(1150,160),68),
+                                         ('向左斜穿补给商店门槛',(826,920),65)]:
+                    start=len(events)
+                    self.assertTrue(background_input(h,'walk',Seen('希尔伯特旅馆 · '+label,'walk',point),
+                                     dict(hotel,hotel_diagonal=side==65),lambda:True,(720,1280)))
+                    w.PumpWaitingMessages()
+                    self.assertEqual([(m,k) for m,k,_ in events[start:]],
+                                     [(256,87),(256,side),(257,side),(257,87)])
                 self.assertFalse(room('hotel_card',dict(hotel,hotel_route=False)))
                 self.assertFalse(room('attack'))
                 self.assertTrue(room('attack',dict(hotel,verified_battle=True)))
@@ -420,6 +508,55 @@ class Background(unittest.TestCase):
             self.assertFalse(cursor_message(10,780,180,123,lambda:allowed,lambda:True,changed))
             move.assert_not_called()
             win.PostMessage.assert_not_called()
+
+    def test_hotel_stay_delay_and_pointer_recheck(self):
+        from actions import InputAttempt
+        with (patch('actions.w') as win,patch('actions.win32api.SetCursorPos') as move,
+              patch('actions.win32process.GetWindowThreadProcessId',return_value=(1,2)),
+              patch('actions.is_game',return_value=True),patch('actions.down',return_value=False),
+              patch('actions.time.sleep') as sleep,patch('actions.send') as desktop):
+            win.IsWindow.return_value=True
+            win.IsIconic.return_value=False
+            win.GetForegroundWindow.return_value=99
+            win.GetClientRect.return_value=(0,0,1280,720)
+            win.ClientToScreen.side_effect=lambda h,p:p
+            old,goal=(43,56),(1093,659)
+            def position(point):win.GetCursorPos.return_value=point
+            def run(delay,refresh=lambda:True):
+                nonlocal attempt
+                position(old)
+                for m in (win.PostMessage,move,sleep):m.reset_mock()
+                attempt=InputAttempt()
+                cfg=dict(DEFAULTS,hotel=True,hotel_start=True,hotel_route=True,background=True,
+                         stay_click=True,hotel_click_ms=delay,refresh=refresh,attempt=attempt)
+                seen=Seen('希尔伯特旅馆 · 登记入住','click',(2186,1318))
+                return background_input(10,'click',seen,cfg,lambda:True,(720,1280))
+            attempt=None
+            move.side_effect=position
+            for ms in (40,100,400):
+                self.assertTrue(run(ms))
+                self.assertEqual([c.args[0] for c in sleep.call_args_list][-2:],[.096,max(ms,50)/1000])
+                self.assertEqual([c.args[0] for c in move.call_args_list],[goal,old])
+                self.assertTrue(attempt.pressed and attempt.cursor_restored)
+            self.assertFalse(run(100,lambda:False))
+            move.assert_not_called()
+            self.assertEqual([c.args[1:3] for c in win.PostMessage.call_args_list],
+                             [(wc.WM_ACTIVATEAPP,1),(wc.WM_ACTIVATEAPP,0)])
+            move.side_effect=lambda _:position((640,360))
+            self.assertFalse(run(100))
+            self.assertEqual(move.call_count,3)
+            self.assertFalse(attempt.pressed)
+            self.assertTrue(attempt.cursor_busy)
+            self.assertEqual([c.args[1] for c in win.PostMessage.call_args_list],
+                             [wc.WM_ACTIVATEAPP]+[wc.WM_MOUSEMOVE]*3+[wc.WM_ACTIVATEAPP])
+            move.side_effect=position
+            sleep.side_effect=lambda t:position((55,66)) if t==.096 else None
+            self.assertTrue(run(100))
+            self.assertFalse(attempt.cursor_restored)
+            move.assert_called_once_with(goal)
+            self.assertEqual(win.GetCursorPos(),(55,66))
+            desktop.assert_not_called()
+            win.SetForegroundWindow.assert_not_called()
 
     def test_cursor_click_moves_clicks_and_restores(self):
         from actions import cursor_click

@@ -51,6 +51,118 @@ class WindowFixture(TestCase):
                 if c.args[1] in (wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP)]
 
 
+class MouseProtection(WindowFixture):
+    def test_moving_pointer_after_drag_does_not_delay_protected_retry(self):
+        self.b.raw()
+        self.win.GetCursorPos.side_effect=lambda:(next(steps),7)
+        steps=count()
+        verify=Mock(return_value=True)
+        held=iter((True,False,False))
+        with patch('coffee.down',side_effect=lambda k:k==1 and next(held)):
+            self.assertTrue(self.b._entry_ready(self.point,verify,1,protected=True))
+        self.assertEqual(verify.call_count,2)
+        self.assertFalse(self.buttons())
+
+    def test_background_only_and_no_protection_during_recheck(self):
+        for coffee in (False,True):
+            self.b.coffee_click=coffee
+            self.b.vine_report=None if coffee else Mock()
+            self.b.mouse_guard=True
+            self.b.raw()
+            with patch('mouse_guard.protect') as guard,patch('actions._attack_app_state',return_value=True):
+                guard.return_value.__enter__.return_value=lambda:True
+                def verify():
+                    guard.assert_not_called()
+                    return True
+                self.b.click(self.point,entry_check=verify)
+                guard.assert_called_once()
+                guard.return_value.__exit__.assert_called_once()
+            self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
+            self.assertEqual(self.win.GetCursorPos(),(5,7))
+            self.win.reset_mock()
+
+    def test_late_page_change_or_message_only_does_not_touch_mouse(self):
+        self.b.mouse_guard=True
+        self.b.raw()
+        with patch('mouse_guard.protect') as guard,patch('actions._attack_app_state',return_value=True):
+            self.b.click(self.point,entry_check=lambda:False)
+            self.assertFalse(self.buttons())
+            self.b.cursor_sync=False
+            self.b.click(self.point,entry_check=lambda:True)
+            guard.assert_not_called()
+            self.move.assert_not_called()
+
+    def test_unavailable_guard_falls_back_once(self):
+        self.b.mouse_guard=True
+        self.b.raw()
+        with patch('mouse_guard.protect') as guard,patch('actions._attack_app_state',return_value=True) as active:
+            guard.return_value.__enter__.return_value=lambda:False
+            self.b.click(self.point)
+            self.assertEqual(active.call_args_list,[call(1,(22,33),True),call(1,(22,33),False)])
+        self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
+
+    def test_interrupted_press_releases_and_restores(self):
+        import actions
+        def stop(delay):
+            if delay==.040:raise RuntimeError('stop')
+        with patch('mouse_guard.protect') as guard,patch('actions.time.sleep',side_effect=stop):
+            guard.return_value.__enter__.return_value=lambda:True
+            with self.assertRaisesRegex(RuntimeError,'stop'):
+                actions.protected_click(1,10,20,0,lambda:True,lambda:True,lambda:True,None)
+            guard.return_value.__exit__.assert_called_once()
+        self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
+        self.assertEqual(self.win.GetCursorPos(),(5,7))
+
+    def test_mouse_guard_immediately_yields_when_game_gains_focus(self):
+        import ctypes
+        import mouse_guard as mg
+        g=mg._Guard(1)
+        event=mg._Mouse()
+        with patch('mouse_guard._next',return_value=0),patch('mouse_guard.time.monotonic',return_value=1), \
+                patch('mouse_guard.win32gui.GetForegroundWindow',side_effect=[2,1,2]):
+            g.end=1.1
+            self.assertTrue(g.active())
+            for msg in (wc.WM_LBUTTONDOWN,wc.WM_MOUSEMOVE,wc.WM_LBUTTONUP):
+                self.assertEqual(g.filter(0,msg,ctypes.addressof(event)),0)
+            self.assertTrue(g.stop.is_set())
+
+    def test_filter_times_out_and_preserves_prior_drag_and_injected_motion(self):
+        import ctypes
+        import mouse_guard as mg
+        g=mg._Guard()
+        event=mg._Mouse()
+        send=lambda msg:g.filter(0,msg,ctypes.addressof(event))
+        with patch('mouse_guard._next',return_value=0),patch('mouse_guard.time.monotonic',return_value=1):
+            g.end=1.1
+            self.assertEqual(send(wc.WM_LBUTTONUP),0)
+            for msg in (wc.WM_MOUSEMOVE,wc.WM_MOUSEWHEEL,wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP):
+                self.assertEqual(send(msg),1)
+            event.flags=1
+            self.assertEqual(send(wc.WM_MOUSEMOVE),0)
+            event.flags=0
+            g.end=1
+            self.assertEqual(send(wc.WM_MOUSEMOVE),0)
+
+
+class VineButton(WindowFixture):
+    def test_verified_toggle_is_scoped_to_one_game_press(self):
+        self.b.raw()
+        with patch('actions._attack_app_state',return_value=True) as active:
+            self.b.click((1508,1114),entry_check=lambda:True)
+            self.assertEqual(active.call_args_list,[call(1,(22,33),True),call(1,(22,33),False)])
+        self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
+        self.assertEqual(self.win.GetCursorPos(),(5,7))
+        self.send.assert_not_called()
+
+    def test_already_changed_no_press(self):
+        self.b.raw()
+        with patch('actions._attack_app_state',return_value=True):
+            self.assertIs(self.b.click((1604,1292),entry_check=lambda:False),False)
+        self.assertFalse(self.buttons())
+        self.move.assert_not_called()
+        self.send.assert_not_called()
+
+
 class CoffeeEntrySwitch(WindowFixture):
     point=(2156,1320)
 
@@ -338,7 +450,21 @@ class FocusSwitch(WindowFixture):
         self.b.click(self.point)
         self.send.assert_not_called()
         self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
-        self.assertEqual(self.win.GetCursorPos(),(5,7))
+        # After activation the game owns the cursor, not the old desktop app.
+        self.move.assert_called_once_with((96,38))
+
+    def test_guarded_press_yields_cursor_on_switch(self):
+        self.b.mouse_guard=True
+        self.b.raw()
+        def switch(h,msg,*args):
+            if msg==wc.WM_LBUTTONDOWN:self.focus(1)
+        self.win.PostMessage.side_effect=switch
+        with patch('mouse_guard.protect') as guard:
+            guard.return_value.__enter__.return_value=lambda:True
+            self.b.click(self.point,entry_check=lambda:True)
+            guard.assert_called_once_with(1)
+        self.assertEqual(self.buttons(),[wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP])
+        self.move.assert_called_once_with((96,38))
 
     def test_switch_after_foreground_down_releases_once(self):
         self.focus(1)

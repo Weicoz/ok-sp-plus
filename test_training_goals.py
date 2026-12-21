@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 from daily_vision import Plan
 from training_goals import TrainingGoal, TrainingGoals, FILE
@@ -44,13 +45,103 @@ class TrainingGoalsPlan(TestCase):
         self.assertEqual((capped.group,capped.name),('日常筹备','实战锻炼'))
         self.goals.update_goal(0,remaining=2)
         limited=self.goals.apply(Plan(budget=210))
-        self.assertEqual(limited.budget,60)
+        self.assertEqual(limited.budget,210)
         weekly=TrainingGoals(None,self.folder/"weekly")
         weekly.enabled=True
         weekly.add_goal('重案回顾','永恒与瞬息',target=15,actual=0,drop=5,remaining=3)
         result=weekly.apply(Plan(group='重案回顾',name='告别与焚毁',budget=180))
         self.assertEqual((result.group,result.name,result.budget),
                          ('重案回顾','永恒与瞬息',180))
+
+    def weekly_pair(self):
+        self.goals.enabled=True
+        self.goals.add_goal('永恒与瞬息',target=5,remaining=3)
+        self.goals.add_goal('告别与焚毁',target=8)
+
+    def test_both_bosses_share_claims_including_disabled_goal_on_reload(self):
+        self.weekly_pair()
+        self.goals.update_goal(1,enabled=False)
+        self.goals.add_goal('实战锻炼',target=30,remaining=6)
+        self.assertEqual(self.goals.apply(Plan(budget=210)).budget,180)
+        self.goals.finish(120)
+        saved=TrainingGoals(None,self.folder)
+        self.assertEqual([g.remaining for g in saved.goals],[1,1,6])
+        self.assertIn('永恒与瞬息',saved.summary())
+        saved.update_goal(0,actual=5)
+        saved.update_goal(1,enabled=True)
+        self.assertEqual(saved.apply(Plan(budget=210)).budget,0)
+        saved.confirm_inventory()
+        second=saved.apply(Plan(budget=210))
+        self.assertEqual((second.name,second.budget),('告别与焚毁',60))
+        saved.finish(60)
+        saved.confirm_inventory()
+        self.assertEqual(saved.apply(Plan(budget=210)).name,'实战锻炼')
+
+    def test_old_weekly_values_take_lower_count_and_never_exceed_three(self):
+        self.weekly_pair()
+        data=json.loads(self.goals.path.read_text(encoding='utf8'))
+        data['goals'][0]['remaining']=7
+        data['goals'][1]['remaining']=1
+        self.goals.path.write_text(json.dumps(data),encoding='utf8')
+        self.goals.load()
+        self.assertEqual([g.remaining for g in self.goals.goals],[1,1])
+        self.goals.update_goal(1,remaining=99)
+        self.assertEqual([g.remaining for g in self.goals.goals],[3,3])
+        self.goals.update_goal(0,remaining=0)
+        self.goals.add_goal('永恒与瞬息',target=1,remaining=3)
+        self.assertEqual(self.goals.apply(Plan(budget=210)).budget,0)
+
+    def test_no_claim_vs_confirmed_weekly_cap(self):
+        self.weekly_pair()
+        self.goals.apply(Plan(budget=60))
+        self.goals.finish(0)
+        self.assertFalse(TrainingGoals(None,self.folder).needs_recheck)
+        self.assertEqual([g.remaining for g in self.goals.goals],[3,3])
+        self.goals.apply(Plan(budget=60))
+        self.goals.finish(0,weekly_trial=True)
+        saved=TrainingGoals(None,self.folder)
+        self.assertEqual([g.remaining for g in saved.goals],[0,0])
+        self.assertFalse(saved.needs_recheck)
+        self.assertEqual(saved.apply(Plan(budget=210)).budget,0)
+
+    def test_pending_amount_and_interrupted_run_require_review(self):
+        self.weekly_pair()
+        self.goals.apply(Plan(budget=180))
+        interrupted=TrainingGoals(None,self.folder)
+        self.assertEqual(interrupted.apply(Plan(budget=180)).budget,0)
+        self.assertIn('账单未核实',interrupted.summary())
+        self.goals.finish(60,pending=120)
+        saved=TrainingGoals(None,self.folder)
+        self.assertEqual([g.remaining for g in saved.goals],[2,2])
+        saved._set_enabled(False)
+        self.assertEqual(saved.apply(Plan(budget=180)).budget,0)
+        self.assertIn('120 点待核对',saved.summary())
+        self.assertIn('已确认消耗 60 点',saved.summary())
+        saved.confirm_inventory()
+        self.assertFalse(TrainingGoals(None,self.folder).needs_recheck)
+        self.assertEqual(saved.apply(Plan(budget=180)).budget,180)
+
+    def test_bad_bill_blocks_every_goal_until_review(self):
+        self.weekly_pair()
+        self.goals.apply(Plan(budget=60))
+        with self.assertRaises(ValueError):self.goals.finish(120)
+        self.assertEqual([g.remaining for g in self.goals.goals],[3,3])
+        self.assertEqual(self.goals.apply(Plan(budget=180)).budget,0)
+        self.assertTrue(TrainingGoals(None,self.folder).needs_recheck)
+        self.goals.confirm_inventory()
+        self.assertFalse(self.goals.needs_recheck)
+
+    def test_unwritable_review_marker_prevents_payment_and_unblocking(self):
+        self.weekly_pair()
+        with patch('training_goals.atomic_write_text',side_effect=OSError):
+            with self.assertRaisesRegex(ValueError,'无法保存'):
+                self.goals.apply(Plan(budget=60))
+        self.goals.apply(Plan(budget=60))
+        with patch('training_goals.atomic_write_text',side_effect=OSError):
+            with self.assertRaises(OSError):self.goals.finish(60)
+            self.goals.confirm_inventory()
+        self.assertTrue(self.goals.needs_recheck)
+        self.assertTrue(TrainingGoals(None,self.folder).needs_recheck)
 
     def test_sufficient_materials_or_exhausted_attempts_skip_training(self):
         self.goals.enabled=True
@@ -62,8 +153,8 @@ class TrainingGoalsPlan(TestCase):
         self.assertEqual((result.group,result.name),(plan.group,plan.name))
         self.assertTrue((result.launch,result.rewards,result.estate)==(True,False,False))
         self.goals.update_goal(0,actual=0,remaining=0)
-        self.assertEqual(self.goals.apply(plan).budget,0)
-        self.assertIn('跳过历练',self.goals.summary())
+        self.assertEqual(self.goals.apply(plan).budget,150)
+        self.assertIn('预计 5 份',self.goals.summary())
 
     def test_advances_to_next_goal_when_first_is_done_or_exhausted(self):
         self.goals.enabled=True
@@ -72,9 +163,9 @@ class TrainingGoalsPlan(TestCase):
         self.goals.add_goal('潜质探索','燃烧实验',target=30,actual=0,drop=10,remaining=4)
         result=self.goals.apply(Plan(budget=210))
         self.assertEqual((result.group,result.name,result.budget),
-                         ('潜质探索','燃烧实验',90))
+                         ('日常筹备','动机分析',60))
         self.goals.update_goal(2,enabled=False)
-        self.assertEqual(self.goals.apply(Plan(budget=210)).budget,0)
+        self.assertEqual(self.goals.apply(Plan(budget=210)).budget,60)
 
     def test_disabled_goal_is_ignored(self):
         self.goals.enabled=True
@@ -88,7 +179,7 @@ class TrainingGoalsPlan(TestCase):
         first=self.goals.apply(Plan(budget=90))
         self.assertEqual(first.budget,90)
         self.goals.finish(60)
-        self.assertEqual(self.goals.goals[0].remaining,1)
+        self.assertEqual(self.goals.goals[0].remaining,3)
         self.assertEqual(self.goals.goals[0].actual,0)
         self.assertEqual(self.goals.last_spent,60)
         self.assertTrue(self.goals.needs_recheck)
@@ -97,7 +188,7 @@ class TrainingGoalsPlan(TestCase):
         self.assertIn('再次核对',self.goals.summary())
         with self.assertRaises(RuntimeError):
             self.goals.finish(30)
-        self.assertEqual(self.goals.goals[0].remaining,1)
+        self.assertEqual(self.goals.goals[0].remaining,3)
         self.goals.confirm_inventory()
         self.assertFalse(self.goals.needs_recheck)
         self.goals.update_goal(0,actual=90)
@@ -142,7 +233,7 @@ class TrainingGoalsPlan(TestCase):
         self.assertTrue(reloaded.needs_recheck)
         self.assertEqual(reloaded.last_spent,120)
         self.assertEqual(reloaded.goals[0].target,500)
-        self.assertEqual(reloaded.goals[0].remaining,0)
+        self.assertEqual(reloaded.goals[0].remaining,4)
         self.assertEqual(reloaded.apply(Plan(budget=210)).budget,0)
         reloaded.confirm_inventory()
         self.assertFalse(TrainingGoals(None,self.folder).needs_recheck)
@@ -210,7 +301,7 @@ class TrainingGoalsUI(TestCase):
         self.assertEqual((goals.goals[0].target,goals.goals[0].remaining),(80,4))
         self.assertIn('下一目标',goals.summary_label.text())
         plan=goals.apply(Plan(budget=210))
-        self.assertEqual(plan.budget,120)
+        self.assertEqual(plan.budget,180)
         goals.finish(60)
         self.assertTrue(goals.needs_button.isEnabled())
         self.assertIn('再次核对',goals.summary_label.text())
@@ -218,3 +309,16 @@ class TrainingGoalsUI(TestCase):
         self.qt.processEvents()
         self.assertFalse(goals.needs_recheck)
         self.assertFalse(goals.needs_button.isEnabled())
+
+    def test_weekly_controls_sync_and_rebuild_after_changing_dungeon(self):
+        goals=TrainingGoals(None,self.folder)
+        goals.page
+        goals.add_goal('永恒与瞬息',target=5,remaining=3)
+        goals.add_goal('告别与焚毁',target=5)
+        goals.weekly_spins[1].setValue(2)
+        self.assertEqual([(s.value(),s.maximum()) for s in goals.weekly_spins],[(2,3),(2,3)])
+        goals._change_goal(1,group='潜质探索',name='燃烧实验')
+        self.assertEqual(goals.goals[1].remaining,0)
+        self.assertEqual(len(goals.weekly_spins),1)
+        goals._change_goal(1,group='重案回顾',name='告别与焚毁')
+        self.assertEqual([s.value() for s in goals.weekly_spins],[2,2])

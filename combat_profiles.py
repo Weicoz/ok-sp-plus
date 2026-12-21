@@ -18,11 +18,16 @@ from PySide6.QtWidgets import QButtonGroup, QLabel, QLineEdit, QWidget
 from qfluentwidgets import ComboBox, FluentIcon as Icon
 
 from config_store import atomic_write_text
+from silver_match import ROLES, portrait_hint
 from panel_kit import Button, caption, label, layout, rule, scroll, surface, toggle
 
 FILE='combat_profiles.json'
 PORTRAIT_SLICE=(slice(513,556),slice(109,151))
 PORTRAIT_SHAPE=(43,42,3)
+# The active portrait has a larger illuminated rim. It can move to the
+# right-hand slot when switching from hotel to a weekly boss.
+_RY,_RX=np.nonzero((np.abs(np.hypot(*np.ogrid[-27:28,-27:28])-25)<1.8))
+_RY,_RX=_RY-27,_RX-27
 ACTIONS={'all':'保留全部','guard':'仅化解','dodge':'仅闪避','none':'二者关闭'}
 ALLOW={'all':(True,True),'guard':(True,False),'dodge':(False,True),'none':(False,False)}
 ACTION_ALIASES={'keep':'all','guard_only':'guard','dodge_only':'dodge','off':'none','both_off':'none'}
@@ -30,6 +35,12 @@ MIN_SCORE=.90
 MIN_MARGIN=.06
 MAX_NAME=32
 MAX_TEMPLATES=64
+BUILTINS={}
+for role in ROLES.values():
+    BUILTINS[role['name']]=role['name']+' · 全部皮肤'
+    for skin in role['skins'].values():
+        title=role['name']+' · '+skin
+        BUILTINS[title]=title
 
 
 def normalize_action(action):
@@ -44,6 +55,10 @@ def normalize_action(action):
 def crop_portrait(small):
     if not isinstance(small,np.ndarray) or small.shape!=(720,1280,3) or small.dtype!=np.uint8:
         return None
+    def rim(x,y):
+        return (small[y+_RY,x+_RX].min(axis=1)>154).mean()
+    if rim(196,589)>.43 and rim(130,534)<.20:
+        return small[568:611,175:217].copy()
     return np.ascontiguousarray(small[PORTRAIT_SLICE].copy())
 
 
@@ -102,7 +117,10 @@ class CombatProfiles(QObject):
         self._lock=threading.RLock()
         self._enabled=False
         self._profiles=[]
+        self._rules={}
+        self._run_rules=None
         self._current=None
+        self._suggested=''
         self.action='all'
         self._page=None
         self.captured.connect(self._show_capture)
@@ -144,6 +162,7 @@ class CombatProfiles(QObject):
     def load(self):
         enabled=False
         profiles=[]
+        rules={}
         seen=set()
         path=self.path
         if path is not None and path.is_file():
@@ -152,6 +171,8 @@ class CombatProfiles(QObject):
             except (OSError,ValueError,UnicodeError):
                 data=None
             if isinstance(data,dict):
+                try:rules=self.import_rules(data.get('rules',{}))
+                except ValueError:pass
                 if type(data.get('enabled')) is bool:enabled=data['enabled']
                 rows=data.get('profiles')
                 if isinstance(rows,list):
@@ -170,9 +191,31 @@ class CombatProfiles(QObject):
         with self._lock:
             self._enabled=enabled
             self._profiles=profiles
+            self._rules=rules
         if self._page is not None:
+            self._select_builtin()
             self._rebuild_templates()
             self._refresh()
+
+    def export_rules(self):
+        with self._lock:return self._rules.copy()
+
+    def import_rules(self,data,*,save=False):
+        """Share only named catalog policies, never local images or enable flags."""
+        if (not isinstance(data,dict) or any(name not in BUILTINS or
+                not isinstance(action,str) or action not in ACTIONS for name,action in data.items())):
+            raise ValueError('角色方案包含未知的角色、皮肤或操作')
+        rules=dict(data)
+        if save:
+            with self._lock:
+                previous,self._rules=self._rules,rules.copy()
+                if not self._write_locked():
+                    self._rules=previous
+                    raise ValueError('角色方案保存失败，已保留原设置')
+            if self._page is not None:
+                self._select_builtin()
+                self._refresh()
+        return rules
 
     def save(self):
         with self._lock:
@@ -184,7 +227,7 @@ class CombatProfiles(QObject):
         try:
             rows=[{'name':p.name,'action':p.action,'image':_encode(p.image)}
                   for p in self._profiles]
-            data={'version':1,'enabled':self._enabled,'profiles':rows}
+            data={'version':2,'enabled':self._enabled,'profiles':rows,'rules':self._rules}
             self.folder.mkdir(parents=True,exist_ok=True)
             atomic_write_text(path,json.dumps(data,ensure_ascii=False,indent=2))
         except (OSError,TypeError,ValueError):
@@ -258,23 +301,30 @@ class CombatProfiles(QObject):
 
     set_template_action=set_action
 
+    def set_run_rules(self,data):
+        rules=self.import_rules(data) if data is not None else None
+        with self._lock:self._run_rules=rules
+
     def filter(self,small,guard:bool,dodge:bool):
+        with self._lock:
+            rules=self._rules if self._run_rules is None else self._run_rules
+            if not self._enabled or not (self._profiles or rules):return guard,dodge
+            rows=tuple(self._profiles)
+            rules=rules.copy()
         crop=crop_portrait(small)
         if crop is None:return guard,dodge
-        with self._lock:
-            if not self._enabled or not self._profiles:return guard,dodge
-            rows=tuple((p.name,p.action,p.image) for p in self._profiles)
-        scores={}
-        actions={}
-        for name,action,image in rows:
-            score=similarity(crop,image)
-            actions[name]=action
-            if score>scores.get(name,-1.):scores[name]=score
-        ranked=sorted(scores.items(),key=lambda item:item[1],reverse=True)
-        best_name,best=ranked[0]
-        if best<MIN_SCORE:return guard,dodge
-        if len(ranked)>1 and best-ranked[1][1]<MIN_MARGIN:return guard,dodge
-        allow_guard,allow_dodge=ALLOW[actions[best_name]]
+        ranked=sorted(((similarity(crop,p.image),p.action) for p in rows),reverse=True)
+        if ranked and ranked[0][0]>=MIN_SCORE:
+            if len(ranked)>1 and ranked[0][0]-ranked[1][0]<MIN_MARGIN:return guard,dodge
+            action=ranked[0][1]
+        elif rules:
+            match=portrait_hint(crop,runtime=True)
+            if not match:return guard,dodge
+            role,skin=match
+            name=ROLES[role]['name']
+            action=rules.get(name+' · '+ROLES[role]['skins'][skin],rules.get(name,'all'))
+        else:return guard,dodge
+        allow_guard,allow_dodge=ALLOW[action]
         return bool(guard and allow_guard),bool(dodge and allow_dodge)
 
     @Slot(object)
@@ -290,7 +340,20 @@ class CombatProfiles(QObject):
     def _show_capture(self,crop):
         if self._page is None:return
         self._render_preview(crop)
-        self.status_label.setText('已截取主控头像，请命名后保存')
+        if self._suggested and self.name_edit.text()==self._suggested:
+            self.name_edit.clear()
+        self._suggested=''
+        guess=portrait_hint(crop)
+        if guess:
+            rid,sid=guess
+            role=ROLES[rid]
+            title=role['name']+' · '+role['skins'][sid]
+            self.status_label.setText('图鉴匹配到「'+title+'」，请核对后保存')
+            if not self.name_edit.text().strip() and not any(p.name==title for p in self.profiles):
+                self._suggested=title
+                self.name_edit.setText(title)
+        else:
+            self.status_label.setText('未匹配到明确的图鉴头像，请手动命名后保存')
         self._refresh()
 
     def probe(self,*_):
@@ -303,8 +366,25 @@ class CombatProfiles(QObject):
     def summary(self):
         if not self.enabled:return '未启用 · 保持原化解/闪避设置'
         count=len(self.profiles)
-        if not count:return '已启用 · 尚无校准模板，所有画面保持原设置'
-        return f'已启用 · {count} 个角色方案 · 未知角色或分数不明确时保持原设置'
+        builtin=len(self.export_rules())
+        if not count and not builtin:return '已启用 · 尚未设置角色方案，所有画面保持原设置'
+        return f'已启用 · {builtin} 条内置头像规则，{count} 个本机模板 · 识别不确定时保持原设置'
+
+    def _select_builtin(self,*_):
+        name=self.builtin.currentData()
+        rules=self.export_rules()
+        self.policy.setCurrentIndex(self.policy.findData(rules.get(name,'')))
+        self.builtin_status.setText('、'.join(f'{BUILTINS[n]}（{ACTIONS[a]}）'
+                                                 for n,a in rules.items()) or '未设置内置头像规则')
+
+    def _save_builtin(self,*_):
+        name=self.builtin.currentData()
+        rules=self.export_rules()
+        action=self.policy.currentData()
+        if action:rules[name]=action
+        else:rules.pop(name,None)
+        try:self.import_rules(rules,save=True)
+        except ValueError as exc:self.builtin_status.setText(str(exc))
 
     def _set_enabled(self,checked):
         self.enabled=bool(checked)
@@ -413,10 +493,31 @@ class CombatProfiles(QObject):
         texts=layout(None,gap=2)
         row.addLayout(texts,1)
         texts.addWidget(label('启用角色战斗方案',14,True))
-        texts.addWidget(caption('按主控头像匹配已校准角色，仅收窄当前化解/闪避方案。'))
+        texts.addWidget(caption('按主控头像匹配角色，仅收窄当前化解和闪避方案。'))
         rule(box)
         self.summary_label=label(self.summary(),13,True,wrap=True)
         box.addWidget(self.summary_label)
+
+        panel=surface('inset')
+        body.addWidget(panel)
+        box=layout(panel,margins=(14,12,14,12),gap=10)
+        box.addWidget(label(f'内置头像 · {len(ROLES)} 位角色，{len(BUILTINS)-len(ROLES)} 套外观',14,True))
+        box.addWidget(caption('无需截图。优先使用本机校准模板，其次是单独皮肤，最后是角色通用方案。选择「不指定」后保存可移除规则。'))
+        row=layout(None,True,gap=10)
+        box.addLayout(row)
+        self.builtin=ComboBox()
+        for name,title in BUILTINS.items():self.builtin.addItem(title,userData=name)
+        row.addWidget(self.builtin,1)
+        self.policy=ComboBox()
+        self.policy.addItem('不指定',userData='')
+        for key,title in ACTIONS.items():self.policy.addItem(title,userData=key)
+        row.addWidget(self.policy)
+        self.save_rule=Button('secondary','保存规则',Icon.ACCEPT,self._save_builtin,32)
+        row.addWidget(self.save_rule)
+        self.builtin_status=label('',13,ink='dim',wrap=True)
+        box.addWidget(self.builtin_status)
+        self.builtin.currentIndexChanged.connect(self._select_builtin)
+        self._select_builtin()
 
         capture=surface('inset')
         body.addWidget(capture)
@@ -439,7 +540,7 @@ class CombatProfiles(QObject):
         self.probe_button.setFixedWidth(160)
         top_row.addWidget(self.probe_button)
         top_row.addStretch()
-        side.addWidget(caption('点击后在游戏画面中截取固定位置的主控头像。'))
+        side.addWidget(caption('截取主控头像，按 SilverWiki 角色与皮肤图鉴建议名称。保存后才应用方案。'))
         self.name_edit=QLineEdit()
         self.name_edit.setPlaceholderText('角色名称（必填）')
         self.name_edit.setMaxLength(MAX_NAME)

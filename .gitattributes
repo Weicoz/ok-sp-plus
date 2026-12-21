@@ -1,0 +1,2 @@
+# Git for Windows must read unified diff context as LF, including blank lines.
+.github/scripts/*.patch text eol=lf

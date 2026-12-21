@@ -1967,7 +1967,7 @@ class CoffeeBot:
                         if match.candidate_index not in clicked_indices
                     )
                     if clickable:
-                        self._click_targets(clickable)
+                        self._click_targets(clickable, observation)
                         clicked_indices.update(
                             match.candidate_index for match in clickable
                         )
@@ -2011,7 +2011,7 @@ class CoffeeBot:
             advanced_step = detected.name
             deadline = time.monotonic() + detected.transition_timeout_seconds
 
-    def _click_targets(self, matches: tuple[TargetMatch, ...]) -> None:
+    def _click_targets(self, matches: tuple[TargetMatch, ...], order: Optional[Observation] = None) -> None:
         assert self.input is not None
         log.info(
             "目标匹配：%s",

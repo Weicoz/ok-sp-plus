@@ -14,6 +14,7 @@ ROOT=Path(__file__).resolve().parent
 PROJECTS=(
     ('ok-script','窗口采集','ok-oldking/ok-script'),
     ('sp-auto-coffee','咖啡工坊','Qian0318/sp-auto-coffee'),
+    ('silverpalace-auto','红藤秘弈策略参考','Gloaming02/silverpalace-auto'),
     ('OK-WW','任务与界面参考','ok-oldking/ok-wuthering-waves'),
     ('OK-AP','任务调度参考','longer-sausage/ok-ap'),
     ('OK-NTE','设置与交互参考','BnanZ0/ok-nte'),

@@ -9,6 +9,36 @@ TIERS=('辉煌岁月层级','窃语与秘辛层级','摩登时代层级')
 TEAMS=('首个可用推荐','推荐队伍 1','推荐队伍 2','推荐队伍 3','手动编队')
 
 
+class StayRetry:
+    """A retry belongs to one uninterrupted view of the same stay button."""
+    def __init__(self):
+        self.point=None
+        self.presses=0
+
+    def cancel(self):
+        self.point=None
+
+    def record(self,point,now):
+        if self.presses==0:self.point=point
+        self.presses+=1
+        self.ready_at=now+3.
+        self.confirm_at=None
+        if self.presses>=3:self.cancel()
+
+    def matches(self,point):
+        return bool(self.point and point and max(abs(a-b) for a,b in zip(self.point,point))<=6)
+
+    def poll(self,now,read_point):
+        if not self.point:return
+        point=read_point()
+        if not self.matches(point):
+            self.cancel()
+            return
+        if now<self.ready_at:return
+        if self.confirm_at is None:self.confirm_at=now+.35
+        elif now>=self.confirm_at:return point
+
+
 def migrate_hotel(cfg,data):
     if data.get('hotel_glory') is True and 'hotel_level' not in data:
         cfg['hotel_level']=TIERS[0]
@@ -20,6 +50,12 @@ def names(v,img,rect,scale=2):
 
 def header(v,img):
     text=names(v,img,(20,14,282,74))
+    # At 1080p the second pass often restores 伯 in the title. Require
+    # an exact read, and never discard a contradictory tier.
+    if '希尔伯特旅馆' not in text and ('希尔怕特旅馆' in text or any(t in TIERS for t in text)):
+        check=names(v,img,(20,14,282,74),1.5)
+        if any(t in TIERS and t not in check for t in text):return []
+        text=check
     return text if '希尔伯特旅馆' in text else []
 
 
@@ -28,18 +64,26 @@ def level_info(v,img):
     if not titles:return None
     info=names(v,img,(932,58,1190,123))
     tiers=[t for t in titles if t in TIERS and t in info]
-    ranks=[i for i in range(1,len(ROMAN)) if '难度'+ROMAN[i] in info]
-    if len(tiers)!=1 or len(ranks)!=1:return None
-    rank=ranks[0]
+    labels=[t[2:] for t in info if t.startswith('难度')]
+    if len(tiers)!=1 or len(labels)!=1:return None
+    numeral=labels[0]
+    # Scaled III can be read as IIIII. Only accept this ambiguity if the
+    # three strokes AND the independently selected third tab agree.
+    repeated=numeral in ('IIII','IIIII')
+    if repeated:rank=3
+    elif numeral in ROMAN[1:]:rank=ROMAN.index(numeral)
+    else:return None
     # OCR confuses II with III. Verify the six-pixel spacing of the gold stems.
     if rank<=3:
         bars=img[95:110,990:1010].mean(axis=2)
         stems=[bool(((bars[:,x-1:x+2]>150).sum(axis=0)>5).any()) for x in (4,10,16)]
         rank=sum(stems)
         if not rank or stems!=[i<rank for i in range(3)]:return None
+        if repeated and rank!=3:return None
     if not difficulty_point(img,rank):return None
     # Light under the active tab is independent of the OCR and the digit strokes.
     glow=[img[670:679,x-8:x+12].mean() for x in range(110,871,190)]
+    if repeated and glow[2]<=max(glow[:2]+glow[3:])+4:return None
     if glow[rank-1]>=max(glow)-4:return tiers[0],rank
 
 
@@ -107,6 +151,7 @@ class StaySetup:
     """Plan one step at a time. Re-read the level before registration."""
     def __init__(self):
         self.context=None
+        self.current_level=None
         self.faces=[]
         self.reason=''
 
@@ -117,6 +162,7 @@ class StaySetup:
     def choose(self,v,img,g,cfg,sent,drops):
         from hotel_chest import drop_dialog,choose_drops
         self.reason=''
+        self.current_level=None
         target=cfg.get('hotel_level','')
         rank=cfg.get('hotel_difficulty',0)
         team=cfg.get('hotel_team',0)
@@ -140,6 +186,7 @@ class StaySetup:
         if match(g,'roster') and match(g,'partners'):
             return '返回层级检查编队',(1227,41)
         info=level_info(v,img)
+        self.current_level=info
         if not info:
             if target:
                 p=tier_target(v,img,target)

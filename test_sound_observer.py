@@ -1,5 +1,9 @@
-"""SoundObserver 的离线观察统计测试，不采集设备、不写文件、不发键。"""
+"""SoundObserver 的离线观察统计测试，使用合成信号与临时目录。"""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -18,6 +22,115 @@ def pulse(seconds=0.02, amplitude=0.9):
 
 
 class SoundObserverTests(unittest.TestCase):
+    def test_unsupported_rate_and_pending_callback_after_clear(self):
+        with TemporaryDirectory() as folder:
+            observer=SoundObserver(folder=folder)
+            observer.start(42)
+            observer.mark('guard')
+            observer.feed(pulse(),8000)
+            self.assertIn('暂停频谱验证',observer.summary())
+            observer.feed(silence(.1),RATE)
+            self.assertNotIn('暂停频谱验证',observer.summary())
+            observer.clear_samples()
+            observer.mark('dodge')
+            observer.feed(pulse(.2),RATE)
+            observer.stop()
+            self.assertFalse((Path(folder)/'combat_audio.json').exists())
+
+    @staticmethod
+    def tone(hz):
+        return np.sin(2*np.pi*hz*np.arange(int(.08*RATE))/RATE).astype(np.float32)
+
+    def test_disjoint_training_validation_and_false_alarms(self):
+        with TemporaryDirectory() as folder:
+            observer=SoundObserver(folder=folder)
+            observer.start(123)
+            for _ in range(20):
+                for move,hz in [('guard',1000),('dodge',3000)]:
+                    observer.mark(move)
+                    observer.feed(self.tone(hz),RATE)
+                    observer.feed(silence(.40),RATE)
+            observer.stop()
+            path=Path(folder)/'combat_audio.json'
+            data=json.loads(path.read_text())
+            self.assertEqual(set(data),{'version','train','counts'})
+            self.assertEqual(np.shape(data['train']),(2,20,32))
+            self.assertEqual(np.sum(data['counts']),0)
+            observer=SoundObserver(folder=folder)
+            observer.start(456)
+            for _ in range(50):
+                for move,hz in [('guard',1000),('dodge',3000)]:
+                    observer.mark(move)
+                    tone=self.tone(hz)
+                    observer.feed(tone[:100],RATE)
+                    observer.feed(tone[100:],RATE)
+                    observer.feed(np.tile(self.tone(5000),26),RATE)
+            self.assertIn('验证达标 · 仅观察，未启用发键',observer.summary())
+            for _ in range(3):
+                observer.mark('dodge')
+                observer.feed(np.tile(self.tone(1000),26),RATE)
+            self.assertIn('尚未达标',observer.summary())
+            observer.stop()
+            rows=json.loads(path.read_text())['counts']
+            self.assertEqual(rows[0],[50,0,0])
+            self.assertEqual(rows[1],[3,50,0])
+            self.assertGreaterEqual(rows[2][2],300)
+            self.assertGreater(rows[2][0],0)
+            observer.clear_samples()
+            self.assertFalse(path.exists())
+            self.assertIn('训练 0/20',observer.summary())
+
+    def test_damaged_samples_silence_ambiguous_labels_and_rebinding(self):
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'combat_audio.json'
+            path.write_text('{"version":1,"train":[[],[]],"counts":[[500,0,0],[0,500,0],[0,0,500]]}')
+            observer=SoundObserver(folder=folder)
+            self.assertIn('无法读取',observer.summary())
+            observer.clear_samples()
+            observer.start(123)
+            observer.mark('guard')
+            observer.mark('dodge')
+            observer.feed(self.tone(1000),RATE)
+            observer.feed(silence(.48),RATE)
+            observer.mark('guard')
+            observer.feed(silence(.48),RATE)
+            observer.mark('dodge')
+            observer.start(456)
+            observer.feed(self.tone(3000),RATE)
+            observer.stop()
+            self.assertFalse(path.exists())
+
+    def test_no_audio_or_silence_and_new_pid(self):
+        observer = SoundObserver()
+        observer.start(42)
+        self.assertIn("等待游戏音频数据", observer.summary())
+        for _ in range(5):
+            observer.mark("guard")
+            observer.feed(silence(0.5), RATE)
+        self.assertIn("静音", observer.summary())
+        self.assertIn("样本不足", observer.summary())
+        observer.feed(pulse(), RATE)
+        self.assertNotIn("静音", observer.summary())
+        observer.start(43)
+        self.assertIn("等待游戏音频数据", observer.summary())
+        self.assertIn("视觉提示：0 次", observer.summary())
+
+    def test_device_gap_does_not_match_late_audio_or_count_as_samples(self):
+        with patch("sound_observer.time.monotonic", return_value=1) as clock:
+            observer = SoundObserver()
+            observer.start(42)
+            observer.feed(silence(0.1), RATE)
+            observer.mark("guard")
+            clock.return_value = 8
+            observer.mark("guard")
+            self.assertIn("等待游戏音频数据", observer.summary())
+            observer.feed(pulse(), RATE)
+            text = observer.summary()
+            self.assertIn("跳过 1 次", text)
+            self.assertIn("音频时长：0.12 秒", text)
+            self.assertIn("命中 0 次", text)
+            self.assertIn("误报候选 1 次", text)
+
     def test_hit_aligns_peak_with_visual_mark(self):
         observer = SoundObserver()
         observer.start(1234)

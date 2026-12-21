@@ -111,7 +111,8 @@ class CoffeeSelection(TestCase):
         with patch.object(core,'esc_pressed',return_value=False):
             self.assertEqual(self.bot._run_session(),0)
         first,retry=self.bot.input.click.call_args_list
-        self.assertEqual(first,call(self.at(self.bean,0)))
+        self.assertEqual(first.args,(self.at(self.bean,0),))
+        self.assertTrue(callable(first.kwargs['entry_check']))
         self.assertEqual(retry.args,first.args)
         self.assertIn('retry_check',retry.kwargs)
         self.bot.input.press.assert_called_once_with('space')
@@ -123,7 +124,7 @@ class CoffeeSelection(TestCase):
         self.bot.retry_cursor=None
         self.assertTrue(self.confirm(self.bean))
         self.assertEqual([c.args[1] for c in self.bot._wait_for_target_markers.call_args_list],
-                         [.65,.65,self.cfg.marker_settings.click_confirm_timeout_seconds])
+                         [.35,.35,self.cfg.marker_settings.click_confirm_timeout_seconds])
         first,second,daily=self.bot._wait_for_target_markers.call_args_list
         self.assertEqual(first.kwargs,{'poll_interval_seconds':.05})
         self.assertEqual(second.kwargs,first.kwargs)
@@ -222,7 +223,7 @@ class CoffeeSelection(TestCase):
         self.assertTrue(self.confirm(order))
         self.assertEqual([c.args[0] for c in self.bot.input.click.call_args_list],
                          [self.at(order,0),self.at(order,1),self.at(order,1)])
-        self.bot.screen.stop.wait.assert_any_call(.35)
+        self.bot.screen.stop.wait.assert_any_call(.18)
         final=self.bot.input.click.call_args.kwargs
         self.read.side_effect=[{5},{1,5},set(),None]
         self.assertTrue(final['retry_check']())
@@ -247,7 +248,7 @@ class CoffeeSelection(TestCase):
 
     def test_f8_while_waiting_for_final_retry(self):
         self.read.return_value={4}
-        self.bot.screen.stop.wait.side_effect=lambda s:s==.35
+        self.bot.screen.stop.wait.side_effect=lambda s:s==.18
         with self.assertRaises(core.AbortRequested):self.confirm(self.pair)
         self.bot.input.click.assert_called_once()
 
@@ -265,7 +266,7 @@ class CoffeeSelection(TestCase):
         a._recorded_order_row=Mock()
         a._detect_step=Mock(return_value=(self.mix.step,{}))
         a._get_candidate_descriptors=Mock()
-        a._match_targets=Mock(return_value=self.mix.target_matches)
+        a.analyze=Mock(return_value=self.mix)
         img=np.zeros((1536,2730,3),np.uint8)
         self.assertEqual(a.pending_selection(img,self.mix),{4,6})
         a.marker_rect(self.mix.step.candidates[4]).crop(img)[:]=230
@@ -273,7 +274,7 @@ class CoffeeSelection(TestCase):
         a.marker_rect(self.mix.step.candidates[6]).crop(img)[:]=180
         self.assertIsNone(a.pending_selection(img,self.mix))
         a.marker_rect(self.mix.step.candidates[6]).crop(img)[:]=0
-        a._match_targets.return_value=self.order(1,(3,6)).target_matches
+        a.analyze.return_value=self.order(1,(3,6))
         self.assertIsNone(a.pending_selection(img,self.mix))
         a._detect_step.return_value=self.bean.step,{}
         self.assertIsNone(a.pending_selection(img,self.mix))

@@ -165,7 +165,7 @@ class CoffeeRetry(TestCase):
              patch('coffee.resilience.wait_for_retry',return_value=True), \
              patch('coffee.logging.exception'):
             task.run(True,None)
-        self.assertTrue(any('5 秒后自动继续' in text for text in events))
+        self.assertTrue(any('1 秒后自动继续' in text for text in events))
         self.assertTrue(any('连续重试 5 次仍失败，已暂停' in text for text in events))
         self.assertEqual(len(finished),1)
         self.assertIn('已暂停',finished[0])

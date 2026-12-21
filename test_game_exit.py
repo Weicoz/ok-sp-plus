@@ -1,0 +1,99 @@
+"""No real game, launcher, or desktop input is needed for these tests."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+
+import psutil
+import game_exit as ge
+
+
+class ExitTests(unittest.TestCase):
+    def setUp(self):
+        folder=tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root=Path(folder.name).resolve()
+        self.game=self.root/'Silver Palace'
+        self.version=self.root/'1.2.8.2416'
+        self.paths=[self.game/'SilverPalace/Binaries/Win64'/ge.GAME,
+                    self.game/ge.BOOT,self.root/'Launcher.exe',
+                    self.version/ge.LAUNCHER,self.version/ge.MONITOR,
+                    self.root/'other/Launcher.exe',self.root/'other'/ge.BOOT,
+                    self.root/'other/BootstrapPackagedGame.exe',
+                    self.game/'unrelated.exe']
+
+    def test_paths_and_session(self):
+        self.version.mkdir()
+        (self.version/ge.LAUNCHER).touch()
+        self.paths[2].touch()
+        procs=[]
+        for pid,path in enumerate([*self.paths,self.paths[2]]):
+            proc=Mock(pid=pid,info={'name':path.name})
+            proc.exe.return_value=str(path)
+            procs.append(proc)
+        with (patch.object(psutil,'Process',return_value=procs[0]),
+              patch.object(psutil,'process_iter',return_value=procs),
+              patch.object(ge,'_session',side_effect=lambda p:int(p!=procs[-1]))):
+            self.assertEqual(ge.snapshot(0,None)[2],procs[1:5])
+            self.assertEqual(ge._launcher_root(None,self.version/ge.LAUNCHER),self.root)
+
+    def test_cancel_reopened_game_and_pid_reuse(self):
+        game,helper=Mock(),Mock()
+        targets=(game,1,[helper])
+        game.is_running.return_value=False
+        with (patch.object(ge,'_clients',return_value=[Mock()]) as clients,
+              patch.object(ge,'_windows',return_value=[]) as windows):
+            self.assertIn('取消',ge.cleanup(targets,lambda _:True))
+            self.assertIn('共享',ge.cleanup(targets,lambda _:False))
+            windows.assert_not_called()
+            clients.side_effect=[[],[Mock()]]
+            self.assertIn('重启',ge.cleanup(targets,lambda _:False))
+            clients.side_effect=None
+            clients.return_value=[]
+            helper.is_running.return_value=False
+            self.assertEqual(ge.cleanup(targets,lambda _:False),'')
+            game.is_running.return_value=True
+            windows.return_value=[123]
+            self.assertIn('仍有窗口',ge.cleanup(targets,lambda _:False))
+            game.terminate.assert_not_called()
+            helper.terminate.assert_not_called()
+
+    def test_tray_and_access_denied(self):
+        game,blocked,tray=Mock(),Mock(info={'name':ge.MONITOR}),Mock()
+        game.is_running.return_value=False
+        blocked.terminate.side_effect=psutil.AccessDenied()
+        with (patch.object(ge,'_clients',return_value=[]),
+              patch.object(ge,'_windows',return_value=[123]),
+              patch.object(ge.w,'PostMessage') as post):
+            note=ge.cleanup((game,1,[blocked,tray]),lambda _:False)
+            self.assertIn(ge.MONITOR,note)
+            post.assert_called_once_with(123,0x0010,0,0)
+            tray.terminate.assert_called_once()
+
+    def test_real_processes_in_temporary_installation(self):
+        # Only the child PIDs created here are exposed to the cleanup routine.
+        children=[]
+        def stop_children():
+            for child in children:
+                if child.poll() is None:child.terminate()
+                child.wait(timeout=5)
+        self.addCleanup(stop_children)
+        for path in self.paths:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(Path(os.environ['SystemRoot'])/'System32/ping.exe',path)
+            children.append(subprocess.Popen([str(path),'-n','45','127.0.0.1'],
+                            creationflags=subprocess.CREATE_NO_WINDOW,stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL))
+        pids={child.pid for child in children}
+        process_iter=psutil.process_iter
+        with patch.object(psutil,'process_iter',lambda attrs:
+                          (p for p in process_iter(attrs) if p.pid in pids)):
+            targets=ge.snapshot(children[0].pid,None)
+            self.assertEqual({p.pid for p in targets[2]},{c.pid for c in children[1:5]})
+            self.assertEqual(ge.cleanup(targets,threading.Event().wait),'')
+            self.assertTrue(all(c.poll() is not None for c in children[:5]))
+            self.assertTrue(all(c.poll() is None for c in children[5:]))

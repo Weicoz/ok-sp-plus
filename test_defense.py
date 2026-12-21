@@ -5,7 +5,8 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from combat import ANCHORS, Guard, defense_prompt, defense_keys
+from combat import ANCHORS, Guard, defense_prompt, defense_keys, defense_strip
+from viewport import Viewport,task_frame
 from simple_combat import T, VERIFIED, Setup, Step
 
 
@@ -24,6 +25,129 @@ def hud(icon='',caption='',stage=1):
 
 
 class CombatPrompts(unittest.TestCase):
+    def test_bright_boss_arena_requires_timer_bar_health_and_aligned_legends(self):
+        from combat import active,SIMPLE_HUD
+        from hotel import T as hotel
+        g=np.full((720,1280),90,np.uint8)
+        x,y=hotel['xy_clock']
+        for u,v,t in ((x,y,hotel['clock']),(1209,332,SIMPLE_HUD),(1207,415,ANCHORS['dash'])):
+            h,w=t.shape
+            g[v:v+h,u:u+w]=t
+        g[[48,57],470:810]=180
+        scores=(.35,.41,.33,.31,.76,.30)
+        with patch('combat.hud_scores',return_value=scores) as hud_match:
+            def recognized(frame):return active(cv2.cvtColor(frame,cv2.COLOR_GRAY2BGR))
+            self.assertTrue(recognized(g))
+            for top,bottom in ((100,140),(40,70),(320,360),(410,440)):
+                hidden=g.copy()
+                hidden[top:bottom]=90
+                self.assertFalse(recognized(hidden))
+            hud_match.return_value=(*scores[:4],.3,.3)
+            self.assertFalse(recognized(g))
+
+    def test_bottom_aligned_cues_are_local_to_native_16x10(self):
+        for move in ('guard','dodge'):
+            raw=np.full((800,1280,3),32,np.uint8)
+            raw[80:]=hud(move,move)
+            layout=Viewport.detect(raw)
+            band=defense_strip(raw,layout)
+            self.assertIsNotNone(band)
+            image=task_frame(layout.frame(raw))
+            self.assertEqual(Guard().observe(image,1,prompts_only=True,strip_override=band)[2],move)
+            scene=np.maximum(hud(move,move),32)
+            for frame in (scene,np.pad(scene,((40,40),(0,0),(0,0)))):
+                self.assertIsNone(defense_strip(frame,Viewport.detect(frame)))
+
+    def test_bright_gradient_requires_two_matching_details(self):
+        for move,slope in [('guard',5),('dodge',3)]:
+            for text in ('',move):
+                image=hud(move,text)
+                area=image[430:520,600:680]
+                area[:]=area*.42+np.clip((np.arange(80)-30)*slope,0,145)[None,:,None]
+                stats={}
+                self.assertEqual(defense_prompt(image,stats=stats)[0],text)
+                if text:self.assertTrue(stats['enhanced'])
+
+    def test_continuous_prompt_retries_once_on_changing_battle_only(self):
+        for move,delay in [('guard',.16),('dodge',.24)]:
+            for frozen in (True,False):
+                g=Guard()
+                img=hud(move,move)
+                fired=[]
+                for i in range(20):
+                    if not frozen:img[190:420,400:850]=10*i
+                    t=i*.04
+                    if g.observe(img,t,prompts_only=True)[2]:fired.append(t)
+                self.assertEqual(fired,[0.] if frozen else [0.,delay])
+
+    def test_no_delayed_repeat_after_hud_loss_or_handoff(self):
+        for interrupt in ('focus','missing','unsent_repeat'):
+            g=Guard()
+            img=hud('guard','guard')
+            self.assertEqual(g.observe(img,0,prompts_only=True)[2],'guard')
+            if interrupt=='focus':g.switch_focus()
+            if interrupt=='missing':g.observe(np.zeros_like(img),.04,prompts_only=True)
+            for i in range(1,10):
+                img[190:420,400:850]=10*i
+                action=g.observe(img,i*.05,prompts_only=True)[2]
+                if interrupt=='unsent_repeat' and i==4:
+                    self.assertEqual(action,'guard')
+                    g.unsent_prompt(action)
+                else:self.assertFalse(action)
+
+    def test_faded_caption_and_offset_key_still_agree(self):
+        for move in ('guard','dodge'):
+            for x,y in ((620,444),(660,490)):
+                img=hud()
+                paste(img,ANCHORS['key_'+move][1,:,:,None],x,y)
+                label=cv2.GaussianBlur(ANCHORS['text_'+move][1],(9,9),2)
+                paste(img,label[:,:,None],x,y+19)
+                self.assertEqual(defense_prompt(img),(move,(x,y)))
+            self.assertEqual(defense_prompt(hud(move,'')),('',()))
+
+    def test_mismatched_prompts_at_every_animation_scale_are_ignored(self):
+        for move,other in (('guard','dodge'),('dodge','guard')):
+            for stage in range(3):
+                for caption in ANCHORS['text_'+other]:
+                    img=hud(move,'',stage)
+                    paste(img,caption[:,:,None],640,489)
+                    self.assertEqual(defense_prompt(img),('',()))
+
+    def test_consecutive_hits_rearm_on_clear_battle_frames_only(self):
+        for move in ('guard','dodge'):
+            g=Guard()
+            img=hud(move,move)
+            empty=hud()
+            for stamp,frame,expected in (
+                    (1,img,move),(1.05,empty,''),(1.09,empty,''),(1.14,img,move),
+                    (1.19,img,''),(1.25,empty,''),(1.34,img,''),
+                    (1.45,empty,''),(1.56,img,move),(1.71,img,''),(1.93,img,'')):
+                self.assertEqual(g.observe(frame,stamp,prompts_only=True)[2],expected)
+            for now in (1.97,2.01):
+                self.assertIsNone(g.observe(np.zeros_like(img),now,prompts_only=True))
+            self.assertFalse(g.observe(img,2.11,prompts_only=True)[2])
+
+    def test_alternating_prompts_fire_immediately_in_auto_combat(self):
+        g=Guard()
+        for i,move in enumerate(('guard','dodge','guard')):
+            self.assertEqual(g.observe(hud(move,move),1+i*.10,prompts_only=True)[2],move)
+
+    def test_shifted_airborne_prompt_keeps_caption_and_latch_across_focus_switch(self):
+        for move in ('guard','dodge'):
+            img=hud()
+            paste(img,ANCHORS['key_'+move][1,:,:,None],654,482)
+            paste(img,ANCHORS['text_'+move][1,:,:,None],654,501)
+            guard=Guard()
+            with patch('combat.hud_scores',return_value=(.35,.52,.42,.42,.91,.33)):
+                self.assertEqual(guard.observe(img,10,prompts_only=True)[2],move)
+                guard.switch_focus()
+                self.assertFalse(guard.observe(img,10.47,prompts_only=True)[2])
+                guard.switch_focus()
+                self.assertEqual(guard.observe(img,11.5,prompts_only=True)[2],move)
+                guard.unsent_prompt(move)
+                guard.switch_focus()
+                self.assertEqual(guard.observe(img,11.55,prompts_only=True)[2],move)
+
     def test_legend_and_color_alone_do_not_trigger_auto(self):
         img=hud()
         self.assertEqual(defense_keys(img),{'guard':'鼠标右键','dodge':'Shift'})
@@ -40,6 +164,28 @@ class CombatPrompts(unittest.TestCase):
         a[325:480,1110:]=0
         self.assertIsNone(Guard().observe(a,1,prompts_only=True))
 
+    def test_faded_boss_hud_requires_matching_prompt_hp_legend_and_skill(self):
+        # Airborne harpy, 19 s. The normal battle gate fails throughout the QTE.
+        faded=(.35,.52,.42,.42,.91,.33)
+        for move in ('guard','dodge'):
+            g=Guard()
+            img=hud(move,move)
+            with patch('combat.hud_scores',return_value=faded):
+                self.assertIsNone(g.observe(hud(),18.6,prompts_only=True))
+                self.assertIsNone(g.observe(hud(move,''),18.65,prompts_only=True))
+                self.assertEqual(g.observe(img,18.71,prompts_only=True)[2],move)
+                with patch('combat.hud_scores',return_value=(.29,.28,.48,.45,.91,.41)):
+                    for t in (18.8,19.,19.2):
+                        self.assertIsNone(g.observe(img,t,prompts_only=True))
+                for t in np.arange(19.4,23.7,.1):
+                    self.assertEqual(g.observe(img,t,prompts_only=True)[2],'')
+                self.assertEqual(g.observe(img,24.27,prompts_only=True)[2],move)
+            for missing in ((0,1),(2,3),(4,)):
+                scores=list(faded)
+                for index in missing:scores[index]=0
+                with patch('combat.hud_scores',return_value=scores):
+                    self.assertIsNone(g.observe(img,25,prompts_only=True))
+
     def test_prompt_fires_immediately_once_then_rearms(self):
         guard=Guard()
         def react(move,now,stage=1):
@@ -53,6 +199,15 @@ class CombatPrompts(unittest.TestCase):
             self.assertEqual(react(move,.39),'')
             self.assertEqual(react('',.61),'')
             self.assertEqual(react(move,.75),move)
+
+    def test_dropped_prompt_requires_fresh_visual_confirmation(self):
+        g=Guard()
+        img=hud('guard','guard')
+        self.assertEqual(g.observe(img,1,prompts_only=True)[2],'guard')
+        g.unsent_prompt('guard')
+        self.assertFalse(g.observe(hud(),1.06,prompts_only=True)[2])
+        self.assertEqual(g.observe(img,1.1,prompts_only=True)[2],'guard')
+        self.assertFalse(g.observe(img,1.16,prompts_only=True)[2])
 
     def test_new_prompt_overrides_delayed_flash(self):
         g=Guard()

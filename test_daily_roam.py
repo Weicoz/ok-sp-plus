@@ -14,6 +14,7 @@ class Roam(unittest.TestCase):
         with (patch('coffee.core.load_config'),patch('coffee.Bridge') as bridge,
               patch('affairs.CafeBot'),patch('affairs.Affairs') as affairs):
             affairs.return_value.wait.return_value=('world',None)
+            affairs.return_value.spent=0
             roam.run_coffee(route)
             self.assertTrue(bridge.call_args.args[3])
             self.assertFalse(bridge.call_args.kwargs['cursor_sync'])
@@ -107,6 +108,24 @@ class Roam(unittest.TestCase):
             food.assert_not_called()
             r.todo.assert_called_once_with('roam')
 
+    def test_blocked_optional_cafe_goes_home_without_resetting_daily(self):
+        from affairs import CafeHubBlocked
+        r=Mock(plan=dv.Plan(),book=Ledger(dv.Plan()))
+        r.collect_tiers.return_value=False
+        with patch('daily_roam.next_task',side_effect=['coffee','']) as next_task, \
+             patch('daily_roam.run_coffee',side_effect=CafeHubBlocked('万能事务')) as coffee:
+            self.assertFalse(Route.gifts(r))
+            r.takeover.assert_called_once_with('city_activity')
+            coffee.assert_called_once()
+            self.assertEqual(next_task.call_args_list,[call(r,True,True),call(r,False,True)])
+            self.assertEqual(r.book.leisure,0)
+
+    def test_oscillating_rows_end_early(self):
+        r=Mock()
+        r.stable.side_effect=[roam.Tasks(50,(),(),(i,)) for i in (1,2,1,2,1)]
+        self.assertEqual(roam.next_task(r,True,True),'')
+        self.assertEqual(r.send.call_count,4)
+
     def test_once_each_and_recheck(self):
         r=Mock(plan=dv.Plan(),book=Ledger(dv.Plan()))
         r.collect_tiers.return_value=False
@@ -138,6 +157,17 @@ class Roam(unittest.TestCase):
         r.stable.side_effect=[(364,245,9,True,6),'粗糙燕麦棒',((524,480),(752,480)),RuntimeError('unknown')]
         with self.assertRaises(RuntimeError):roam.use_food(r)
         self.assertEqual(r.click.call_args_list,[call(1108,659),call(752,480)])
+
+    def test_daily_peak_accepts_full_six_shares_and_caps_sixteen(self):
+        for count,cost in ((6,12),(11,22),(15,30),(16,30)):
+            t=Affairs(Mock(),Mock(),Mock(),Plan('peak',1,30,daily_activity=True),Mock())
+            t.read_bill=Mock(side_effect=[Bill(300,n,count,2*n,n*2000,True) for n in range(count,0,-1)])
+            t.pay_and_verify=Mock(return_value=300-cost)
+            with patch('affairs.click720') as click:
+                self.assertEqual(t.collect(),300-cost)
+                self.assertEqual(t.spent,cost)
+                self.assertEqual(click.call_count,1+max(count-15,0))
+                self.assertEqual(t.pay_and_verify.call_args.args[0].cost,cost)
 
     def test_exact_peak_bill(self):
         for mode,n,b in [('peak',2,10),('daily',1,10),('peak',1,20)]:

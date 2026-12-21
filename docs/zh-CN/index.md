@@ -10,9 +10,9 @@ OK-SP 是独立维护的《白银之城》Windows 助手，通过窗口画面和
 
 | 文件 | 适用场景 |
 | --- | --- |
-| `*-http-update.exe` | 首次安装推荐。支持 GitHub 和 Mirror 酱更新。 |
-| `*-full-v版本.zip` | 便携版。完整解压到可写目录后运行 `ok-sp/ok-sp.exe`。 |
-| `*-setup-版本.exe` | 完整安装版，使用 PyAppify 启动器和 Git、pip 更新。 |
+| `*-setup-版本.exe` | 推荐使用 PyAppify 原生启动器。完整安装版通过 Git 和 pip 更新。 |
+| `*-http-update.exe` | 使用 PyAppify 原生启动器，支持 GitHub 和 Mirror 酱更新。 |
+| `*-full-v版本.zip` | 便携版。完整解压到可写目录后运行 `ok-sp/ok-sp.exe`，在 PyAppify 原生启动器点击「启动应用」。 |
 
 正式版 HTTP 安装包也可从 [百度网盘](https://pan.baidu.com/s/1bZzuUSgGQz5lQwk7iECnAQ?pwd=xy6b)（提取码 `xy6b`）或 [夸克网盘](https://pan.quark.cn/s/0c71b7b00bda) 免费下载，文件名为 `ok-sp-v版本.exe`。[Mirror 酱](https://mirrorchyan.com/zh/projects?rid=ok-sp) 需要 CD-KEY。
 

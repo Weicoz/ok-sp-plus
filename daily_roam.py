@@ -1,10 +1,43 @@
 """城中漫游. All coordinates are relative to the normalized game viewport."""
 from dataclasses import dataclass
+from contextlib import contextmanager
 import re
 import cv2
 import numpy as np
 
 import daily_vision as dv
+
+
+class ReviewRequired(RuntimeError):
+    """Entry.run must not restart after an uncertain debit or write failure."""
+    final=True
+
+
+def resource_ledger(route):
+    return getattr(vars(route).get('job'),'ledger',None)
+
+
+def checkpoint(route,step):
+    ledger=resource_ledger(route)
+    if ledger is None:return
+    try:ledger.checkpoint(step)
+    except RuntimeError as exc:
+        raise ReviewRequired(f'日常进度保存失败，已暂停 · {exc}') from exc
+
+
+@contextmanager
+def payment(route,resource,amount):
+    """A receipt validated by the caller is the only path to commit."""
+    ledger=resource_ledger(route)
+    if ledger is not None:
+        try:ledger.reserve(resource,amount)
+        except RuntimeError as exc:
+            raise ReviewRequired(f'日常消费未执行，已暂停 · {exc}') from exc
+    try:
+        yield
+        if ledger is not None:ledger.commit(resource,amount)
+    except Exception as exc:
+        raise ReviewRequired(f'日常账单待核对，停止重复操作 · {exc}') from exc
 
 
 TARGETS={f'累计消耗{dv.ENERGY_TARGET}点精力':('energy',dv.ENERGY_TARGET),'累计消耗10点空闲行程':('leisure',10),
@@ -87,6 +120,8 @@ def next_task(route,coffee,item):
     # Start where the player left the list. Seek its top, then scan down.
     direction='scroll_up'
     previous=None
+    targets=['精力']+(['空闲行程'] if coffee else [])+(['消耗品'] if item else [])
+    visited=set()
     for step in range(30):
         page=route.stable(read,'城中漫游任务列表未稳定')
         if not 0<=page.score<100 or (score is not None and page.score!=score):return ''
@@ -103,12 +138,15 @@ def next_task(route,coffee,item):
             return 'item'
         if (not coffee or seen.get('leisure')==10) and (
                 not item or seen.get('item')==1):return ''
-        if page.position==previous:
+        if page.position==previous or (direction,page.position) in visited:
             if direction=='scroll_down':break
             direction='scroll_down'
         if step==14:direction='scroll_down'
+        if not step:route.note(f'城中漫游 · 活跃 {score}/100，滚动核对'+ '、'.join(targets)+'任务')
+        visited.add((direction,page.position))
         previous=page.position
         route.send(direction,(735,401),.32)
+    route.note('城中漫游 · 未核对到可补活跃任务，停止滚动')
     return ''
 
 
@@ -197,20 +235,24 @@ def use_food(route):
         if not point[3]:route.click(*point[:2])
         food=route.stable(lambda a:food_details(a,v,point),'未确认绿色品质和物品数量，未使用')
         route.note(f'城中漫游 · {food} 有 {point[2]} 个，使用 1 个')
-        route.click(1108,659)
-        def dialog(a):
-            if spent_one(a,v,point):return ()
-            return food_dialog(a,v,food)
-        buttons=route.stable(dialog,'未确认物品弹窗或数量变化，不会重复使用')
-        if buttons:
-            route.click(*buttons[1])
-            def after(a):
-                current=food_dialog(a,v,food)
-                if current:return current[0]
-                if in_bag(a,v):return ()
-            cancel=route.stable(after,'使用结果待核对，不会重复确认')
-            if cancel:route.click(*cancel)
-        route.stable(lambda a:True if spent_one(a,v,point) else None,'库存未确认减少 1 个，不会重复使用')
+        # Some items are consumed immediately, without a confirmation dialog.
+        with payment(route,'item',1):
+            route.click(1108,659)
+            def dialog(a):
+                if spent_one(a,v,point):return ()
+                return food_dialog(a,v,food)
+            buttons=route.stable(dialog,'未确认物品弹窗或数量变化，不会重复使用')
+            if buttons:
+                route.click(*buttons[1])
+                def after(a):
+                    current=food_dialog(a,v,food)
+                    if current:return current[0]
+                    if in_bag(a,v):return ()
+                cancel=route.stable(after,'使用结果待核对，不会重复确认')
+                if cancel:route.click(*cancel)
+            route.stable(lambda a:True if spent_one(a,v,point) else None,'库存未确认减少 1 个，不会重复使用')
+        route.book.item_used=True
+        checkpoint(route,'item')
         route.note(f'已核对 {food} · {point[2]} → {point[2]-1}')
     else:
         route.note('没有绿底物品或库存无法核对，跳过')
@@ -222,19 +264,28 @@ def use_food(route):
 
 def run_coffee(route):
     """Run on the daily thread and share its stop event and game window."""
-    from affairs import Affairs,CafeBot,Plan,screen_name,gray720,click720
+    from affairs import Affairs,CafeBot,Plan,screen_name,gray720,click720,ACTIVITY_CAP
     from coffee import Bridge,CONFIG,core
     cfg=core.load_config(CONFIG)
     route.cam.close()
-    bridge=Bridge(route.h,cfg,route.stop,route.plan.background,lambda _:None,cursor_sync=route.plan.cursor_sync)
+    bridge=Bridge(route.h,cfg,route.stop,route.plan.background,lambda _:None,cursor_sync=route.plan.cursor_sync,
+                  mouse_guard=route.plan.mouse_guard)
     old_stop=core.esc_pressed
     try:
         core.esc_pressed=lambda:not route.valid()
         bridge.coffee_click=True
-        bot=CafeBot(cfg)
+        bot=CafeBot(cfg,retry_cursor=route.plan.cursor_sync)
         bot.screen=bot.input=bridge
-        task=Affairs(bridge,bot,route.note,Plan('peak',1,10,exact_ten=True),route.reader)
-        route.note(task.run())
+        task=Affairs(bridge,bot,route.note,Plan('peak',1,ACTIVITY_CAP,daily_activity=True,
+                                              retry_cursor=route.plan.cursor_sync),route.reader)
+        # Affairs owns the actual claim click and verifies both coins and balance.
+        task.ledger=resource_ledger(route)
+        try:
+            route.note(task.run())
+        finally:
+            if 10<=task.spent<=ACTIVITY_CAP:
+                route.book.leisure=task.spent
+                checkpoint(route,'coffee')
         # The reward page's exit returns to the business menu first.
         stage,frame=task.wait({'daily','peak','world'},15,'咖啡结算后未确认营业菜单')
         if stage!='world':
