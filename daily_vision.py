@@ -229,6 +229,29 @@ def estate_action(img,reader,claimed=False,income_pending=False,started=False):
     return None
 
 
+def pass_title_fallback(g):
+    """Accept one unambiguous pass title while tab icons fade or use a new skin."""
+    titles=[key for key in ('pass_tasks','pass_track') if has(g,key,.82)]
+    return titles[0] if len(titles)==1 else ''
+
+
+def pass_ocr(img,reader):
+    """OCR fallback for the top-left pass title; never guesses from other text."""
+    if img is None or reader is None:return ''
+    try:
+        for box in ((36,8,240,90),(20,4,420,120)):
+            rows=reader.words(img,*box,.78,2.2)
+            text=''.join(re.sub(r'\s+','',s) for s,_,_ in rows if s)
+            if '侦探行令' not in text:continue
+            tasks='纪事' in text
+            track='行录' in text
+            if tasks==track:continue
+            return 'pass_tasks' if tasks else 'pass_track'
+    except Exception:
+        return ''
+    return ''
+
+
 def scene(img):
     g=gray(img)
     if has(g,'got') and has(g,'dismiss',.68):return 'got'
@@ -237,6 +260,8 @@ def scene(img):
     if has(g,'pass_tasks') and has(g,'task_tab',.70):return 'pass_tasks'
     if has(g,'pass_track') and has(g,'track_tab',.70):return 'pass_track'
     if has(g,'pass_up',.79):return 'pass_up'
+    pass_title=pass_title_fallback(g)
+    if pass_title:return pass_title
     if has(g,'reward') and has(g,'collect'):return 'claim'
     if has(g,'success') and has(g,'retry') and has(g,'exit'):return 'result'
     if has(g,'map_reward'):return 'map'
@@ -285,7 +310,10 @@ def pass_weekly_cap(img,reader):
 
 def pass_reward(img,tab,reader=None):
     # Ignore the nearby gold 解锁 and 等级购买 buttons and all individual items.
-    if tab not in ('pass_tasks','pass_track') or scene(img)!=tab:return None
+    if tab not in ('pass_tasks','pass_track'):return None
+    state=scene(img)
+    if not state:state=pass_ocr(img,reader)
+    if state!=tab:return None
     if tab=='pass_tasks' and reader is not None and pass_weekly_cap(img,reader):return PASS_CAPPED
     dot=red(img,615 if tab=='pass_tasks' else 555,18,9)
     if not dot:return ()

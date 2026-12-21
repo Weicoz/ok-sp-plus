@@ -54,6 +54,9 @@ class CaptureHealth:
             self.intervals=[]
             self.failures={}
             self.rejected={}
+            self.probe_retries={}
+            self.fallbacks=0
+            self.recoveries=0
             self.events=[]
 
     def _event(self,kind,detail=''):
@@ -101,6 +104,21 @@ class CaptureHealth:
             self.failures[name]=self.failures.get(name,0)+1
             self._event('backend_fail',name+' · '+str(reason))
 
+    def retry(self,name,attempt,limit):
+        with self._lock:
+            self.probe_retries[name]=self.probe_retries.get(name,0)+1
+            self._event('probe_retry',f'{name} · 空帧重试 {attempt}/{limit}')
+
+    def fallback(self,preferred,actual):
+        with self._lock:
+            self.fallbacks+=1
+            self._event('fallback',f'{preferred} -> {actual}')
+
+    def recovered(self,name):
+        with self._lock:
+            self.recoveries+=1
+            self._event('recovered',name)
+
     def note_frame(self,now,changed):
         with self._lock:
             if self.last_frame_at:
@@ -136,6 +154,8 @@ class CaptureHealth:
                                          'p95':percentile(self.intervals,95),
                                          'max':percentile(self.intervals,100)},
                     'failures':dict(self.failures),'rejected':dict(self.rejected),
+                    'probe_retries':dict(self.probe_retries),
+                    'fallbacks':self.fallbacks,'recoveries':self.recoveries,
                     'events':list(self.events)}
 
 
@@ -305,6 +325,9 @@ class Capture:
     preferred='WGC'
     backends=(('WGC',WindowsGraphicsCaptureMethod),('WGC HDR',WindowsGraphicsCaptureHDRMethod),
               ('窗口 RenderFull',WindowGDI))
+    PROBE_TIMEOUT=1.5
+    PROBE_DELAYS=(.12,.5)
+    FALLBACK_RETRY_SECONDS=8.
     def __init__(self, validator=None, health=None):
         self.validator=validator
         self.health=health or CAPTURE_HEALTH
@@ -315,6 +338,8 @@ class Capture:
         self.prev=None
         self.changed=0
         self.retry_after=0
+        self.preference=''
+        self.degraded=False
 
     def close(self):
         if self.cam:
@@ -328,6 +353,18 @@ class Capture:
         self.failures[name]=tries
         self.backoff[name]=time.monotonic()+min(60.,2.**(tries-1))
 
+    def _probe(self,name):
+        # A transient WGC empty frame or GPU readback timeout is retried before
+        # retiring the backend. The delays also cover ok-script's 0.5 s native
+        # GPU retry window, so a short hiccup does not switch capture backends.
+        frame=self.cam.get_frame_for_probe(self.PROBE_TIMEOUT)
+        for attempt,delay in enumerate(self.PROBE_DELAYS,1):
+            if frame is not None:return frame
+            self.health.retry(name,attempt,len(self.PROBE_DELAYS))
+            time.sleep(delay)
+            frame=self.cam.get_frame_for_probe(self.PROBE_TIMEOUT)
+        return frame
+
     def grab(self, h):
         valid=self.validator or is_game
         if not valid(h):
@@ -335,6 +372,7 @@ class Capture:
         _, _, width, height = w.GetClientRect(h)
         sig = h, width, height, win32process.GetWindowThreadProcessId(h)[1]
         preference=self.preferred if not self.validator else 'WGC'
+        self.preference=preference
         self.health.target(h,width,height,preference)
         if (self.sig!=sig or getattr(self,'requested',None)!=preference
                 or self.method!=preference and time.monotonic()>self.retry_after):
@@ -349,7 +387,7 @@ class Capture:
             try:
                 if not self.cam:
                     self._open(h,width,height,sig,name,ctor)
-                frame=self.cam.get_frame_for_probe(1.5)
+                frame=self._probe(name)
                 if frame is None:
                     self.health.reject('no_frame')
                     raise ValueError("窗口未返回有效帧")
@@ -377,6 +415,15 @@ class Capture:
                 self.health.note_frame(now,changed)
                 self.failures.pop(name,None)
                 self.backoff.pop(name,None)
+                if name!=preference:
+                    if not self.degraded:
+                        self.degraded=True
+                        self.health.fallback(preference,name)
+                        logging.warning("Capture 回退: %s -> %s",preference,name)
+                elif self.degraded:
+                    self.degraded=False
+                    self.health.recovered(name)
+                    logging.info("Capture 已恢复: %s",name)
                 return np.ascontiguousarray(frame[:, :, :3])
             except StaleFrame:
                 raise
@@ -394,7 +441,10 @@ class Capture:
             self.sig = sig
             self.method=name
             self.health.opened(name)
-            self.retry_after=time.monotonic()+45
+            # Probe the preferred backend periodically even while a fallback
+            # serves frames, so capture returns to WGC after a transient fault.
+            self.retry_after=time.monotonic()+(
+                45 if name==self.preference else self.FALLBACK_RETRY_SECONDS)
 
 if __name__ == "__main__":
     cam = Capture()

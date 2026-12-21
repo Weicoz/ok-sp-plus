@@ -547,6 +547,7 @@ class Entry(QObject):
         self.stop=threading.Event()
         self.thread=None
         self.login_sent=None
+        self.monthly_card_status=None
 
     def start(self,path,folder):
         if self.thread and self.thread.is_alive():return
@@ -588,6 +589,7 @@ class Entry(QObject):
         flow=Flow()
         pending_card=None
         card_retried=set()
+        monthly_kind=''
         allow_start=getattr(getattr(self,'plan',None),'launch',True)
         previous_layout=None
         last=''
@@ -784,8 +786,15 @@ class Entry(QObject):
                     if not flow.reward_clicks and flow.monthly_time is None and remaining>0:
                         show(f'已进入大世界 · 检查小月卡提示，剩余 {remaining} 秒')
                         continue
-                    if flow.monthly_time is not None:show('已离开小月卡页，已回到大世界')
-                    else:show('已关闭奖励提示，已回到大世界' if flow.reward_clicks else '未检测到小月卡提示，继续日常')
+                    if flow.monthly_time is not None:
+                        self.monthly_card_status=('claimed',
+                            '已点「点击领取」' if monthly_kind=='claimed' else '已关闭小月卡提示页')
+                        show('已离开小月卡页，已回到大世界')
+                    else:
+                        if self.monthly_card_status is None:
+                            self.monthly_card_status=('no_red_dot',
+                                '仅处理奖励页提示' if flow.reward_clicks else '未检测到小月卡提示')
+                        show('已关闭奖励提示，已回到大世界' if flow.reward_clicks else '未检测到小月卡提示，继续日常')
                     return READY
                 if cue.kind=='reward' and flow.reward_clicks>=2 and now-flow.reward_time>4:
                     return '需要手动继续 · 奖励提示仍在，已停止重复点击'
@@ -858,6 +867,8 @@ class Entry(QObject):
                     deadline=min(loading_limit,now+300)
                     show('已确认更新 · 等待游戏重启')
                 elif cue.kind in CARDS:
+                    if cue.kind=='monthly':monthly_kind='claimed'
+                    elif not monthly_kind:monthly_kind='closed'
                     if bg and not launcher and cue.monthly_days and cue.kind not in card_retried:
                         pending_card=(identity,layout,cue)
                     label='点击领取' if cue.kind=='monthly' else '点击空白区域关闭'

@@ -8,7 +8,7 @@ import daily_vision as dv
 import daily_roam as roam
 from viewport import Viewport, game_frame, task_frame
 from entry import Entry, Cue, READY, PERMISSION, focus, owner, CARDS
-from screen import Capture, StaleFrame, is_game, locate, read_only, w
+from screen import Capture, CaptureUnavailable, StaleFrame, is_game, locate, read_only, w
 from simple_combat import Setup, verified_this_run, remember_verified
 from vision import Vision, Seen
 
@@ -31,6 +31,7 @@ IN_PROGRESS=('party','battle','loot','weekly_loot','claim')
 def start_stage(img,reader,plan):
     """Shared by the login watcher and the fresh two-frame check before acting."""
     state=dv.navigation(img)
+    if not state:state=dv.pass_ocr(img,reader) or ''
     if plan.budget and state in ('','world'):
         if dv.weekly_complete(img):return 'weekly_loot'
         if active(img):return 'battle'
@@ -66,6 +67,8 @@ def stable_detail(route,reason,wanted=0):
 
 class Ledger:
     """A payment in flight blocks all further payments, including after a timeout."""
+    REWARD_STATUS={'claimed':'已领','no_red_dot':'无红点','capped':'本周经验已满',
+                   'skipped':'跳过','failed':'失败','not_checked':'未检查'}
     def __init__(self,plan):
         self.plan=plan
         self.limit=plan.budget
@@ -75,6 +78,7 @@ class Ledger:
         self.remaining=None
         self.pass_capped=False
         self.weekly_trial=False
+        self.rewards={}
 
     @property
     def left(self):
@@ -113,11 +117,34 @@ class Ledger:
         if self.leisure:msg+=f' · 咖啡 {self.leisure} 点空闲行程'
         if self.weekly_trial:msg+=' · 周本次数已用完，本场无奖励'
         if self.pending:msg+=f' · {self.pending} 点待核对，勿重复领'
+        detail=self.reward_detail()
+        if detail:msg+=' · '+detail
         return msg
+
+    def reward(self,item,status,detail=''):
+        if status=='failed' and item in self.rewards:
+            old=self.rewards[item]
+            if old['status']!='failed':
+                prefix=old.get('detail') or self.REWARD_STATUS.get(old['status'],old['status'])
+                detail=f'{prefix}；之后失败：{detail}' if detail else f'{prefix}；之后失败'
+        self.rewards[item]={'status':status,'detail':str(detail)}
+
+    def reward_detail(self):
+        if not self.rewards:return ''
+        parts=[]
+        for item,info in self.rewards.items():
+            label=self.REWARD_STATUS.get(info['status'],info['status'])
+            detail=info.get('detail') or ''
+            parts.append(f'{item}={label}({detail})' if detail else f'{item}={label}')
+        return '领奖明细['+'; '.join(parts)+']'
 
 
 class MovementBlocked(RuntimeError):
     """No further movement until another frame confirms the destination."""
+
+
+class PageRecognitionError(RuntimeError):
+    """The expected page stayed unrecognized after bounded fresh-frame waits."""
 
 
 class RewardApproach:
@@ -279,6 +306,9 @@ class Route:
         self.job=job
         self.plan=job.plan
         self.book=job.book
+        monthly=getattr(job,'monthly_card_status',None)
+        if monthly:self.book.reward('小月卡',monthly[0],monthly[1])
+        else:self.book.reward('小月卡','not_checked','从日常页面接手，未经过小月卡提示')
         self.stop=job.stop
         self.attack=job.attack
         self.h=h
@@ -313,13 +343,16 @@ class Route:
             foreground=w.GetForegroundWindow()==self.h
             try:
                 raw=self.cam.grab(self.h)
-            except StaleFrame:
+            except (StaleFrame, CaptureUnavailable) as exc:
                 self.attack.release()
                 if not self.valid(allow_background):raise
                 if stale_since is None:
                     self.epoch+=1
                     stale_since=clock()
-                    self.note('历练画面暂停 · 已松开按键，等待新画面')
+                    if isinstance(exc,StaleFrame):
+                        self.note('历练画面暂停 · 已松开按键，等待新画面')
+                    else:
+                        self.note('采集画面暂时不可用 · 等待新画面')
                 if clock()-stale_since>6:raise
                 self.wait(.15)
                 continue
@@ -337,6 +370,14 @@ class Route:
             img=task_frame(layout.frame(raw))
             if self.valid(allow_background):return img
             self.wait_focus(allow_background)
+
+    def refresh_capture(self):
+        """Drop a degraded capture session once so the next frame starts fresh."""
+        cam=getattr(self,'cam',None)
+        if cam is not None:
+            try:cam.close()
+            except Exception:pass
+        self.wait(.35)
 
     def wait_focus(self,allow_background):
         if not self.valid(allow_background):
@@ -371,10 +412,23 @@ class Route:
         raise RuntimeError(reason)
 
     def page(self,*names,timeout=9,starting=False):
+        pass_tabs=any(name in PASS for name in names)
+        seen={'state':''}
         def check(img):
             s=start_stage(img,self.reader,self.plan) if starting else dv.navigation(img)
+            if (not s or s not in names) and pass_tabs:
+                s=dv.pass_ocr(img,getattr(self,'reader',None)) or s
+            if s:seen['state']=s
             return s if s in names else None
-        return self.stable(check,'未识别到预期页面，已停止操作',timeout)
+        try:
+            return self.stable(check,'未识别到预期页面，已停止操作',timeout)
+        except RuntimeError as exc:
+            if str(exc)!='未识别到预期页面，已停止操作':raise
+            cam=getattr(self,'cam',None)
+            backend=getattr(cam,'method','') or '未知'
+            raise PageRecognitionError(
+                '未识别到预期页面，已停止操作 · 期望 '+ ' / '.join(names) +
+                ' · 最近识别 '+(seen['state'] or '未知')+' · 采集 '+backend) from exc
 
     def send(self,move,point=(),delay=.56):
         seen=Seen('每日任务',move,tuple(2*v for v in point))
@@ -547,19 +601,35 @@ class Route:
             seen.add(pt)
             self.click(*pt)
             self.received('plan')
+            self.book.reward('阶段计划','claimed',f'已领 {len(seen)} 项')
+        if seen:self.book.reward('阶段计划','claimed',f'已领 {len(seen)} 项')
+        else:self.book.reward('阶段计划','no_red_dot')
         self.home()
 
     def pass_page(self,tab):
         # Page artwork can appear while tab switching is still disabled.
-        for _ in range(2):
-            if self.page(*PASS)==tab:break
-            self.click(593 if tab=='pass_tasks' else 532,43)
-            self.wait(.40)
-        self.page(tab)
+        try:
+            for _ in range(2):
+                if self.page(*PASS,timeout=10)==tab:break
+                self.click(593 if tab=='pass_tasks' else 532,43)
+                self.wait(.40)
+            self.page(tab,timeout=8)
+        except (PageRecognitionError, StaleFrame, CaptureUnavailable):
+            # One bounded recovery after transition frames or a capture hiccup.
+            # Never click unless a pass page is positively recognized.
+            self.note('侦探行令页面识别波动，刷新画面后重试一次')
+            self.refresh_capture()
+            state=self.page(*PASS,timeout=8)
+            if state!=tab:
+                self.click(593 if tab=='pass_tasks' else 532,43)
+                self.wait(.45)
+                self.page(tab,timeout=6)
         return self.stable(lambda img:dv.pass_reward(img,tab,self.reader),'侦探行令有红点，但未确认「一键收取」，请手动查看')
 
     def close_capped_pass(self):
         self.book.pass_capped=True
+        self.book.reward('侦探行令·纪事','capped','已达本周经验上限')
+        self.book.reward('侦探行令·行录','skipped','纪事已达本周上限')
         self.note('大月卡 · 已达本周经验上限，关闭侦探行令')
         self.home()
 
@@ -589,21 +659,57 @@ class Route:
 
     def battle_pass(self):
         if self.book.pass_capped:return
-        self.note('大月卡 · 侦探行令 · 核对纪事')
-        self.menu('pass')
-        for tab in PASS:
-            if tab=='pass_track':self.note('大月卡 · 侦探行令 · 核对行录等级奖励')
-            point=self.pass_page(tab)
-            if point==dv.PASS_CAPPED:return self.close_capped_pass()
-            if point:
-                self.click(*point)
-                if self.pass_finish(tab)==dv.PASS_CAPPED:return self.close_capped_pass()
-        self.home()
+        for attempt in range(2):
+            self.note('大月卡 · 侦探行令 · 核对纪事' if not attempt else
+                      '大月卡 · 侦探行令 · 刷新画面后重试核对纪事')
+            current='侦探行令'
+            try:
+                self.menu('pass')
+                for tab in PASS:
+                    label='侦探行令·纪事' if tab=='pass_tasks' else '侦探行令·行录'
+                    current=label
+                    if tab=='pass_track':self.note('大月卡 · 侦探行令 · 核对行录等级奖励')
+                    point=self.pass_page(tab)
+                    if point==dv.PASS_CAPPED:
+                        self.book.reward(label,'capped','已达本周经验上限')
+                        return self.close_capped_pass()
+                    if point:
+                        self.click(*point)
+                        if self.pass_finish(tab)==dv.PASS_CAPPED:
+                            self.book.reward(label,'capped','已达本周经验上限')
+                            return self.close_capped_pass()
+                        self.book.reward(label,'claimed','已点「一键收取」')
+                    else:
+                        self.book.reward(label,'no_red_dot')
+                self.home()
+                return
+            except (PageRecognitionError, StaleFrame, CaptureUnavailable) as exc:
+                if attempt:
+                    self.book.reward(current,'failed',str(exc)[:64])
+                    raise
+                self.note('侦探行令页面未识别，刷新画面后重试一次')
+                self.refresh_capture()
+                try:
+                    state=self.page(*PASS,timeout=5)
+                except (PageRecognitionError, StaleFrame, CaptureUnavailable):
+                    state=''
+                if state:
+                    try:self.home()
+                    except (PageRecognitionError, StaleFrame, CaptureUnavailable):pass
 
     def collect_tiers(self):
         # Individual completed tasks award the points that unlock the gifts.
         # The next row slides into the same slot. Never click an unchanged title.
         done=set()
+        tasks=[]
+        def finish(tiers,full=False):
+            detail=[]
+            if tiers:detail.append('活跃 '+','.join(str(v) for v in sorted(tiers))+' 点')
+            if tasks:detail.append('任务 '+','.join(tasks))
+            if full:detail.append('已领至 100 点')
+            if tasks or tiers:self.book.reward('城中漫游','claimed','；'.join(detail))
+            else:self.book.reward('城中漫游','no_red_dot','当前无可领活跃档位')
+            return full
         for _ in range(12):
             def read(img):
                 task=roam.finished_task(img,self.reader)
@@ -614,12 +720,13 @@ class Route:
             done.add(name)
             self.note('城中漫游 · 领取活跃 · '+name)
             self.click(x,y)
+            tasks.append(name)
             self.wait(.38)
         seen=set()
         for _ in range(5):
             step=self.stable(dv.activity_step,'未能确认活跃奖励')
-            if step=='complete':return True
-            if not step:return False
+            if step=='complete':return finish(seen,True)
+            if not step:return finish(seen)
             level,x,y=step
             if level in seen:raise RuntimeError('活跃奖励状态未刷新')
             seen.add(level)
@@ -627,8 +734,9 @@ class Route:
             self.click(x,y)
             self.received('roam')
             self.stable(lambda a:True if dv.collected(a,level) else None,'未见活跃档位领取标记')
-            if level==100:return True
-        return False
+            finish(seen)
+            if level==100:return finish(seen,True)
+        return finish(seen)
 
     def gifts(self):
         # Confirmed payouts are a lower bound even if the activity list lags.
@@ -1148,9 +1256,17 @@ class Route:
                 self.estate(initial)
             if self.plan.rewards:
                 if initial in dv.ESTATE and not self.plan.estate:self.home()
-                self.gifts()
-                self.battle_pass()
-                self.stages()
+                for label,step in (('城中漫游',self.gifts),
+                                   ('侦探行令',self.battle_pass),
+                                   ('阶段计划',self.stages)):
+                    try:step()
+                    except Exception as exc:
+                        if label=='侦探行令' and any(
+                                key.startswith('侦探行令') for key in self.book.rewards):
+                            pass
+                        else:
+                            self.book.reward(label,'failed',str(exc).splitlines()[0][:64])
+                        raise
             return f'日常结束 · 共领奖 {self.free} 次 · '+self.book.summary()
         finally:
             self.attack.release()
@@ -1170,6 +1286,7 @@ class Daily(Entry):
         self.plan=plan
         self.close_assistant=False
         self.book=Ledger(plan)
+        self.monthly_card_status=None
         self.start(path,folder)
         return True
 
