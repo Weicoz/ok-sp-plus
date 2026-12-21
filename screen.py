@@ -325,8 +325,10 @@ class Capture:
     preferred='WGC'
     backends=(('WGC',WindowsGraphicsCaptureMethod),('WGC HDR',WindowsGraphicsCaptureHDRMethod),
               ('窗口 RenderFull',WindowGDI))
-    PROBE_TIMEOUT=1.5
+    PROBE_TIMEOUT=1.
+    PROBE_RETRY_TIMEOUT=.5
     PROBE_DELAYS=(.12,.5)
+    RETRY_BACKENDS=('WGC','WGC HDR')
     FALLBACK_RETRY_SECONDS=8.
     def __init__(self, validator=None, health=None):
         self.validator=validator
@@ -358,11 +360,12 @@ class Capture:
         # retiring the backend. The delays also cover ok-script's 0.5 s native
         # GPU retry window, so a short hiccup does not switch capture backends.
         frame=self.cam.get_frame_for_probe(self.PROBE_TIMEOUT)
+        if name not in self.RETRY_BACKENDS:return frame
         for attempt,delay in enumerate(self.PROBE_DELAYS,1):
             if frame is not None:return frame
             self.health.retry(name,attempt,len(self.PROBE_DELAYS))
             time.sleep(delay)
-            frame=self.cam.get_frame_for_probe(self.PROBE_TIMEOUT)
+            frame=self.cam.get_frame_for_probe(self.PROBE_RETRY_TIMEOUT)
         return frame
 
     def grab(self, h):
@@ -374,8 +377,10 @@ class Capture:
         preference=self.preferred if not self.validator else 'WGC'
         self.preference=preference
         self.health.target(h,width,height,preference)
+        now=time.monotonic()
         if (self.sig!=sig or getattr(self,'requested',None)!=preference
-                or self.method!=preference and time.monotonic()>self.retry_after):
+                or (self.method!=preference and now>self.retry_after
+                    and now>=self.backoff.get(preference,0))):
             self.close()
         self.requested=preference
         choices=sorted(self.backends,key=lambda pair:pair[0]!=preference)
@@ -443,8 +448,10 @@ class Capture:
             self.health.opened(name)
             # Probe the preferred backend periodically even while a fallback
             # serves frames, so capture returns to WGC after a transient fault.
-            self.retry_after=time.monotonic()+(
-                45 if name==self.preference else self.FALLBACK_RETRY_SECONDS)
+            now=time.monotonic()
+            self.retry_after=(now+45 if name==self.preference else
+                              max(now+self.FALLBACK_RETRY_SECONDS,
+                                  self.backoff.get(self.preference,0)))
 
 if __name__ == "__main__":
     cam = Capture()

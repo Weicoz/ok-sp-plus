@@ -1,22 +1,36 @@
 """Offline checks for pass recognition, capture recovery and claim details."""
 import unittest
+from contextlib import ExitStack
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import numpy as np
 
 import daily_vision as dv
+import entry
 import screen
-from daily import Ledger, PageRecognitionError, Route
+from daily import Ledger, PageRecognitionError, Route, reward_failure
 from daily_vision import Plan
-from screen import Capture, CaptureHealth, CaptureUnavailable
+from screen import Capture, CaptureHealth, CaptureUnavailable, StaleFrame
 
 
-def pass_canvas(*keys):
+FORBIDDEN=('需要手动','请手动','一键登录','手动登录','账号登录','验证码',
+           '月卡自动处理已关闭','协议','仅可识别','权限较高','权限不足','相同权限',
+           '请先打开游戏','请先进入游戏大世界','未找到可见','发现多个游戏窗口',
+           '多个游戏进程','窗口已变化','至少 1280','客户端已关闭','未找到官方启动器',
+           '连续重试','已暂停','中止')
+
+
+def pass_canvas(*keys,home=True):
     img=np.zeros((720,1280,3),np.uint8)
     for key in keys:
         x,y=dv.T['xy_'+key]
         t=dv.T[key]
+        h,w=t.shape
+        img[y:y+h,x:x+w]=t[:,:,None]
+    if home and 'home' not in keys:
+        x,y=dv.T['xy_home']
+        t=dv.T['home']
         h,w=t.shape
         img[y:y+h,x:x+w]=t[:,:,None]
     return img
@@ -29,25 +43,56 @@ class PassRecognition(unittest.TestCase):
         # Tab icons can fade or change skin during the page-opening animation.
         self.assertEqual(dv.scene(pass_canvas('pass_tasks')),'pass_tasks')
         self.assertEqual(dv.scene(pass_canvas('pass_track')),'pass_track')
+        # A single title template without the home anchor is not enough.
+        self.assertEqual(dv.scene(pass_canvas('pass_tasks',home=False)),'')
+        self.assertEqual(dv.scene(pass_canvas('pass_track',home=False)),'')
+
+    def test_title_fallback_is_lowest_priority(self):
+        self.assertEqual(dv.scene(pass_canvas('pass_tasks','got','dismiss')),'got')
+        self.assertEqual(dv.scene(pass_canvas('pass_track','pass_up')),'pass_up')
 
     def test_title_fallback_rejects_ambiguous_frames(self):
         with patch.object(dv,'has',return_value=True):
             self.assertEqual(dv.pass_title_fallback(None),'')
-        with patch.object(dv,'has',side_effect=lambda g,key,*a:key=='pass_track'):
+        with patch.object(dv,'has',side_effect=lambda g,key,*a:key in ('home','pass_track')):
             self.assertEqual(dv.pass_title_fallback(None),'pass_track')
+        with patch.object(dv,'has',side_effect=lambda g,key,*a:key=='pass_track'):
+            self.assertEqual(dv.pass_title_fallback(None),'')
 
     def test_ocr_fallback_matches_only_unambiguous_pass_title(self):
+        img=pass_canvas('pass_tasks')
         reader=Mock()
         reader.words.return_value=[('侦探行令',90,28),('纪事',80,58)]
-        self.assertEqual(dv.pass_ocr(np.zeros((720,1280,3),np.uint8),reader),'pass_tasks')
+        self.assertEqual(dv.pass_ocr(img,reader),'pass_tasks')
         reader.words.return_value=[('侦探行令',90,28),('行录',80,58)]
-        self.assertEqual(dv.pass_ocr(np.zeros((720,1280,3),np.uint8),reader),'pass_track')
+        self.assertEqual(dv.pass_ocr(img,reader),'pass_track')
         for rows in ([],[('纪事',80,58)],
                      [('侦探行令',90,28),('纪事',80,58),('行录',90,75)],
                      [('其他标题',80,30),('纪事',80,58)]):
             reader.words.return_value=rows
-            self.assertEqual(dv.pass_ocr(np.zeros((720,1280,3),np.uint8),reader),'')
+            self.assertEqual(dv.pass_ocr(img,reader),'')
         self.assertEqual(dv.pass_ocr(None,reader),'')
+
+    def test_ocr_fallback_rejects_sensitive_words_and_dim_or_unanchored_frames(self):
+        rows=[('侦探行令',90,28),('纪事',80,58)]
+        reader=Mock()
+        for bad in ('解锁','购买等级','支付','充值','确认','取消','提示','协议','隐私',
+                    '账号登录','验证码','月卡','退出','提升','前往','领取','收取','一键'):
+            reader.words.return_value=rows+[(bad,150,75)]
+            self.assertEqual(dv.pass_ocr(pass_canvas('pass_tasks'),reader),'',bad)
+        reader.words.return_value=rows
+        self.assertEqual(dv.pass_ocr(pass_canvas('pass_tasks',home=False),reader),'')
+        self.assertEqual(dv.pass_ocr(pass_canvas('home'),reader),'')  # dim/empty title area
+
+    def test_pass_state_never_replaces_known_scene(self):
+        with patch.object(dv,'scene',return_value='got'), \
+             patch.object(dv,'pass_ocr') as ocr:
+            self.assertEqual(dv.pass_state(None,Mock(),'got'),'')
+            self.assertEqual(dv.pass_state(None,Mock(),'pass_tasks'),'pass_tasks')
+            ocr.assert_not_called()
+        with patch.object(dv,'pass_ocr',return_value='pass_track') as ocr:
+            self.assertEqual(dv.pass_state(None,Mock(),''),'pass_track')
+            ocr.assert_called_once()
 
     def test_ocr_fallback_can_confirm_claim_dot_anchor(self):
         img=np.zeros((720,1280,3),np.uint8)
@@ -64,6 +109,12 @@ class PassRecognition(unittest.TestCase):
              patch.object(dv,'pass_weekly_cap',return_value=False):
             self.assertEqual(dv.pass_reward(np.zeros((720,1280,3),np.uint8),'pass_tasks',Mock()),())
 
+    def test_pass_reward_does_not_use_ocr_over_known_scene(self):
+        with patch.object(dv,'scene',return_value='got'), \
+             patch.object(dv,'pass_ocr') as ocr:
+            self.assertIsNone(dv.pass_reward(pass_canvas('pass_tasks'),'pass_tasks',Mock()))
+            ocr.assert_not_called()
+
 
 class PassRouteRecovery(unittest.TestCase):
     def route(self):
@@ -76,17 +127,93 @@ class PassRouteRecovery(unittest.TestCase):
             setattr(r,name,Mock())
         return r
 
-    def test_pass_page_recovers_unknown_transition_frame(self):
+    def test_page_does_not_override_recognized_scene_with_ocr(self):
         r=self.route()
-        r.page.side_effect=[PageRecognitionError('未识别到预期页面'),'pass_track','pass_tasks']
+        r.cam=Mock(method='WGC')
+        def stable(check,reason,timeout):
+            value=check(np.zeros((720,1280,3),np.uint8))
+            if value is None:raise RuntimeError(reason)
+            return value
+        r.stable=Mock(side_effect=stable)
+        with patch('daily.dv.navigation',return_value='got'), \
+             patch('daily.dv.pass_ocr') as ocr:
+            with self.assertRaises(PageRecognitionError) as ctx:
+                Route.page(r,'pass_tasks','pass_track',timeout=1)
+        ocr.assert_not_called()
+        self.assertIn('最近识别 got',str(ctx.exception))
+
+    def test_page_uses_pass_state_only_for_unknown_scene(self):
+        r=self.route()
+        r.cam=Mock(method='WGC')
+        def stable(check,reason,timeout):
+            value=check(np.zeros((720,1280,3),np.uint8))
+            if value is None:raise RuntimeError(reason)
+            return value
+        r.stable=Mock(side_effect=stable)
+        with patch('daily.dv.navigation',return_value=''), \
+             patch('daily.dv.pass_state',return_value='pass_tasks') as fallback:
+            self.assertEqual(Route.page(r,'pass_tasks','pass_track',timeout=1),'pass_tasks')
+        fallback.assert_called_once_with(ANY,r.reader,'')
+
+    def test_home_and_start_stage_share_pass_fallback(self):
+        r=self.route()
+        img=np.zeros((720,1280,3),np.uint8)
+        r.stable=Mock(side_effect=lambda read,reason,timeout:read(img))
+        r.page=Mock(return_value='world')
+        with patch('daily.dv.navigation',return_value=''), \
+             patch('daily.dv.pass_state',return_value='pass_tasks') as fallback, \
+             patch('daily.dv.has',return_value=True),patch('daily.dv.gray'):
+            Route.home(r)
+        fallback.assert_called_once_with(img,r.reader,'')
+        r.click.assert_called_once_with(1182,41)
+        with patch('daily.dv.navigation',return_value=''), \
+             patch('daily.dv.pass_state',return_value='pass_tasks') as fallback:
+            from daily import start_stage
+            self.assertEqual(start_stage(None,None,Plan()),'pass_tasks')
+        fallback.assert_called_once_with(None,None,'')
+
+    def test_takeover_cap_check_uses_pass_fallback(self):
+        r=self.route()
+        r.stable=Mock(side_effect=lambda read,reason,*args:read(None))
+        r.close_capped_pass=Mock()
+        with patch('daily.dv.scene',return_value=''), \
+             patch('daily.dv.pass_state',return_value='pass_tasks') as fallback, \
+             patch('daily.dv.pass_weekly_cap',return_value=True):
+            self.assertEqual(Route.takeover(r,'pass_tasks'),('world',False))
+        fallback.assert_called_once_with(None,r.reader,'')
+        r.close_capped_pass.assert_called_once()
+
+    def test_pass_page_switches_tab_and_raises_without_inner_retry(self):
+        r=self.route()
+        r.page.side_effect=['pass_track','pass_tasks','pass_tasks']
         r.stable.return_value=(936,659)
         self.assertEqual(r.pass_page('pass_tasks'),(936,659))
-        r.refresh_capture.assert_called_once()
         self.assertEqual(r.click.call_args_list,[call(593,43)])
+        self.assertEqual(r.wait.call_args_list,[call(.40)])
         self.assertEqual(r.page.call_args_list,[
-            call('pass_tasks','pass_track',timeout=10),
+            call('pass_tasks','pass_track',timeout=8),
             call('pass_tasks','pass_track',timeout=8),
             call('pass_tasks',timeout=6)])
+        r.refresh_capture.assert_not_called()
+        r=self.route()
+        r.page.side_effect=PageRecognitionError('未识别到预期页面')
+        with self.assertRaises(PageRecognitionError):r.pass_page('pass_tasks')
+        r.refresh_capture.assert_not_called()
+        self.assertEqual(r.page.call_args_list,[call('pass_tasks','pass_track',timeout=8)])
+
+    def test_battle_pass_single_layer_recovery_succeeds(self):
+        r=self.route()
+        r.pass_page=Mock(side_effect=[PageRecognitionError('未识别到预期页面'),(),()])
+        r.page=Mock(return_value='pass_tasks')
+        r.battle_pass()
+        self.assertEqual(r.menu.call_count,2)
+        self.assertEqual(r.pass_page.call_count,3)
+        r.refresh_capture.assert_called_once()
+        r.page.assert_called_once_with('pass_tasks','pass_track',timeout=4)
+        self.assertEqual(r.home.call_args_list,[call(timeout=5),call()])
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'no_red_dot')
+        self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'no_red_dot')
+        self.assertNotIn('侦探行令',r.book.rewards)
 
     def test_battle_pass_bounded_retry_records_failure(self):
         r=self.route()
@@ -98,7 +225,49 @@ class PassRouteRecovery(unittest.TestCase):
         self.assertEqual(r.pass_page.call_count,2)
         self.assertEqual(r.refresh_capture.call_count,1)
         self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'failed')
-        self.assertIn('侦探行令·纪事=失败',r.book.summary())
+        self.assertIn('侦探行令·纪事=失败(页面未识别)',r.book.summary())
+
+    def test_battle_pass_never_clicks_twice_after_claim_click(self):
+        r=self.route()
+        r.pass_page=Mock(return_value=(936,659))
+        r.pass_finish=Mock(side_effect=PageRecognitionError('未识别到预期页面，已停止操作'))
+        with self.assertRaises(PageRecognitionError):r.battle_pass()
+        self.assertEqual(r.click.call_args_list,[call(936,659)])
+        self.assertEqual((r.menu.call_count,r.pass_page.call_count), (1,1))
+        r.refresh_capture.assert_not_called()
+        self.assertEqual(r.book.pass_clicked,{'pass_tasks'})
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'failed')
+        with self.assertRaises(RuntimeError):
+            r.battle_pass()
+        self.assertEqual(r.click.call_count,1)
+        self.assertEqual(r.pass_page.call_count,2)
+        self.assertIn('领取状态未确认',r.book.summary())
+
+    def test_battle_pass_capped_home_failure_does_not_reenter_loop(self):
+        r=self.route()
+        r.pass_page=Mock(return_value=dv.PASS_CAPPED)
+        r.home=Mock(side_effect=PageRecognitionError('未识别到预期页面，已停止操作'))
+        with self.assertRaises(PageRecognitionError):r.battle_pass()
+        self.assertEqual((r.menu.call_count,r.pass_page.call_count),(1,1))
+        self.assertTrue(r.book.pass_capped)
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'capped')
+        self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'skipped')
+        self.assertEqual(r.book.rewards['侦探行令']['status'],'failed')
+        r.battle_pass()
+        self.assertEqual((r.menu.call_count,r.pass_page.call_count),(1,1))
+        self.assertNotIn('侦探行令',r.book.rewards)
+
+    def test_battle_pass_records_track_failure_after_tasks_no_red_dot(self):
+        r=self.route()
+        r.pass_page=Mock(side_effect=[
+            (),RuntimeError('侦探行令有红点，但未确认「一键收取」，请手动查看')])
+        with self.assertRaises(RuntimeError):r.battle_pass()
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'no_red_dot')
+        self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'failed')
+        self.assertIn('未确认一键收取',r.book.rewards['侦探行令·行录']['detail'])
+        self.assertNotIn('侦探行令',r.book.rewards)
+        for word in FORBIDDEN:
+            self.assertNotIn(word,r.book.summary())
 
     def test_battle_pass_records_claim_and_no_red_dot(self):
         r=self.route()
@@ -106,6 +275,7 @@ class PassRouteRecovery(unittest.TestCase):
         r.pass_finish=Mock(return_value=None)
         r.battle_pass()
         self.assertEqual(r.click.call_args_list,[call(936,659)])
+        self.assertEqual(r.book.pass_clicked,{'pass_tasks'})
         self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'claimed')
         self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'no_red_dot')
         self.assertIn('侦探行令·纪事=已领',r.book.summary())
@@ -118,6 +288,13 @@ class PassRouteRecovery(unittest.TestCase):
         self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'capped')
         self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'skipped')
         self.assertIn('纪事=本周经验已满',r.book.summary())
+
+    def test_battle_pass_clears_stale_parent_failure_on_success(self):
+        r=self.route()
+        r.book.rewards['侦探行令']={'status':'failed','detail':'旧失败'}
+        r.pass_page=Mock(side_effect=[(),()])
+        r.battle_pass()
+        self.assertNotIn('侦探行令',r.book.rewards)
 
     def test_collect_tiers_records_activity_and_tasks(self):
         r=self.route()
@@ -137,6 +314,32 @@ class PassRouteRecovery(unittest.TestCase):
         self.assertEqual(r.book.rewards['城中漫游']['status'],'no_red_dot')
         self.assertIn('城中漫游=无红点',r.book.summary())
 
+    def test_execute_records_battle_pass_failure_without_leaking_cli_words(self):
+        plan=Plan(launch=False)
+        r=Mock(plan=plan,free=0,book=Ledger(plan))
+        r.page.return_value='world'
+        r.battle_pass.side_effect=RuntimeError('侦探行令有红点，但未确认「一键收取」，请手动查看')
+        with self.assertRaises(RuntimeError):Route.execute(r)
+        self.assertEqual(r.book.rewards['侦探行令']['status'],'failed')
+        self.assertIn('未确认一键收取',r.book.rewards['侦探行令']['detail'])
+        for word in FORBIDDEN:
+            self.assertNotIn(word,r.book.summary())
+
+    def test_execute_does_not_add_parent_when_subitem_failed_recorded(self):
+        plan=Plan(launch=False)
+        r=Mock(plan=plan,free=0,book=Ledger(plan))
+        r.page.return_value='world'
+        def fail():
+            r.book.reward('侦探行令·纪事','no_red_dot')
+            r.book.reward('侦探行令·行录','failed','页面未识别')
+            raise RuntimeError('请手动查看')
+        r.battle_pass.side_effect=fail
+        with self.assertRaises(RuntimeError):Route.execute(r)
+        self.assertNotIn('侦探行令',r.book.rewards)
+        self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'failed')
+        for word in FORBIDDEN:
+            self.assertNotIn(word,r.book.summary())
+
 
 class RewardSummary(unittest.TestCase):
     def test_summary_lists_each_item_outcome(self):
@@ -153,27 +356,137 @@ class RewardSummary(unittest.TestCase):
                          '阶段计划=失败(页面未识别)','小月卡=无红点(未检测到小月卡提示)'):
             self.assertIn(expected,text)
 
+    def test_reward_does_not_downgrade_claimed_or_capped(self):
+        book=Ledger(Plan())
+        book.reward('侦探行令·纪事','claimed','已点「一键收取」')
+        book.reward('侦探行令·纪事','no_red_dot')
+        self.assertEqual(book.rewards['侦探行令·纪事']['status'],'claimed')
+        book.reward('阶段计划','capped','已达本周经验上限')
+        book.reward('阶段计划','no_red_dot')
+        book.reward('阶段计划','skipped','跳过')
+        self.assertEqual(book.rewards['阶段计划']['status'],'capped')
+        book.reward('侦探行令·行录','skipped','纪事已达本周上限')
+        book.reward('侦探行令·行录','no_red_dot')
+        self.assertEqual(book.rewards['侦探行令·行录']['status'],'skipped')
+
+    def test_reward_merges_repeated_claims(self):
+        book=Ledger(Plan())
+        book.reward('城中漫游','claimed','活跃 20 点；任务 登录游戏')
+        book.reward('城中漫游','claimed','活跃 40 点；任务 登录游戏')
+        detail=book.rewards['城中漫游']['detail']
+        self.assertIn('活跃 20 点',detail)
+        self.assertIn('活跃 40 点',detail)
+        self.assertEqual(detail.count('任务 登录游戏'),1)
+
+    def test_failure_preserves_partial_detail_and_sanitizes_cli_words(self):
+        book=Ledger(Plan())
+        book.reward('阶段计划','claimed','已领 1 项')
+        raw='请手动查看 权限不足 窗口已变化 中止 协议 验证码 至少 1280 已暂停'
+        book.reward('阶段计划','failed',raw)
+        self.assertEqual(book.rewards['阶段计划']['status'],'failed')
+        self.assertIn('已领 1 项',book.rewards['阶段计划']['detail'])
+        for text in (book.summary(),'日常结束 · 共领奖 0 次 · '+book.summary(),
+                     '日常已停止 · '+book.summary()):
+            for word in FORBIDDEN:
+                self.assertNotIn(word,text)
+
+    def test_reward_failure_codes_are_controlled_and_safe(self):
+        cases=[(PageRecognitionError('未识别到预期页面，已停止操作'),'页面未识别'),
+               (StaleFrame('等待游戏画面变化'),'画面等待超时'),
+               (CaptureUnavailable('窗口画面不可用，等待游戏恢复'),'画面等待超时'),
+               (RuntimeError('侦探行令有红点，但未确认「一键收取」，请手动查看'),'未确认一键收取'),
+               (RuntimeError('结算费用或倍率不符，请手动核对'),'结算未确认'),
+               (RuntimeError('活跃奖励状态未刷新'),'活跃状态未确认'),
+               (RuntimeError('权限不足'),'画面状态异常'),
+               (RuntimeError('未知错误'),'步骤异常')]
+        for exc,expected in cases:
+            code=reward_failure(exc)
+            self.assertEqual(code,expected)
+            for word in FORBIDDEN:
+                self.assertNotIn(word,code)
+
     def test_route_copies_entry_monthly_card_status(self):
-        plan=Plan()
-        book=Ledger(plan)
-        job=SimpleNamespace(plan=plan,book=book,stop=Mock(),attack=Mock(),
-                            monthly_card_status=('claimed','已点「点击领取」'),
-                            progress=Mock())
-        with patch('daily.owner',return_value=(1,2,3)), \
-             patch('daily.Vision'),patch('daily.Capture'):
-            route=Route(job,123)
-        self.assertIs(route.book,book)
-        self.assertEqual(book.rewards['小月卡'],{'status':'claimed','detail':'已点「点击领取」'})
-        self.assertIn('小月卡=已领(已点「点击领取」)',book.summary())
+        for status,detail,expected in (
+                ('claimed','已点「点击领取」','小月卡=已领(已点「点击领取」)'),
+                ('closed','已关闭小月卡提示页','小月卡=已关闭(已关闭小月卡提示页)')):
+            plan=Plan()
+            book=Ledger(plan)
+            job=SimpleNamespace(plan=plan,book=book,stop=Mock(),attack=Mock(),
+                                monthly_card_status=(status,detail),progress=Mock())
+            with patch('daily.owner',return_value=(1,2,3)), \
+                 patch('daily.Vision'),patch('daily.Capture'):
+                route=Route(job,123)
+            self.assertIs(route.book,book)
+            self.assertEqual(book.rewards['小月卡'],{'status':status,'detail':detail})
+            self.assertIn(expected,book.summary())
+
+
+class EntryMonthlyStatus(unittest.TestCase):
+    def replay(self,sequence,step=1.3):
+        task=entry.Entry()
+        tick=[-1]
+        events=[]
+        def advance(_):
+            tick[0]+=1
+            return tick[0]>=len(sequence)
+        def state():return sequence[tick[0]]
+        def clock():return tick[0]*step+100
+        def detect(*args):return state()[1]
+        def dispatch(who,p,*args):
+            events.append((who[0],p))
+            return True
+        def retry(who,cue,layout,stop,refresh,*,cursor_sync):return 'changed'
+        with ExitStack() as stack:
+            def stub(name,**kwargs):return stack.enter_context(patch('entry.'+name,**kwargs))
+            stub('time',monotonic=clock)
+            stub('down',return_value=False)
+            stub('game_pids',return_value={10})
+            stub('multiple_game_windows',return_value=False)
+            stub('locate',side_effect=lambda:10)
+            stub('is_game',return_value=True)
+            stub('owner',side_effect=lambda h:(h,h))
+            stub('read_only',return_value=False)
+            stub('focus')
+            stub('w',GetForegroundWindow=lambda:10,IsIconic=lambda h:False)
+            stub('Capture').return_value.grab.return_value=np.full((720,1280,3),40,np.uint8)
+            stub('Vision')
+            stub('recognize',side_effect=detect)
+            stub('click',side_effect=dispatch)
+            stub('retry_monthly',side_effect=retry)
+            stack.enter_context(patch.object(task.stop,'wait',side_effect=advance))
+            result=task.loop('Launcher.exe',None)
+        return result,events,task
+
+    def test_monthly_claim_marks_claimed(self):
+        cue=entry.Cue('monthly',(640,562),'5')
+        result,events,task=self.replay([(10,cue)]*3+[(10,entry.Cue('world'))]*4)
+        self.assertEqual(result,entry.READY)
+        self.assertEqual(events,[(10,(640,562))])
+        self.assertEqual(task.monthly_card_status,('claimed','已点「点击领取」'))
+
+    def test_monthly_close_only_marks_closed(self):
+        cue=entry.Cue('monthly_close',(640,562))
+        result,events,task=self.replay([(10,cue)]*3+[(10,entry.Cue('world'))]*4)
+        self.assertEqual(result,entry.READY)
+        self.assertEqual(events,[(10,(640,562))])
+        self.assertEqual(task.monthly_card_status,('closed','已关闭小月卡提示页'))
+
+    def test_no_monthly_prompt_marks_no_red_dot(self):
+        result,events,task=self.replay([(10,entry.Cue('world'))]*12)
+        self.assertEqual(result,entry.READY)
+        self.assertEqual(events,[])
+        self.assertEqual(task.monthly_card_status,('no_red_dot','未检测到小月卡提示'))
 
 
 class FakeCam:
     def __init__(self,results):
         self.results=list(results)
         self.calls=0
+        self.timeouts=[]
         self.closed=False
     def get_frame_for_probe(self,timeout):
         self.calls+=1
+        self.timeouts.append(timeout)
         return self.results.pop(0) if self.results else None
     def close(self):
         self.closed=True
@@ -211,11 +524,22 @@ class CaptureRecovery(unittest.TestCase):
         out=cam.grab(1)
         np.testing.assert_array_equal(out,self.frame)
         self.assertEqual(wgc.created[0].calls,3)
+        self.assertEqual(wgc.created[0].timeouts,[1.,.5,.5])
         self.assertEqual(cam.method,'WGC')
         self.assertEqual(cam.failures,{})
         self.assertEqual(cam.health.snapshot(now=100.)['probe_retries'],{'WGC':2})
         self.assertEqual([c.args[0] for c in self.sleep.call_args_list],[.12,.5])
         self.assertFalse(cam.degraded)
+
+    def test_render_full_probe_is_not_retried(self):
+        gdi=fake_backend([[None]*5])
+        cam=Capture(validator=lambda h:True,health=CaptureHealth())
+        cam.backends=(('窗口 RenderFull',gdi),)
+        with self.assertRaises(CaptureUnavailable):cam.grab(1)
+        self.assertEqual(gdi.created[0].calls,1)
+        self.assertEqual(gdi.created[0].timeouts,[1.])
+        self.assertEqual(cam.health.snapshot(now=100.)['probe_retries'],{})
+        self.sleep.assert_not_called()
 
     def test_fallback_and_steady_recovery_to_preferred_backend(self):
         wgc=fake_backend([[None]*8,[self.frame]])
@@ -244,6 +568,30 @@ class CaptureRecovery(unittest.TestCase):
         self.assertEqual((health['fallbacks'],health['recoveries']),(1,1))
         self.assertIn('recovered',[e['kind'] for e in health['events']])
         self.assertFalse(cam.degraded)
+
+    def test_fallback_session_not_destroyed_during_preferred_backoff(self):
+        frames=[np.full((720,1280,3),40+i,np.uint8) for i in range(1,9)]
+        wgc=fake_backend([[None]*8,[self.frame]])
+        hdr=fake_backend([frames])
+        cam=Capture(validator=lambda h:True,health=CaptureHealth())
+        cam.failures['WGC']=5  # next failure enters a 32 s backoff
+        cam.backends=(('WGC',wgc),('WGC HDR',hdr))
+        np.testing.assert_array_equal(cam.grab(1),frames[0])
+        self.assertEqual(cam.method,'WGC HDR')
+        self.assertEqual(cam.backoff['WGC'],132.)
+        self.assertEqual(cam.retry_after,132.)
+        # 8 s/12 s markers are inside the preferred backend backoff window.
+        for now in (108.5,120.):
+            self.clock[0]=now
+            np.testing.assert_array_equal(cam.grab(1),frames[1 if now==108.5 else 2])
+            self.assertEqual(cam.method,'WGC HDR')
+            self.assertEqual(len(hdr.created),1)
+            self.assertFalse(hdr.created[0].closed)
+        self.clock[0]=133.
+        np.testing.assert_array_equal(cam.grab(1),self.frame)
+        self.assertEqual(cam.method,'WGC')
+        self.assertTrue(hdr.created[0].closed)
+        self.assertEqual(len(wgc.created),2)
 
 
 class EmptyFrameInRoute(unittest.TestCase):
@@ -286,6 +634,27 @@ class EmptyFrameInRoute(unittest.TestCase):
             with self.assertRaises(CaptureUnavailable):
                 Route.frame(r)
         self.assertEqual(r.cam.grab.call_count,2)
+
+    def test_stable_hard_cap_with_repeated_epoch_changes(self):
+        r=Route.__new__(Route)
+        r.epoch=0
+        r.shape=None
+        r.stamp=0
+        r.valid=Mock(return_value=True)
+        now=[0.]
+        def clock():return now[0]
+        def wait(seconds):now[0]+=seconds
+        r.wait=Mock(side_effect=wait)
+        def frame():
+            r.epoch+=1
+            r.stamp=now[0]
+            return object()
+        r.frame=frame
+        with patch('daily.clock',side_effect=clock):
+            with self.assertRaisesRegex(RuntimeError,'timeout'):
+                Route.stable(r,lambda img:None,'timeout',timeout=7)
+        self.assertGreaterEqual(now[0],7)
+        self.assertLess(now[0],10)
 
     def test_page_timeout_reports_expected_page_and_backend(self):
         r=self.route()

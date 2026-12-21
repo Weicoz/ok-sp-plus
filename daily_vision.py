@@ -229,19 +229,38 @@ def estate_action(img,reader,claimed=False,income_pending=False,started=False):
     return None
 
 
+_PASS_OCR_EXCLUDE=re.compile(
+    r'解锁|购买|支付|充值|付费|兑换|确认|取消|提示|协议|隐私|登录|验证|密码|月卡|'
+    r'刷新|退出|提升|升级|前往|领取|收取|一键')
+
+
 def pass_title_fallback(g):
     """Accept one unambiguous pass title while tab icons fade or use a new skin."""
+    if not has(g,'home'):return ''
     titles=[key for key in ('pass_tasks','pass_track') if has(g,key,.82)]
     return titles[0] if len(titles)==1 else ''
+
+
+def pass_state(img,reader=None,known=None):
+    """Controlled pass-page fallback; never replaces an already known scene."""
+    state=scene(img) if known is None else known
+    if state:return state if state in ('pass_tasks','pass_track') else ''
+    return pass_ocr(img,reader)
 
 
 def pass_ocr(img,reader):
     """OCR fallback for the top-left pass title; never guesses from other text."""
     if img is None or reader is None:return ''
     try:
-        for box in ((36,8,240,90),(20,4,420,120)):
+        g=gray(img) if getattr(img,'ndim',3)==3 else img
+        if not has(g,'home'):return ''
+        # Dimmed title text under a modal or purchase overlay must stay unknown.
+        region=g[8:110,28:340]
+        if region.size==0 or int(region.max())<150 or float(region.std())<18:return ''
+        for box in ((48,14,230,86),(28,8,390,110)):
             rows=reader.words(img,*box,.78,2.2)
             text=''.join(re.sub(r'\s+','',s) for s,_,_ in rows if s)
+            if _PASS_OCR_EXCLUDE.search(text):return ''
             if '侦探行令' not in text:continue
             tasks='纪事' in text
             track='行录' in text
@@ -260,8 +279,6 @@ def scene(img):
     if has(g,'pass_tasks') and has(g,'task_tab',.70):return 'pass_tasks'
     if has(g,'pass_track') and has(g,'track_tab',.70):return 'pass_track'
     if has(g,'pass_up',.79):return 'pass_up'
-    pass_title=pass_title_fallback(g)
-    if pass_title:return pass_title
     if has(g,'reward') and has(g,'collect'):return 'claim'
     if has(g,'success') and has(g,'retry') and has(g,'exit'):return 'result'
     if has(g,'map_reward'):return 'map'
@@ -275,7 +292,8 @@ def scene(img):
         return 'todo'
     if has(g,'plan') and has(g,'plan_bar'):return 'plan'
     if has(g,'start',.78):return 'detail'
-    return page(g)
+    state=page(g)
+    return state if state else pass_title_fallback(g)
 
 def compact(img):
     # Right-hand shortcuts fold away after a battle. Require all three exploration cues.
@@ -311,8 +329,7 @@ def pass_weekly_cap(img,reader):
 def pass_reward(img,tab,reader=None):
     # Ignore the nearby gold 解锁 and 等级购买 buttons and all individual items.
     if tab not in ('pass_tasks','pass_track'):return None
-    state=scene(img)
-    if not state:state=pass_ocr(img,reader)
+    state=pass_state(img,reader,scene(img))
     if state!=tab:return None
     if tab=='pass_tasks' and reader is not None and pass_weekly_cap(img,reader):return PASS_CAPPED
     dot=red(img,615 if tab=='pass_tasks' else 555,18,9)

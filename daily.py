@@ -1,4 +1,5 @@
 """Window-scoped daily route. No arbitrary popup confirmation and no stamina refills."""
+import re
 import time
 import cv2
 from actions import BasicAttack, down, perform, background_input, background_combat
@@ -31,7 +32,7 @@ IN_PROGRESS=('party','battle','loot','weekly_loot','claim')
 def start_stage(img,reader,plan):
     """Shared by the login watcher and the fresh two-frame check before acting."""
     state=dv.navigation(img)
-    if not state:state=dv.pass_ocr(img,reader) or ''
+    if not state:state=dv.pass_state(img,reader,'') or ''
     if plan.budget and state in ('','world'):
         if dv.weekly_complete(img):return 'weekly_loot'
         if active(img):return 'battle'
@@ -65,10 +66,30 @@ def stable_detail(route,reason,wanted=0):
         raise RuntimeError(reason+' · '+evidence['wait']) from exc
 
 
+REWARD_UNSAFE=re.compile(
+    r'需要手动|请手动|一键登录|手动登录|账号登录|验证码|月卡自动处理已关闭|协议|'
+    r'仅可识别|权限较高|权限不足|相同权限|请先打开游戏|请先进入游戏大世界|未找到可见|'
+    r'发现多个游戏窗口|多个游戏进程|窗口已变化|至少\s*1280|客户端已关闭|未找到官方启动器|'
+    r'连续重试|已暂停|中止')
+
+
+def safe_reward_text(text):
+    return REWARD_UNSAFE.sub('状态异常',str(text))[:120]
+
+
+def merge_reward_details(*parts):
+    merged=[]
+    for part in parts:
+        for token in str(part).split('；'):
+            token=token.strip()
+            if token and token not in merged:merged.append(token)
+    return '；'.join(merged)
+
+
 class Ledger:
     """A payment in flight blocks all further payments, including after a timeout."""
     REWARD_STATUS={'claimed':'已领','no_red_dot':'无红点','capped':'本周经验已满',
-                   'skipped':'跳过','failed':'失败','not_checked':'未检查'}
+                   'skipped':'跳过','failed':'失败','not_checked':'未检查','closed':'已关闭'}
     def __init__(self,plan):
         self.plan=plan
         self.limit=plan.budget
@@ -79,6 +100,7 @@ class Ledger:
         self.pass_capped=False
         self.weekly_trial=False
         self.rewards={}
+        self.pass_clicked=set()
 
     @property
     def left(self):
@@ -122,12 +144,24 @@ class Ledger:
         return msg
 
     def reward(self,item,status,detail=''):
-        if status=='failed' and item in self.rewards:
-            old=self.rewards[item]
-            if old['status']!='failed':
-                prefix=old.get('detail') or self.REWARD_STATUS.get(old['status'],old['status'])
+        old=self.rewards.get(item)
+        if old:
+            old_status=old['status']
+            if status in ('no_red_dot','skipped','not_checked') and old_status in (
+                    'claimed','capped','failed'):
+                return
+            if status=='no_red_dot' and old_status=='skipped':return
+            if status=='failed' and old_status!='failed':
+                prefix=old.get('detail') or self.REWARD_STATUS.get(old_status,old_status)
                 detail=f'{prefix}；之后失败：{detail}' if detail else f'{prefix}；之后失败'
-        self.rewards[item]={'status':status,'detail':str(detail)}
+            elif status=='claimed' and old_status=='claimed':
+                detail=merge_reward_details(old.get('detail',''),detail)
+            elif status=='capped' and old_status=='claimed':
+                status='claimed'
+                detail=merge_reward_details(old.get('detail',''),'本周经验已满')
+            elif status=='claimed' and old_status=='capped':
+                detail=merge_reward_details(old.get('detail',''),detail)
+        self.rewards[item]={'status':status,'detail':safe_reward_text(detail) if detail else ''}
 
     def reward_detail(self):
         if not self.rewards:return ''
@@ -145,6 +179,20 @@ class MovementBlocked(RuntimeError):
 
 class PageRecognitionError(RuntimeError):
     """The expected page stayed unrecognized after bounded fresh-frame waits."""
+
+
+def reward_failure(exc):
+    """Short controlled failure text that cannot change CLI exit classification."""
+    if isinstance(exc,PageRecognitionError):return '页面未识别'
+    if isinstance(exc,(StaleFrame,CaptureUnavailable)):return '画面等待超时'
+    text=str(exc)
+    if '一键收取' in text or '红点' in text:return '未确认一键收取'
+    if '重复点击' in text or '重复领' in text:return '领取状态未确认'
+    if '结算' in text:return '结算未确认'
+    if '活跃' in text:return '活跃状态未确认'
+    if '页面' in text:return '页面状态未确认'
+    if '窗口' in text or '权限' in text:return '画面状态异常'
+    return '步骤异常'
 
 
 class RewardApproach:
@@ -396,13 +444,20 @@ class Route:
         # Independent captures, including a new OCR reading before a debit.
         previous=None
         epoch=self.epoch
-        end=clock()+timeout
-        while clock()<end:
+        started=clock()
+        end=started+timeout
+        hard_end=started+timeout+min(timeout,8)
+        extensions=0
+        while True:
+            now=clock()
+            if now>=end or now>=hard_end:break
             img=self.frame()
             if self.epoch!=epoch:
                 previous=None
                 epoch=self.epoch
-                end=clock()+timeout
+                if extensions<1:
+                    extensions+=1
+                    end=min(clock()+timeout,hard_end)
             value=read(img)
             key=(value,self.shape,self.epoch)
             if value is not None and key==previous and self.valid() and clock()-self.stamp<1.1:
@@ -416,8 +471,8 @@ class Route:
         seen={'state':''}
         def check(img):
             s=start_stage(img,self.reader,self.plan) if starting else dv.navigation(img)
-            if (not s or s not in names) and pass_tabs:
-                s=dv.pass_ocr(img,getattr(self,'reader',None)) or s
+            if not s and pass_tabs and not starting:
+                s=dv.pass_state(img,getattr(self,'reader',None),'') or ''
             if s:seen['state']=s
             return s if s in names else None
         try:
@@ -455,19 +510,20 @@ class Route:
     def click(self,x,y):
         self.send('click',(x,y))
 
-    def home(self):
+    def home(self,timeout=14):
         def read(img):
             state=dv.navigation(img)
+            if not state:state=dv.pass_state(img,self.reader,'')
             if state in ('world','menu'):return state
             if state=='estate_city':return 'home'  # estate_page already checked the home icon
             if state in (*EVENTS,*F2,*PASS,'plan','estate_list') and dv.has(dv.gray(img),'home'):return 'home'
-        state=self.stable(read,'未找到返回大世界按钮',14)
+        state=self.stable(read,'未找到返回大世界按钮',timeout)
         if state=='home':
             self.click(1182,41)
-            state=self.page('world','menu',timeout=16)
+            state=self.page('world','menu',timeout=min(16,timeout))
         if state=='menu':
             self.send('menu')
-            self.page('world')
+            self.page('world',timeout=min(16,timeout))
 
     def leave_detail(self):
         """Back out of the weekly detail page after its Confirm screen."""
@@ -608,22 +664,11 @@ class Route:
 
     def pass_page(self,tab):
         # Page artwork can appear while tab switching is still disabled.
-        try:
-            for _ in range(2):
-                if self.page(*PASS,timeout=10)==tab:break
-                self.click(593 if tab=='pass_tasks' else 532,43)
-                self.wait(.40)
-            self.page(tab,timeout=8)
-        except (PageRecognitionError, StaleFrame, CaptureUnavailable):
-            # One bounded recovery after transition frames or a capture hiccup.
-            # Never click unless a pass page is positively recognized.
-            self.note('侦探行令页面识别波动，刷新画面后重试一次')
-            self.refresh_capture()
-            state=self.page(*PASS,timeout=8)
-            if state!=tab:
-                self.click(593 if tab=='pass_tasks' else 532,43)
-                self.wait(.45)
-                self.page(tab,timeout=6)
+        for _ in range(2):
+            if self.page(*PASS,timeout=8)==tab:break
+            self.click(593 if tab=='pass_tasks' else 532,43)
+            self.wait(.40)
+        self.page(tab,timeout=6)
         return self.stable(lambda img:dv.pass_reward(img,tab,self.reader),'侦探行令有红点，但未确认「一键收取」，请手动查看')
 
     def close_capped_pass(self):
@@ -632,6 +677,7 @@ class Route:
         self.book.reward('侦探行令·行录','skipped','纪事已达本周上限')
         self.note('大月卡 · 已达本周经验上限，关闭侦探行令')
         self.home()
+        self.book.rewards.pop('侦探行令',None)
 
     def pass_finish(self,tab):
         # 纪事 can grant experience directly or show a level-up overlay.
@@ -658,14 +704,22 @@ class Route:
         raise RuntimeError('侦探行令结算未结束')
 
     def battle_pass(self):
+        self.book.rewards.pop('侦探行令',None)
         if self.book.pass_capped:return
         for attempt in range(2):
+            if self.book.pass_capped:
+                self.book.rewards.pop('侦探行令',None)
+                return
             self.note('大月卡 · 侦探行令 · 核对纪事' if not attempt else
                       '大月卡 · 侦探行令 · 刷新画面后重试核对纪事')
             current='侦探行令'
+            clicked=False
             try:
                 self.menu('pass')
                 for tab in PASS:
+                    if self.book.pass_capped:
+                        self.book.rewards.pop('侦探行令',None)
+                        return
                     label='侦探行令·纪事' if tab=='pass_tasks' else '侦探行令·行录'
                     current=label
                     if tab=='pass_track':self.note('大月卡 · 侦探行令 · 核对行录等级奖励')
@@ -674,6 +728,11 @@ class Route:
                         self.book.reward(label,'capped','已达本周经验上限')
                         return self.close_capped_pass()
                     if point:
+                        if tab in self.book.pass_clicked:
+                            self.book.reward(label,'failed','领取状态待确认，已停止重复点击')
+                            raise RuntimeError('侦探行令领取状态未确认，已停止重复点击')
+                        clicked=True
+                        self.book.pass_clicked.add(tab)
                         self.click(*point)
                         if self.pass_finish(tab)==dv.PASS_CAPPED:
                             self.book.reward(label,'capped','已达本周经验上限')
@@ -682,20 +741,26 @@ class Route:
                     else:
                         self.book.reward(label,'no_red_dot')
                 self.home()
+                self.book.rewards.pop('侦探行令',None)
                 return
-            except (PageRecognitionError, StaleFrame, CaptureUnavailable) as exc:
-                if attempt:
-                    self.book.reward(current,'failed',str(exc)[:64])
-                    raise
-                self.note('侦探行令页面未识别，刷新画面后重试一次')
-                self.refresh_capture()
-                try:
-                    state=self.page(*PASS,timeout=5)
-                except (PageRecognitionError, StaleFrame, CaptureUnavailable):
-                    state=''
-                if state:
-                    try:self.home()
-                    except (PageRecognitionError, StaleFrame, CaptureUnavailable):pass
+            except Exception as exc:
+                retryable=isinstance(exc,(PageRecognitionError,StaleFrame,CaptureUnavailable))
+                if retryable and not attempt and not clicked and not self.book.pass_capped:
+                    self.note('侦探行令页面未识别，刷新画面后重试一次')
+                    self.refresh_capture()
+                    try:
+                        state=self.page(*PASS,timeout=4)
+                    except (PageRecognitionError, StaleFrame, CaptureUnavailable):
+                        state=''
+                    if state:
+                        try:self.home(timeout=5)
+                        except (PageRecognitionError, StaleFrame, CaptureUnavailable):pass
+                    continue
+                if self.book.pass_capped:
+                    self.book.reward('侦探行令','failed',reward_failure(exc))
+                else:
+                    self.book.reward(current,'failed',reward_failure(exc))
+                raise
 
     def collect_tiers(self):
         # Individual completed tasks award the points that unlock the gifts.
@@ -1183,7 +1248,8 @@ class Route:
             elif stage in (*PASS,*EVENTS,'plan'):
                 if stage=='pass_tasks' and self.plan.rewards:
                     def capped(img):
-                        if dv.scene(img)=='pass_tasks':return dv.pass_weekly_cap(img,self.reader)
+                        if dv.pass_state(img,self.reader,dv.scene(img))=='pass_tasks':
+                            return dv.pass_weekly_cap(img,self.reader)
                     if self.stable(capped,'未能核对侦探行令纪事'):
                         self.close_capped_pass()
                         return 'world',False
@@ -1261,11 +1327,15 @@ class Route:
                                    ('阶段计划',self.stages)):
                     try:step()
                     except Exception as exc:
-                        if label=='侦探行令' and any(
-                                key.startswith('侦探行令') for key in self.book.rewards):
+                        recorded=getattr(self.book,'rewards',None)
+                        failed_already=(label=='侦探行令' and isinstance(recorded,dict)
+                                        and any(key.startswith('侦探行令')
+                                                and info.get('status')=='failed'
+                                                for key,info in recorded.items()))
+                        if failed_already:
                             pass
                         else:
-                            self.book.reward(label,'failed',str(exc).splitlines()[0][:64])
+                            self.book.reward(label,'failed',reward_failure(exc))
                         raise
             return f'日常结束 · 共领奖 {self.free} 次 · '+self.book.summary()
         finally:

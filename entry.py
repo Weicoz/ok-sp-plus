@@ -787,8 +787,9 @@ class Entry(QObject):
                         show(f'已进入大世界 · 检查小月卡提示，剩余 {remaining} 秒')
                         continue
                     if flow.monthly_time is not None:
-                        self.monthly_card_status=('claimed',
-                            '已点「点击领取」' if monthly_kind=='claimed' else '已关闭小月卡提示页')
+                        self.monthly_card_status=(
+                            ('claimed','已点「点击领取」') if monthly_kind=='claimed'
+                            else ('closed','已关闭小月卡提示页'))
                         show('已离开小月卡页，已回到大世界')
                     else:
                         if self.monthly_card_status is None:
