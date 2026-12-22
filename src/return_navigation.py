@@ -55,6 +55,10 @@ def observe(frame, state=None, used=(), *, reader=None):
     if state is None:
         img = frame if frame.shape == (720, 1280, 3) else cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
         state = dv.navigation(img)
+        if not state:
+            # Keep the pass-page title OCR fallback used by daily routes when
+            # tab templates fade during page transitions.
+            state = dv.pass_state(img, reader, '') or ''
     if state in ('world', 'menu'):return state, ()
     if state in ('claim', 'result', 'got', 'pass_up', 'estate_team', 'estate_report', 'detail'):
         return None

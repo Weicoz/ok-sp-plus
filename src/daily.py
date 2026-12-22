@@ -1071,7 +1071,8 @@ class Route:
                         state=''
                     if state:
                         try:self.home(timeout=5)
-                        except (PageRecognitionError, StaleFrame, CaptureUnavailable):pass
+                        except (PageRecognitionError, StaleFrame, CaptureUnavailable,
+                                return_navigation.ReturnBlocked):pass
                     continue
                 if self.book.pass_capped:
                     self.book.reward('侦探行令','failed',reward_failure(exc))

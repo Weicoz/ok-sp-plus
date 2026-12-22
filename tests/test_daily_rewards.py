@@ -1,13 +1,17 @@
 """Offline checks for pass recognition, capture recovery and claim details."""
+import time as _time
 import unittest
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
 
+import cv2
 import numpy as np
 
 import daily_vision as dv
 import entry
+import resilience
+import return_navigation
 import screen
 from daily import Ledger, PageRecognitionError, Route, reward_failure
 from daily_vision import Plan
@@ -157,10 +161,24 @@ class PassRouteRecovery(unittest.TestCase):
 
     def test_home_and_start_stage_share_pass_fallback(self):
         r=self.route()
-        with patch('daily.return_navigation.recover',return_value='world') as recover:
-            Route.home(r,timeout=5)
-        recover.assert_called_once_with(r.frame,ANY,ANY,r.wait,r.note,
-                                        reader=r.reader,timeout=5)
+        img=pass_canvas('home')
+        # A faded pass page: title templates are absent, only OCR text remains.
+        img[8:58,28:340]=100
+        img[58:110,28:340]=230
+        reader=Mock()
+        reader.words.return_value=[('侦探行令纪事',120,50)]
+        r.reader=reader
+        from tests.test_vine_entry import world_frame
+        world=cv2.cvtColor(world_frame(),cv2.COLOR_GRAY2BGR)
+        r.frame=Mock(side_effect=[img,img,world,world])
+        r.send=Mock()
+        Route.home(r,timeout=1)
+        # The real recover path observed the pass page via OCR and clicked home.
+        self.assertTrue(any(call.args[1:]==(48,14,230,86,.78,2.2)
+                            for call in reader.words.call_args_list))
+        self.assertEqual(return_navigation.observe(img,reader=reader)[0],'home')
+        self.assertEqual(r.send.call_args.args,('click',return_navigation.observe(img,reader=reader)[1]))
+        self.assertIsNone(r.send.call_args.kwargs['hotel_button'](world))
         with patch('daily.dv.navigation',return_value=''), \
              patch('daily.dv.pass_state',return_value='pass_tasks') as fallback:
             from daily import start_stage
@@ -220,6 +238,42 @@ class PassRouteRecovery(unittest.TestCase):
         self.assertEqual(r.pass_page.call_count,2)
         self.assertEqual(r.refresh_capture.call_count,1)
         self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'failed')
+        self.assertIn('侦探行令·纪事=失败(页面未识别)',r.book.summary())
+
+    def test_battle_pass_retry_survives_return_blocked_home(self):
+        r=self.route()
+        r.pass_page=Mock(side_effect=[PageRecognitionError('未识别到预期页面'),(),()])
+        r.page=Mock(return_value='pass_tasks')
+        r.home=Mock(side_effect=[
+            return_navigation.ReturnBlocked('未确认返回大世界或游戏菜单，已停止回退，请检查当前页面'),
+            None])
+        r.battle_pass()
+        self.assertEqual(r.menu.call_count,2)
+        self.assertEqual(r.pass_page.call_count,3)
+        r.refresh_capture.assert_called_once()
+        self.assertEqual(r.home.call_args_list,[call(timeout=5),call()])
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'no_red_dot')
+        self.assertEqual(r.book.rewards['侦探行令·行录']['status'],'no_red_dot')
+        self.assertNotIn('侦探行令',r.book.rewards)
+
+    def test_battle_pass_return_blocked_home_does_not_block_task_retry(self):
+        r=self.route()
+        r.pass_page=Mock(side_effect=PageRecognitionError('未识别到预期页面，已停止操作'))
+        r.page=Mock(return_value='pass_tasks')
+        r.home=Mock(side_effect=return_navigation.ReturnBlocked('未确认返回大世界或游戏菜单'))
+        attempts=[]
+        def task():
+            attempts.append(1)
+            r.battle_pass()
+        with self.assertRaises(resilience.RetryExhausted) as ctx:
+            resilience.run_with_retry(task,label='测试',delay=0,max_attempts=2)
+        self.assertEqual(len(attempts),2)
+        self.assertIsInstance(ctx.exception.last_error,PageRecognitionError)
+        self.assertTrue(resilience.should_retry(ctx.exception.last_error))
+        self.assertEqual(r.menu.call_count,4)
+        self.assertEqual(r.pass_page.call_count,4)
+        self.assertEqual(r.book.rewards['侦探行令·纪事']['status'],'failed')
+        self.assertNotIn('侦探行令·行录',r.book.rewards)
         self.assertIn('侦探行令·纪事=失败(页面未识别)',r.book.summary())
 
     def test_battle_pass_never_clicks_twice_after_claim_click(self):
@@ -417,10 +471,13 @@ class RewardSummary(unittest.TestCase):
 
 
 class EntryMonthlyStatus(unittest.TestCase):
-    def replay(self,sequence,step=1.3):
+    def replay(self,sequence,step=1.3,uid='',marks=None):
         task=entry.Entry()
         tick=[-1]
         events=[]
+        marks=[] if marks is None else marks
+        def mark(who,when,profile=None):
+            marks.append((who,when))
         def advance(_):
             tick[0]+=1
             return tick[0]>=len(sequence)
@@ -433,7 +490,10 @@ class EntryMonthlyStatus(unittest.TestCase):
         def retry(who,cue,layout,stop,refresh,*,cursor_sync,**kwargs):return 'changed'
         with ExitStack() as stack:
             def stub(name,**kwargs):return stack.enter_context(patch('entry.'+name,**kwargs))
-            stub('time',monotonic=clock)
+            stub('time',monotonic=clock,time=_time.time)
+            stub('read_uid',return_value=uid)
+            stub('monthly_ledger.needs_check',return_value=True)
+            stub('monthly_ledger.mark',side_effect=mark)
             stub('down',return_value=False)
             stub('game_pids',return_value={10})
             stub('multiple_game_windows',return_value=False)
@@ -471,6 +531,16 @@ class EntryMonthlyStatus(unittest.TestCase):
         self.assertEqual(result,entry.READY)
         self.assertEqual(events,[])
         self.assertEqual(task.monthly_card_status,('no_red_dot','未检测到小月卡提示'))
+
+    def test_monthly_ledger_receives_real_numeric_time(self):
+        cue=entry.Cue('monthly',(640,562),'5')
+        marks=[]
+        result,events,task=self.replay([(10,cue)]*3+[(10,entry.Cue('world'))]*4,
+                                       uid='1234567890',marks=marks)
+        self.assertEqual(result,entry.READY)
+        self.assertEqual(len(marks),1)
+        self.assertEqual(marks[0][0],'1234567890')
+        self.assertIsInstance(marks[0][1],float)
 
 
 class FakeCam:
