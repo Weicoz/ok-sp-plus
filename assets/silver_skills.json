@@ -1,0 +1,1161 @@
+{
+  "source": "https://silverwiki.pages.dev/",
+  "parts": [
+    "wiki-d7e1bede69d86c57.json",
+    "wiki-529fd3a19f128bf6.json",
+    "wiki-3fee4be439659871.json",
+    "wiki-035aa0fd113955aa.json",
+    "wiki-87b1b2ed69818607.json",
+    "wiki-cf6a05151deee65b.json",
+    "wiki-6d9811712ab016d9.json",
+    "wiki-3cc085311a70c96a.json"
+  ],
+  "roles": {
+    "1001": {
+      "name": "雾宁",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10011",
+          "slot": "普攻",
+          "name": "双刃剑·真与诡",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_attack01.png",
+          "mask": "10011",
+          "mentions": [
+            "子弹",
+            "重力势能"
+          ]
+        },
+        {
+          "id": "10012",
+          "slot": "技能",
+          "name": "厄鸦杀手",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_strafe01.png",
+          "mask": "10012",
+          "mentions": [
+            "子弹",
+            "重力势能"
+          ]
+        },
+        {
+          "id": "10013",
+          "slot": "绝技",
+          "name": "“二分之一”的反击",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_ultimate01.png",
+          "mask": "10013",
+          "mentions": []
+        },
+        {
+          "id": "10014",
+          "slot": "奇袭技",
+          "name": "渡鸦如是说",
+          "icon": "icons/External/Skill/10014.png",
+          "mask": "10013",
+          "mentions": [
+            "子弹"
+          ]
+        },
+        {
+          "id": "10015",
+          "slot": "被动手法",
+          "name": "剃刀法则",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_passive01.png",
+          "mask": "10015",
+          "mentions": []
+        }
+      ]
+    },
+    "1002": {
+      "name": "海基",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10021",
+          "slot": "普攻",
+          "name": "双刃剑·真与诡",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_attack01.png",
+          "mask": "10011",
+          "mentions": [
+            "子弹",
+            "重力势能"
+          ]
+        },
+        {
+          "id": "10022",
+          "slot": "技能",
+          "name": "厄鸦杀手",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_strafe01.png",
+          "mask": "10012",
+          "mentions": [
+            "子弹",
+            "重力势能"
+          ]
+        },
+        {
+          "id": "10023",
+          "slot": "绝技",
+          "name": "“二分之一”的反击",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_ultimate01.png",
+          "mask": "10013",
+          "mentions": []
+        },
+        {
+          "id": "10024",
+          "slot": "奇袭技",
+          "name": "渡鸦如是说",
+          "icon": "icons/External/Skill/10014.png",
+          "mask": "10013",
+          "mentions": [
+            "子弹"
+          ]
+        },
+        {
+          "id": "10025",
+          "slot": "被动手法",
+          "name": "剃刀法则",
+          "icon": "icons/Icon/Character/CharacterAbility/munin/icon_skill_munin_passive01.png",
+          "mask": "10015",
+          "mentions": []
+        }
+      ]
+    },
+    "1003": {
+      "name": "法索",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10031",
+          "slot": "普攻",
+          "name": "截肢锯",
+          "icon": "icons/Icon/Character/CharacterAbility/Firtho/icon_Skill_Firtho_Attack01.png",
+          "mask": "10031",
+          "mentions": [
+            "特制针剂"
+          ]
+        },
+        {
+          "id": "10032",
+          "slot": "技能",
+          "name": "第二心脏",
+          "icon": "icons/Icon/Character/CharacterAbility/Firtho/icon_Skill_Firtho_Strafe01.png",
+          "mask": "10032",
+          "mentions": [
+            "特制针剂"
+          ]
+        },
+        {
+          "id": "10033",
+          "slot": "绝技",
+          "name": "死神的面容",
+          "icon": "icons/Icon/Character/CharacterAbility/Firtho/icon_Skill_Firtho_Ultimate01.png",
+          "mask": "10033",
+          "mentions": []
+        },
+        {
+          "id": "10034",
+          "slot": "奇袭技",
+          "name": "交换定律",
+          "icon": "icons/Icon/Character/CharacterAbility/Firtho/icon_Skill_Firtho_Entry01.png",
+          "mask": "10034",
+          "mentions": []
+        },
+        {
+          "id": "10035",
+          "slot": "被动手法",
+          "name": "疼痛管理",
+          "icon": "icons/Icon/Character/CharacterAbility/Firtho/icon_Skill_Firtho_Passive01.png",
+          "mask": "10035",
+          "mentions": []
+        }
+      ]
+    },
+    "1004": {
+      "name": "阿芙",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10041",
+          "slot": "普攻",
+          "name": "初学者霰弹枪",
+          "icon": "icons/Icon/Character/CharacterAbility/Alf/icon_Skill_Alf_Attack01.png",
+          "mask": "10041",
+          "mentions": [
+            "备用弹药",
+            "专属弹药"
+          ]
+        },
+        {
+          "id": "10042",
+          "slot": "技能",
+          "name": "零号霰弹",
+          "icon": "icons/Icon/Character/CharacterAbility/Alf/icon_Skill_Alf_Strafe01.png",
+          "mask": "10042",
+          "mentions": [
+            "备用弹药",
+            "专属弹药"
+          ]
+        },
+        {
+          "id": "10043",
+          "slot": "绝技",
+          "name": "启蒙焰火弹",
+          "icon": "icons/Icon/Character/CharacterAbility/Alf/icon_Skill_Alf_Ultimate01.png",
+          "mask": "10043",
+          "mentions": [
+            "专属弹药"
+          ]
+        },
+        {
+          "id": "10044",
+          "slot": "奇袭技",
+          "name": "防尘机匣",
+          "icon": "icons/Icon/Character/CharacterAbility/Alf/icon_Skill_Alf_Entry01.png",
+          "mask": "10044",
+          "mentions": [
+            "备用弹药"
+          ]
+        },
+        {
+          "id": "10045",
+          "slot": "被动手法",
+          "name": "女仆的雏形",
+          "icon": "icons/Icon/Character/CharacterAbility/Alf/icon_Skill_Alf_Passive01.png",
+          "mask": "10045",
+          "mentions": [
+            "备用弹药"
+          ]
+        }
+      ]
+    },
+    "1005": {
+      "name": "格林",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10051",
+          "slot": "普攻",
+          "name": "便携手枪",
+          "icon": "icons/Icon/Character/CharacterAbility/Grimm/icon_Skill_Grimm_Attack01.png",
+          "mask": "10051",
+          "mentions": [
+            "一手情报",
+            "相机电池"
+          ]
+        },
+        {
+          "id": "10052",
+          "slot": "技能",
+          "name": "爆炸新闻",
+          "icon": "icons/Icon/Character/CharacterAbility/Grimm/icon_Skill_Grimm_Strafe01.png",
+          "mask": "10052",
+          "mentions": [
+            "一手情报",
+            "相机电池"
+          ]
+        },
+        {
+          "id": "10053",
+          "slot": "绝技",
+          "name": "全面曝光",
+          "icon": "icons/Icon/Character/CharacterAbility/Grimm/icon_Skill_Grimm_Ultimate01.png",
+          "mask": "10053",
+          "mentions": []
+        },
+        {
+          "id": "10054",
+          "slot": "奇袭技",
+          "name": "独家暗访",
+          "icon": "icons/Icon/Character/CharacterAbility/Grimm/icon_Skill_Grimm_Entry01.png",
+          "mask": "10054",
+          "mentions": [
+            "一手情报"
+          ]
+        },
+        {
+          "id": "10055",
+          "slot": "被动手法",
+          "name": "录制中",
+          "icon": "icons/Icon/Character/CharacterAbility/Grimm/icon_Skill_Grimm_Passive01.png",
+          "mask": "10055",
+          "mentions": []
+        }
+      ]
+    },
+    "1006": {
+      "name": "劳伦",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10061",
+          "slot": "普攻",
+          "name": "身体记忆之拳",
+          "icon": "icons/Icon/Character/CharacterAbility/Lorin/icon_Skill_Lorin_Attack01.png",
+          "mask": "10061",
+          "mentions": [
+            "街头经验"
+          ]
+        },
+        {
+          "id": "10062",
+          "slot": "技能",
+          "name": "以退为进",
+          "icon": "icons/Icon/Character/CharacterAbility/Lorin/icon_Skill_Lorin_Strafe01.png",
+          "mask": "10062",
+          "mentions": [
+            "街头经验",
+            "战斗本能"
+          ]
+        },
+        {
+          "id": "10063",
+          "slot": "绝技",
+          "name": "非致命电流",
+          "icon": "icons/Icon/Character/CharacterAbility/Lorin/icon_Skill_Lorin_Ultimate01.png",
+          "mask": "10063",
+          "mentions": [
+            "战斗本能"
+          ]
+        },
+        {
+          "id": "10064",
+          "slot": "奇袭技",
+          "name": "冲突拦截",
+          "icon": "icons/Icon/Character/CharacterAbility/Lorin/icon_Skill_Lorin_Entry01.png",
+          "mask": "10064",
+          "mentions": [
+            "街头经验"
+          ]
+        },
+        {
+          "id": "10065",
+          "slot": "被动手法",
+          "name": "识人的直觉",
+          "icon": "icons/Icon/Character/CharacterAbility/Lorin/icon_Skill_Lorin_Passive01.png",
+          "mask": "10065",
+          "mentions": []
+        }
+      ]
+    },
+    "1007": {
+      "name": "尔阁",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10071",
+          "slot": "普攻",
+          "name": "杖与酒",
+          "icon": "icons/Icon/Character/CharacterAbility/Argos/icon_Skill_Argos_Attack01.png",
+          "mask": "10071",
+          "mentions": [
+            "香槟泡沫"
+          ]
+        },
+        {
+          "id": "10072",
+          "slot": "技能",
+          "name": "庆祝香槟",
+          "icon": "icons/Icon/Character/CharacterAbility/Argos/icon_Skill_Argos_Strafe01.png",
+          "mask": "10072",
+          "mentions": [
+            "香槟泡沫"
+          ]
+        },
+        {
+          "id": "10073",
+          "slot": "绝技",
+          "name": "阿耳戈斯之眼",
+          "icon": "icons/Icon/Character/CharacterAbility/Argos/icon_Skill_Argos_Ultimate01.png",
+          "mask": "10073",
+          "mentions": [
+            "香槟泡沫"
+          ]
+        },
+        {
+          "id": "10074",
+          "slot": "奇袭技",
+          "name": "螺丝起子",
+          "icon": "icons/Icon/Character/CharacterAbility/Argos/icon_Skill_Argos_Entry01.png",
+          "mask": "10074",
+          "mentions": [
+            "香槟泡沫"
+          ]
+        },
+        {
+          "id": "10075",
+          "slot": "被动手法",
+          "name": "调酒师的心得",
+          "icon": "icons/Icon/Character/CharacterAbility/Argos/icon_Skill_Argos_Passive01.png",
+          "mask": "10075",
+          "mentions": []
+        }
+      ]
+    },
+    "1008": {
+      "name": "边沁",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10081",
+          "slot": "普攻",
+          "name": "鞋中秘刃",
+          "icon": "icons/Icon/Character/CharacterAbility/Bentham/icon_Skill_Bentham_Attack01.png",
+          "mask": "10081",
+          "mentions": [
+            "资金",
+            "流动资产"
+          ]
+        },
+        {
+          "id": "10082",
+          "slot": "技能",
+          "name": "非定点考察",
+          "icon": "icons/Icon/Character/CharacterAbility/Bentham/icon_Skill_Bentham_Strafe01.png",
+          "mask": "10082",
+          "mentions": [
+            "资金",
+            "流动资产"
+          ]
+        },
+        {
+          "id": "10083",
+          "slot": "绝技",
+          "name": "纯理性决策",
+          "icon": "icons/Icon/Character/CharacterAbility/Bentham/icon_Skill_Bentham_Ultimate01.png",
+          "mask": "10083",
+          "mentions": []
+        },
+        {
+          "id": "10084",
+          "slot": "奇袭技",
+          "name": "临时会议",
+          "icon": "icons/Icon/Character/CharacterAbility/Bentham/icon_Skill_Bentham_Entry01.png",
+          "mask": "10084",
+          "mentions": []
+        },
+        {
+          "id": "10085",
+          "slot": "被动手法",
+          "name": "标准日程",
+          "icon": "icons/Icon/Character/CharacterAbility/Bentham/icon_Skill_Bentham_Passive01.png",
+          "mask": "10085",
+          "mentions": []
+        }
+      ]
+    },
+    "1009": {
+      "name": "咯噔队长",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10091",
+          "slot": "普攻",
+          "name": "巡检大卡尺",
+          "icon": "icons/Icon/Character/CharacterAbility/Lisa/icon_Skill_Lisa_Attack01.png",
+          "mask": "10091",
+          "mentions": [
+            "压力值"
+          ]
+        },
+        {
+          "id": "10092",
+          "slot": "技能",
+          "name": "队长的奇袭",
+          "icon": "icons/Icon/Character/CharacterAbility/Lisa/icon_Skill_Lisa_Strafe01.png",
+          "mask": "10092",
+          "mentions": [
+            "气泵电量",
+            "压力值"
+          ]
+        },
+        {
+          "id": "10093",
+          "slot": "绝技",
+          "name": "爆破性发条熊",
+          "icon": "icons/Icon/Character/CharacterAbility/Lisa/icon_Skill_Lisa_Ultimate01.png",
+          "mask": "10093",
+          "mentions": []
+        },
+        {
+          "id": "10094",
+          "slot": "奇袭技",
+          "name": "维修支援就位",
+          "icon": "icons/Icon/Character/CharacterAbility/Lisa/icon_Skill_Lisa_Entry01.png",
+          "mask": "10094",
+          "mentions": [
+            "压力值"
+          ]
+        },
+        {
+          "id": "10095",
+          "slot": "被动手法",
+          "name": "维修工具箱",
+          "icon": "icons/Icon/Character/CharacterAbility/Lisa/icon_Skill_Lisa_Passive01.png",
+          "mask": "10095",
+          "mentions": [
+            "压力值"
+          ]
+        }
+      ]
+    },
+    "1010": {
+      "name": "蓝舌",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10101",
+          "slot": "普攻",
+          "name": "影中刃爪",
+          "icon": "icons/Icon/Character/CharacterAbility/skink/icon_skill_skink_attack01.png",
+          "mask": "10101",
+          "mentions": [
+            "短镖"
+          ]
+        },
+        {
+          "id": "10102",
+          "slot": "技能",
+          "name": "阴冷恶意",
+          "icon": "icons/Icon/Character/CharacterAbility/skink/icon_skill_skink_strafe01.png",
+          "mask": "10102",
+          "mentions": [
+            "短镖"
+          ]
+        },
+        {
+          "id": "10103",
+          "slot": "绝技",
+          "name": "深渊涌现而出",
+          "icon": null,
+          "mask": null,
+          "mentions": []
+        },
+        {
+          "id": "10104",
+          "slot": "奇袭技",
+          "name": "不留痕处理",
+          "icon": "icons/Icon/Character/CharacterAbility/skink/icon_skill_skink_entry01.png",
+          "mask": "10104",
+          "mentions": [
+            "短镖"
+          ]
+        },
+        {
+          "id": "10105",
+          "slot": "被动手法",
+          "name": "暗处窥视",
+          "icon": "icons/Icon/Character/CharacterAbility/skink/icon_skill_skink_passive01.png",
+          "mask": "10105",
+          "mentions": []
+        }
+      ]
+    },
+    "1011": {
+      "name": "考狄莱",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "10111",
+          "slot": "普攻",
+          "name": "漫画感链锯",
+          "icon": "icons/Icon/Character/CharacterAbility/Cordelia/icon_Skill_Cordelia_Attack01.png",
+          "mask": "10111",
+          "mentions": [
+            "链锯转速"
+          ]
+        },
+        {
+          "id": "10112",
+          "slot": "技能",
+          "name": "教训你一下",
+          "icon": "icons/Icon/Character/CharacterAbility/Cordelia/icon_Skill_Cordelia_Strafe01.png",
+          "mask": "10112",
+          "mentions": [
+            "链锯转速"
+          ]
+        },
+        {
+          "id": "10113",
+          "slot": "绝技",
+          "name": "恶作剧大作战",
+          "icon": "icons/Icon/Character/CharacterAbility/Cordelia/icon_Skill_Cordelia_Ultimate01.png",
+          "mask": "10113",
+          "mentions": [
+            "链锯转速"
+          ]
+        },
+        {
+          "id": "10114",
+          "slot": "奇袭技",
+          "name": "课间放风",
+          "icon": "icons/Icon/Character/CharacterAbility/Cordelia/icon_Skill_Cordelia_Entry01.png",
+          "mask": "10114",
+          "mentions": []
+        },
+        {
+          "id": "10115",
+          "slot": "被动手法",
+          "name": "鬼点子生成中",
+          "icon": "icons/Icon/Character/CharacterAbility/Cordelia/icon_Skill_Cordelia_Passive01.png",
+          "mask": "10115",
+          "mentions": [
+            "链锯转速"
+          ]
+        }
+      ]
+    },
+    "1013": {
+      "name": "梭闪",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10131",
+          "slot": "普攻",
+          "name": "械羽长弓",
+          "icon": "icons/Icon/Character/CharacterAbility/Susan/icon_Skill_Susan_Attack01.png",
+          "mask": "10131",
+          "mentions": [
+            "单点送递",
+            "素白信笺",
+            "联合送递"
+          ]
+        },
+        {
+          "id": "10132",
+          "slot": "技能",
+          "name": "请悉数签收",
+          "icon": "icons/Icon/Character/CharacterAbility/Susan/icon_Skill_Susan_Strafe01.png",
+          "mask": "10132",
+          "mentions": [
+            "单点送递",
+            "多线送递",
+            "联合送递"
+          ]
+        },
+        {
+          "id": "10133",
+          "slot": "绝技",
+          "name": "死亡信件已送达",
+          "icon": "icons/Icon/Character/CharacterAbility/Susan/icon_Skill_Susan_Ultimate01.png",
+          "mask": "10133",
+          "mentions": []
+        },
+        {
+          "id": "10134",
+          "slot": "奇袭技",
+          "name": "加急特派",
+          "icon": "icons/Icon/Character/CharacterAbility/Susan/icon_Skill_Susan_Entry01.png",
+          "mask": "10134",
+          "mentions": [
+            "多线送递"
+          ]
+        },
+        {
+          "id": "10135",
+          "slot": "被动手法",
+          "name": "识图标记",
+          "icon": "icons/Icon/Character/CharacterAbility/Susan/icon_Skill_Susan_Passive01.png",
+          "mask": "10135",
+          "mentions": []
+        }
+      ]
+    },
+    "1014": {
+      "name": "菲斯",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10141",
+          "slot": "普攻",
+          "name": "多功能手提箱",
+          "icon": "icons/Icon/Character/CharacterAbility/Faessy/icon_Skill_Faessy_Attack01.png",
+          "mask": "10141",
+          "mentions": [
+            "慵懒感"
+          ]
+        },
+        {
+          "id": "10142",
+          "slot": "技能",
+          "name": "非饱和努力",
+          "icon": "icons/Icon/Character/CharacterAbility/Faessy/icon_Skill_Faessy_Strafe01.png",
+          "mask": "10142",
+          "mentions": [
+            "慵懒感",
+            "小憩时间"
+          ]
+        },
+        {
+          "id": "10143",
+          "slot": "绝技",
+          "name": "我要认真了",
+          "icon": "icons/Icon/Character/CharacterAbility/Faessy/icon_Skill_Faessy_Ultimate01.png",
+          "mask": "10143",
+          "mentions": []
+        },
+        {
+          "id": "10144",
+          "slot": "奇袭技",
+          "name": "临时表现",
+          "icon": "icons/Icon/Character/CharacterAbility/Faessy/icon_Skill_Faessy_Entry01.png",
+          "mask": "10144",
+          "mentions": [
+            "慵懒感"
+          ]
+        },
+        {
+          "id": "10145",
+          "slot": "被动手法",
+          "name": "偷懒时间",
+          "icon": "icons/Icon/Character/CharacterAbility/Faessy/icon_Skill_Faessy_Passive01.png",
+          "mask": "10145",
+          "mentions": []
+        }
+      ]
+    },
+    "1016": {
+      "name": "古科",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "10161",
+          "slot": "普攻",
+          "name": "样本萃取灯",
+          "icon": "icons/Icon/Character/CharacterAbility/Guna/icon_Skill_Guna_Attack01.png",
+          "mask": "10161",
+          "mentions": [
+            "学术热忱",
+            "研究结论",
+            "理论构想"
+          ]
+        },
+        {
+          "id": "10162",
+          "slot": "技能",
+          "name": "超自然探索",
+          "icon": "icons/Icon/Character/CharacterAbility/Guna/icon_Skill_Guna_Strafe01.png",
+          "mask": "10162",
+          "mentions": [
+            "学术热忱"
+          ]
+        },
+        {
+          "id": "10163",
+          "slot": "绝技",
+          "name": "监测到未知物种",
+          "icon": "icons/Icon/Character/CharacterAbility/Guna/icon_Skill_Guna_Ultimate01.png",
+          "mask": "10163",
+          "mentions": []
+        },
+        {
+          "id": "10164",
+          "slot": "奇袭技",
+          "name": "跨学科介入",
+          "icon": "icons/Icon/Character/CharacterAbility/Guna/icon_Skill_Guna_Entry01.png",
+          "mask": "10164",
+          "mentions": [
+            "学术热忱",
+            "研究结论"
+          ]
+        },
+        {
+          "id": "10165",
+          "slot": "被动手法",
+          "name": "学院派",
+          "icon": "icons/Icon/Character/CharacterAbility/Guna/icon_Skill_Guna_Passive01.png",
+          "mask": "10165",
+          "mentions": []
+        }
+      ]
+    },
+    "1501": {
+      "name": "厄什栗",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "15011",
+          "slot": "普攻",
+          "name": "二次淬火链剑",
+          "icon": "icons/Icon/Character/CharacterAbility/Ashely/icon_Skill_Ashely_Attack01.png",
+          "mask": "15011",
+          "mentions": [
+            "复仇之火",
+            "热能"
+          ]
+        },
+        {
+          "id": "15012",
+          "slot": "技能",
+          "name": "再熔炼",
+          "icon": "icons/Icon/Character/CharacterAbility/Ashely/icon_Skill_Ashely_Strafe01.png",
+          "mask": "15012",
+          "mentions": [
+            "复仇之火",
+            "热能",
+            "淬火状态",
+            "烈焰灰烟"
+          ]
+        },
+        {
+          "id": "15013",
+          "slot": "绝技",
+          "name": "俱焚之车",
+          "icon": "icons/Icon/Character/CharacterAbility/Ashely/icon_Skill_Ashely_Ultimate01.png",
+          "mask": "15013",
+          "mentions": [
+            "共燃于烬"
+          ]
+        },
+        {
+          "id": "15014",
+          "slot": "奇袭技",
+          "name": "热接触",
+          "icon": "icons/Icon/Character/CharacterAbility/Ashely/icon_Skill_Ashely_Entry01.png",
+          "mask": "15014",
+          "mentions": []
+        },
+        {
+          "id": "15015",
+          "slot": "被动手法",
+          "name": "热失控",
+          "icon": "icons/Icon/Character/CharacterAbility/Ashely/icon_Skill_Ashely_Passive02.png",
+          "mask": "15015",
+          "mentions": []
+        }
+      ]
+    },
+    "1502": {
+      "name": "库拉蒂",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "15021",
+          "slot": "普攻",
+          "name": "无锋重剑",
+          "icon": "icons/Icon/Character/CharacterAbility/Gratia/icon_Skill_Gratia_Attack01.png",
+          "mask": "15021",
+          "mentions": [
+            "肌肉记忆",
+            "守护之力"
+          ]
+        },
+        {
+          "id": "15022",
+          "slot": "技能",
+          "name": "流动之盾",
+          "icon": "icons/Icon/Character/CharacterAbility/Gratia/icon_Skill_Gratia_Strafe01.png",
+          "mask": "15022",
+          "mentions": [
+            "肌肉记忆"
+          ]
+        },
+        {
+          "id": "15023",
+          "slot": "绝技",
+          "name": "辉煌之矛",
+          "icon": "icons/Icon/Character/CharacterAbility/Gratia/icon_Skill_Gratia_Ultimate01.png",
+          "mask": "15023",
+          "mentions": []
+        },
+        {
+          "id": "15024",
+          "slot": "奇袭技",
+          "name": "绝对劝诫",
+          "icon": "icons/Icon/Character/CharacterAbility/Gratia/icon_Skill_Gratia_Entry01.png",
+          "mask": "15024",
+          "mentions": []
+        },
+        {
+          "id": "15025",
+          "slot": "被动手法",
+          "name": "银之赐",
+          "icon": "icons/Icon/Character/CharacterAbility/Gratia/icon_Skill_Gratia_Passive01.png",
+          "mask": "15025",
+          "mentions": []
+        }
+      ]
+    },
+    "1503": {
+      "name": "雷可司",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "15031",
+          "slot": "普攻",
+          "name": "复合型警棍",
+          "icon": "icons/Icon/Character/CharacterAbility/Rex/icon_Skill_Rex_Attack01.png",
+          "mask": "15031",
+          "mentions": [
+            "怒意"
+          ]
+        },
+        {
+          "id": "15032",
+          "slot": "技能",
+          "name": "多形态铁律",
+          "icon": "icons/Icon/Character/CharacterAbility/Rex/icon_Skill_Rex_Strafe01.png",
+          "mask": "15032",
+          "mentions": [
+            "怒意",
+            "电能"
+          ]
+        },
+        {
+          "id": "15033",
+          "slot": "绝技",
+          "name": "雷霆的审判",
+          "icon": "icons/Icon/Character/CharacterAbility/Rex/icon_Skill_Rex_Ultimate01.png",
+          "mask": "15033",
+          "mentions": [
+            "怒意"
+          ]
+        },
+        {
+          "id": "15034",
+          "slot": "奇袭技",
+          "name": "执法者的表率",
+          "icon": "icons/Icon/Character/CharacterAbility/Rex/icon_Skill_Rex_Entry01.png",
+          "mask": "15034",
+          "mentions": [
+            "电能"
+          ]
+        },
+        {
+          "id": "15035",
+          "slot": "被动手法",
+          "name": "秤尺的刻度",
+          "icon": "icons/Icon/Character/CharacterAbility/Rex/icon_Skill_Rex_Passive01.png",
+          "mask": "15035",
+          "mentions": []
+        }
+      ]
+    },
+    "1504": {
+      "name": "红蔷薇",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "15041",
+          "slot": "普攻",
+          "name": "双枪序曲",
+          "icon": "icons/Icon/Character/CharacterAbility/Rosy/icon_Skill_Rosy_Attack01.png",
+          "mask": "15041",
+          "mentions": [
+            "玫瑰花瓣"
+          ]
+        },
+        {
+          "id": "15042",
+          "slot": "技能",
+          "name": "玫瑰即战争",
+          "icon": "icons/Icon/Character/CharacterAbility/Rosy/icon_Skill_Rosy_Strafe01.png",
+          "mask": "15042",
+          "mentions": [
+            "玫瑰花瓣"
+          ]
+        },
+        {
+          "id": "15043",
+          "slot": "绝技",
+          "name": "幕终盛放",
+          "icon": "icons/Icon/Character/CharacterAbility/Rosy/icon_Skill_Rosy_Ultimate01.png",
+          "mask": "15043",
+          "mentions": []
+        },
+        {
+          "id": "15044",
+          "slot": "奇袭技",
+          "name": "幕间亮相",
+          "icon": "icons/Icon/Character/CharacterAbility/Rosy/icon_Skill_Rosy_Entry01.png",
+          "mask": "15044",
+          "mentions": [
+            "玫瑰花瓣"
+          ]
+        },
+        {
+          "id": "15045",
+          "slot": "被动手法",
+          "name": "幕前准备",
+          "icon": "icons/Icon/Character/CharacterAbility/Rosy/icon_Skill_Rosy_Passive01.png",
+          "mask": "15045",
+          "mentions": []
+        }
+      ]
+    },
+    "1505": {
+      "name": "馨西亚二世",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "15051",
+          "slot": "普攻",
+          "name": "玩偶家臣",
+          "icon": "icons/Icon/Character/CharacterAbility/Cynthia/icon_Skill_Cynthia_Attack01.png",
+          "mask": "15051",
+          "mentions": [
+            "糖分"
+          ]
+        },
+        {
+          "id": "15052",
+          "slot": "技能",
+          "name": "提球的欢跃",
+          "icon": "icons/Icon/Character/CharacterAbility/Cynthia/icon_Skill_Cynthia_Strafe01.png",
+          "mask": "15052",
+          "mentions": [
+            "蓬松度",
+            "毛茸茸"
+          ]
+        },
+        {
+          "id": "15053",
+          "slot": "绝技",
+          "name": "新月的垂怜",
+          "icon": "icons/Icon/Character/CharacterAbility/Cynthia/icon_Skill_Cynthia_Ultimate01.png",
+          "mask": "15053",
+          "mentions": []
+        },
+        {
+          "id": "15054",
+          "slot": "奇袭技",
+          "name": "金枝的献礼",
+          "icon": "icons/Icon/Character/CharacterAbility/Cynthia/icon_Skill_Cynthia_Entry01.png",
+          "mask": "15054",
+          "mentions": [
+            "蓬松度"
+          ]
+        },
+        {
+          "id": "15055",
+          "slot": "被动手法",
+          "name": "驼士的悲歌",
+          "icon": "icons/Icon/Character/CharacterAbility/Cynthia/icon_Skill_Cynthia_Passive01.png",
+          "mask": "15055",
+          "mentions": []
+        }
+      ]
+    },
+    "1507": {
+      "name": "摩戈",
+      "ultimate_max": 100,
+      "skills": [
+        {
+          "id": "15071",
+          "slot": "普攻",
+          "name": "游花衔藤",
+          "icon": "icons/Icon/Character/CharacterAbility/Morgane/icon_Skill_Morgane_Attack01.png",
+          "mask": "15071",
+          "mentions": []
+        },
+        {
+          "id": "15072",
+          "slot": "技能",
+          "name": "触碰真实",
+          "icon": "icons/Icon/Character/CharacterAbility/Morgane/icon_Skill_Morgane_Strafe01.png",
+          "mask": "15072",
+          "mentions": [
+            "思绪"
+          ]
+        },
+        {
+          "id": "15073",
+          "slot": "绝技",
+          "name": "终末降临于此",
+          "icon": "icons/Icon/Character/CharacterAbility/Morgane/icon_Skill_Morgane_Ultimate01.png",
+          "mask": "15073",
+          "mentions": []
+        },
+        {
+          "id": "15074",
+          "slot": "奇袭技",
+          "name": "灵魂投射",
+          "icon": "icons/Icon/Character/CharacterAbility/Morgane/icon_Skill_Morgane_Entry01.png",
+          "mask": "15074",
+          "mentions": [
+            "思绪"
+          ]
+        },
+        {
+          "id": "15075",
+          "slot": "被动手法",
+          "name": "思潮起落",
+          "icon": "icons/Icon/Character/CharacterAbility/Morgane/icon_Skill_Morgane_Passive01.png",
+          "mask": "15075",
+          "mentions": []
+        }
+      ]
+    },
+    "1509": {
+      "name": "汀思黎",
+      "ultimate_max": 120,
+      "skills": [
+        {
+          "id": "15091",
+          "slot": "普攻",
+          "name": "动能机械斧",
+          "icon": "icons/Icon/Character/CharacterAbility/Tinsley/icon_Skill_Tinsley_Attack01.png",
+          "mask": "15091",
+          "mentions": [
+            "三发钢弹"
+          ]
+        },
+        {
+          "id": "15092",
+          "slot": "技能",
+          "name": "参数修正",
+          "icon": "icons/Icon/Character/CharacterAbility/Tinsley/icon_Skill_Tinsley_Strafe01.png",
+          "mask": "15092",
+          "mentions": [
+            "三发钢弹",
+            "多合金重弹"
+          ]
+        },
+        {
+          "id": "15093",
+          "slot": "绝技",
+          "name": "调试实验",
+          "icon": "icons/Icon/Character/CharacterAbility/Tinsley/icon_Skill_Tinsley_Ultimate01.png",
+          "mask": "15093",
+          "mentions": []
+        },
+        {
+          "id": "15094",
+          "slot": "奇袭技",
+          "name": "超高效设计",
+          "icon": "icons/Icon/Character/CharacterAbility/Tinsley/icon_Skill_Tinsley_Entry01.png",
+          "mask": "15094",
+          "mentions": [
+            "三发钢弹"
+          ]
+        },
+        {
+          "id": "15095",
+          "slot": "被动手法",
+          "name": "数据收集",
+          "icon": "icons/Icon/Character/CharacterAbility/Tinsley/icon_Skill_Tinsley_Passive01.png",
+          "mask": "15095",
+          "mentions": []
+        }
+      ]
+    }
+  },
+  "shared_masks": {
+    "10011": [
+      "10011",
+      "10021"
+    ],
+    "10012": [
+      "10012",
+      "10022"
+    ],
+    "10013": [
+      "10013",
+      "10014",
+      "10023",
+      "10024"
+    ],
+    "10015": [
+      "10015",
+      "10025"
+    ]
+  }
+}

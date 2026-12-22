@@ -1,0 +1,183 @@
+"""About screen with offline release notes and links to component projects."""
+from pathlib import Path
+from project_paths import ROOT
+import re
+from PySide6.QtCore import Qt,QUrl,QSize
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QLabel,QVBoxLayout,QGridLayout,QMessageBox,QHBoxLayout
+from qfluentwidgets import CheckBox
+import pyappify
+from qfluentwidgets import ComboBox,FluentIcon as Icon
+from panel_kit import Button,Glyph,label,caption,layout,scroll,surface,rule
+from update_ui import MIRROR_URL,notes_text
+
+PROJECTS=(
+    ('ok-script','窗口采集','ok-oldking/ok-script'),
+    ('sp-auto-coffee','咖啡工坊','Qian0318/sp-auto-coffee'),
+    ('silverpalace-auto','红藤秘弈策略参考','Gloaming02/silverpalace-auto'),
+    ('OK-WW','任务与界面参考','ok-oldking/ok-wuthering-waves'),
+    ('OK-AP','任务调度参考','longer-sausage/ok-ap'),
+    ('OK-NTE','设置与交互参考','BnanZ0/ok-nte'),
+)
+
+
+def notes_by_version(path):
+    """Only display the local document's bullet points as plain text."""
+    try:lines=path.read_text(encoding='utf-8-sig').splitlines()
+    except (OSError,UnicodeError):return {}
+    entries={}
+    tag=None
+    for line in lines:
+        if line.startswith('## '):
+            match=re.match(r'## OK-SP (v\d+\.\d+\.\d+)\b',line)
+            tag=match.group(1) if match else None
+        elif tag and line.startswith('- '):
+            entries.setdefault(tag,[]).append(line[2:].replace('**','').replace('`',''))
+    return entries
+
+
+def build_about(p,edition,version=None,releases=None):
+    area=scroll()
+    p.pages['about']=area
+    p.content.addWidget(area)
+    body=layout(area.widget(),margins=(28,20,28,30),gap=12)
+    body.setAlignment(Qt.AlignTop)
+
+    def open_link(target):
+        url=QUrl.fromLocalFile(str(target)) if isinstance(target,Path) else QUrl(target)
+        if not QDesktopServices.openUrl(url):
+            QMessageBox.information(p,'无法打开','请检查默认浏览器或文件关联。\n'+str(target))
+
+    def link(title,icon,target):
+        btn=Button('secondary',title,icon,lambda:open_link(target),32)
+        btn.setToolTip(str(target))
+        return btn
+
+    def heading(title):
+        body.addSpacing(15)
+        body.addWidget(label(title,17,True))
+
+    def box(horizontal=False):
+        widget=surface()
+        body.addWidget(widget)
+        return layout(widget,horizontal,(18,15,18,15),12)
+
+    header=box(True)
+    if p.brand_icon:
+        logo=QLabel()
+        logo.setPixmap(p.brand_icon.pixmap(QSize(56,56),p.devicePixelRatioF()))
+        header.addWidget(logo)
+    else:header.addWidget(Glyph(Icon.GAME,'manual',44))
+    brand=QVBoxLayout()
+    brand.setSpacing(5)
+    brand.addWidget(label('OK-SP',21,True))
+    brand.addWidget(label((version+'  ·  ' if version else '白银之城  ·  ')+edition,13,ink='dim'))
+    header.addLayout(brand)
+    header.addSpacing(14)
+    if releases:
+        repo=releases.removesuffix('/releases')
+        header.addWidget(link('GitHub',Icon.GITHUB,repo))
+        header.addWidget(link('反馈问题',Icon.FEEDBACK,repo+'/issues/new'))
+        header.addWidget(link('常见问题',Icon.HELP,repo+'/blob/main/docs/zh-CN/faq.md'))
+    header.addWidget(link('使用说明',Icon.DOCUMENT,ROOT/'使用说明.md'))
+    header.addStretch()
+
+    if version:
+        heading('应用更新')
+        details=box()
+        tools=QHBoxLayout()
+        tools.setSpacing(10)
+        details.addLayout(tools)
+        tools.addWidget(caption('版本'))
+        p.history=ComboBox()
+        p.history.setAccessibleName('选择版本并查看说明')
+        p.history.setFixedWidth(146)
+        tools.addWidget(p.history)
+        p.update_status=caption('可手动检查正式版更新。')
+        tools.addWidget(p.update_status,1)
+        p.preview_updates=CheckBox('检查测试版本')
+        p.preview_updates.setToolTip('仅影响本次手动检查，启动时仍只检查正式版')
+        tools.addWidget(p.preview_updates)
+        p.update_button=Button('secondary','检查更新',Icon.SYNC,lambda:p.updates.check(),34)
+        tools.addWidget(p.update_button)
+        p.install_choice=Button('go','当前版本',Icon.DOWNLOAD,lambda:p.updates.select_version(),34)
+        tools.addWidget(p.install_choice)
+        entries=notes_by_version(ROOT/'CHANGELOG.md')
+        if version=='开发版':
+            entries[version]=['当前从源码运行。请在下拉列表中选择要查看的版本。']
+        elif version not in entries and entries:
+            # PyAppify labels untagged checkouts with the commit hash. Show the
+            # latest local notes instead of an empty “未找到本地更新说明” page.
+            latest=next(iter(entries))
+            entries[version]=[f'当前源码版本 {version} 还没打版本 tag，以下为最新 {latest} 的更新说明：']+entries[latest]
+        p.history_text=label('',13,wrap=True)
+        p.history_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        p.history_text.setAttribute(Qt.WA_TransparentForMouseEvents,False)
+        details.addWidget(p.history_text)
+        footer=QHBoxLayout()
+        footer.addWidget(caption('可查看历史版本说明。Mirror酱高速下载需要 CDK。'),1)
+        footer.addWidget(link('发布页',Icon.LINK,releases))
+        footer.addWidget(link('Mirror酱下载',Icon.LINK,MIRROR_URL))
+        details.addLayout(footer)
+
+        def show_notes(*_):
+            tag=p.history.currentData()
+            updater=getattr(p,'updates',None)
+            remote=updater.available.get(tag) if updater else None
+            body_text=notes_text(remote) if remote else ''
+            p.history_text.setText(body_text or '\n'.join('•  '+s for s in entries.get(tag,[]))
+                                   or '暂无本地说明，可前往发布页查看。')
+            allowed=bool(updater and updater.can_select(tag))
+            p.install_choice.setText('当前版本' if tag==version else '下载更新' if allowed else '仅查看')
+            p.install_choice.setEnabled(allowed)
+
+        def refresh_versions(tags=(),selected=None):
+            p.history.blockSignals(True)
+            p.history.clear()
+            for tag in dict.fromkeys([version,*tags,*entries]):
+                p.history.addItem(tag,userData=tag)
+            p.history.setCurrentIndex(max(0,p.history.findData(selected or version)))
+            p.history.blockSignals(False)
+            show_notes()
+        p.refresh_versions=refresh_versions
+        p.history.currentIndexChanged.connect(show_notes)
+        refresh_versions()
+        previous=getattr(pyappify,'app_starting_version',None)
+        if previous and previous!=version and pyappify.is_greater_version(version,previous):
+            heading(f'更新成功  {previous} → {version}')
+            changes=box()
+            notes=pyappify.get_update_notes() or entries.get(version,[])
+            changes.addWidget(label('\n'.join(notes) or '已切换到当前版本。',13,wrap=True))
+    else:
+        heading('本地版本')
+        info=box()
+        info.addWidget(caption('当前使用本地构建，功能与配置以本机为准。可在运行日志中查看任务进度。'))
+
+    heading('免责声明')
+    warning=box()
+    for line in ('OK-SP 免费开源，独立维护，与《白银之城》官方无关。',
+                 '游戏禁止第三方辅助、自动挂机和模拟操作，前台和后台运行均有账号受限或封禁风险。',
+                 '画面识别错误可能导致误操作或消耗游戏资源。按 F8 可随时停止任务。'):
+        warning.addWidget(label(line,13,True,ink='danger',wrap=True))
+
+    heading('相关项目')
+    grid=QGridLayout()
+    grid.setSpacing(10)
+    body.addLayout(grid)
+    for i,(title,hint,slug) in enumerate(PROJECTS):
+        url='https://github.com/'+slug
+        item=surface('inset')
+        row=layout(item,True,(16,12,10,12),6)
+        text=QVBoxLayout()
+        text.setSpacing(3)
+        text.addWidget(label(title,14,True))
+        text.addWidget(label(url.removeprefix('https://'),12,ink='dim',elide=True))
+        row.addLayout(text,1)
+        for icon,desc,target in [(Icon.GITHUB,'源码',url),(Icon.DOWNLOAD,'发布页',url+'/releases')]:
+            if icon==Icon.DOWNLOAD and title in ('ok-script','sp-auto-coffee'):continue
+            b=link('',icon,target)
+            b.setFixedWidth(42)
+            b.setAccessibleName(title+' '+desc)
+            b.setToolTip(hint+' · '+desc)
+            row.addWidget(b)
+        grid.addWidget(item,i//2,i%2)

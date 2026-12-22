@@ -44,4 +44,16 @@ jobs:
 
       - name: Full offline test suite
         shell: pwsh
-        run: python -m unittest discover -s . -p "test_*.py"
+        run: |
+          # Periodically release Qt's process-wide state on Windows runners.
+          # Release-note tests under .github run in the preceding step.
+          $files = @(git ls-files -- 'test_*.py' '*/test_*.py' ':!.github/**')
+          if ($LASTEXITCODE -or !$files.Count) { throw 'Cannot enumerate offline tests' }
+          $size = 12
+          for ($i = 0; $i -lt $files.Count; $i += $size) {
+            $end = [Math]::Min($i + $size, $files.Count) - 1
+            $batch = @($files[$i..$end])
+            Write-Host "Testing files $($i + 1)–$($end + 1) of $($files.Count)"
+            python -m unittest @batch
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }

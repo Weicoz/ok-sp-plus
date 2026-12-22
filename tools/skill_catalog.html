@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>白银之城 · 角色技能图鉴 | OK-SP</title>
+<style>
+* { box-sizing:border-box }
+[hidden] { display:none!important }
+body { margin:0; background:#101722; color:#edf1f8; font:15px/1.6 "Microsoft YaHei",sans-serif }
+main { max-width:1376px; margin:auto; padding:32px 4vw }
+h1,h2,h3,p,ul { margin:0 }
+h1 { font:600 32px/1.6 "Songti SC",SimSun,serif; letter-spacing:2px }
+a,small,b { color:#e7c88a; text-decoration:none }
+a:hover { text-decoration:underline }
+p,span,output { color:#b8c6d7; font-size:14px }
+nav,header,li { display:flex; align-items:center; gap:12px }
+nav,header { flex-wrap:wrap }
+nav { position:sticky; top:0; background:#101722; padding:18px 0; gap:6px; border-bottom:1px solid #344052 }
+input,button { color:inherit; font:inherit; background:#1b2636; border:1px solid #36465d; padding:7px 12px; border-radius:6px }
+input { width:clamp(245px,28vw,380px); margin-right:10px }
+input::placeholder { color:#aab9ce }
+button { cursor:pointer }
+button:hover { border-color:#e7c88a }
+button[aria-pressed=true] { background:#e7c88a; color:#151923 }
+output,header a { margin-left:auto }
+article { margin:24px 0 32px }
+header { margin-bottom:10px }
+h2 { font-size:20px }
+ul { list-style:none; padding:0; display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,345px),1fr)) }
+li { background:#1a2433; border:1px solid #2c394d; border-radius:10px; padding:16px; align-items:start }
+.icon { flex:none; width:62px; height:62px; background:#101722; display:grid; place-items:center; border-radius:50% }
+h3 { font-size:16px; margin:2px 0 5px }
+em,.absent { font:12px sans-serif; color:#9db6d6 }
+footer { padding:18px 0; border-top:1px solid #344052 }
+@media(max-width:720px) {
+  main { padding-top:16px } nav { position:static } input { width:100%; margin:0 0 6px }
+  button { font-size:14px; padding:6px 9px } header { gap:8px }
+}
+</style>
+<main>
+<b>OK-SP　/　白银之城</b>
+<h1>角色技能图鉴</h1>
+<p>查看施放条件、资源消耗和连招。绝技准备上限是进度值，技能持续时间不能当作冷却时间。</p>
+<nav aria-label="筛选技能">
+<input type="search" aria-label="搜索" placeholder="搜索角色、技能或资源，如花瓣">
+<button aria-pressed="true">全部</button><button>普攻</button><button>技能</button><button>绝技</button>
+<button>奇袭技</button><button>被动手法</button><button>缺图</button>
+<output aria-live="polite"></output>
+</nav>
+<!-- roles -->
+<p id="empty" hidden>没有匹配的技能。请清空搜索框或切换到“全部”。</p>
+<footer><p>资料来自 <a href="https://silverwiki.pages.dev/">SilverWiki ↗</a>，由 OK-SP 整理。共享轮廓表示多个技能的图标外形相同，识别时还需核对角色和技能位置。</p></footer>
+</main>
+<script>
+const search = document.querySelector('input')
+const buttons = document.querySelectorAll('button')
+const roles = Array.from(document.querySelectorAll('article'), section => ({
+  section,
+  info: section.querySelector('header').textContent,
+  skills: Array.from(section.querySelectorAll('li'))
+}))
+function filter(active) {
+  const words = search.value.trim().toLowerCase().split(/\s+/)
+  const slot = active.textContent
+  for (const button of buttons) button.setAttribute('aria-pressed', button === active)
+  let people = 0, count = 0
+  for (const {section, info, skills} of roles) {
+    let visible = 0
+    for (const card of skills) {
+      const text = (info + ' ' + card.textContent + ' ' + card.dataset.hints).toLowerCase()
+      const match = slot === '全部' || slot === card.dataset.slot || (slot === '缺图' && !card.querySelector('img'))
+      card.hidden = !(match && words.every(word => text.includes(word)))
+      if (!card.hidden) visible++
+    }
+    section.hidden = !visible
+    if (visible) people++
+    count += visible
+  }
+  document.querySelector('output').textContent = people + ' 名角色 · ' + count + ' 条技能'
+  document.querySelector('#empty').hidden = count > 0
+}
+for (const button of buttons) button.onclick = () => filter(button)
+search.oninput = () => filter(document.querySelector('[aria-pressed=true]'))
+filter(buttons[0])
+</script>
+</html>
