@@ -1,10 +1,14 @@
 import os,sys,time,json,logging,traceback,ctypes
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
+# Keep the public launcher at the checkout root. Prefer the current modules
+# over loose .py files left by an older portable installation.
+sys.path.insert(0,str(ROOT/'src'))
 # PyAppify stores the Standard checkout and its ignored user files here.
 PACKAGED=(ROOT.name=='working' and ROOT.parent.name=='ok-sp' and ROOT.parent.parent.name=='apps')
 SCHEDULE_WAKE=next((s.partition('=')[2] for s in sys.argv[1:] if s.startswith('--schedule-wake=')),'')
-if SCHEDULE_WAKE and PACKAGED:
+CHILD_EXECUTOR=len(sys.argv)==3 and sys.argv[1]=='--child-executor'
+if (SCHEDULE_WAKE or CHILD_EXECUTOR) and PACKAGED:
     os.environ.update(PYAPPIFY_APP_JSON_PATH=str(ROOT.parent/'app.json'),PYAPPIFY_APP_PROFILE='Standard',
                       PYAPPIFY_UPGRADEABLE='0')
 HOME=CONFIG=ROOT
@@ -23,16 +27,19 @@ from daily import Daily
 from daily_vision import Plan as DailyPlan, DEFAULT_GROUP, DEFAULT_NAME, DEFAULT_BUDGET
 from entry import AUTH,STOP
 import launcher_ui
+import server_profile
+from dataclasses import asdict
 from vine import VinePlan
 from vine_rules import DEFAULT_STRATEGY
 from affairs import Plan, COFFEE_ESTIMATE, LEISURE_CAP, ACTIVITY_CAP
-from panel_kit import Shell
+from panel_kit import Shell, RunIcon
 from plan_tools import TASK_PREFERENCES
+from task_plan import TASKS
 import psutil
-from PySide6.QtCore import Qt,QTimer,Signal,QLockFile
+from PySide6.QtCore import Qt,QTimer,Signal,QLockFile,QSignalBlocker
 from PySide6.QtGui import QPixmap,QImage,QIcon
 from PySide6.QtWidgets import QApplication,QMessageBox,QSystemTrayIcon
-from qfluentwidgets import FluentIcon, Theme, setTheme
+from qfluentwidgets import Theme, setTheme
 import dashboard
 from update_ui import Updates, VERSION
 from config_store import backup_corrupt as _backup_corrupt_config, atomic_write_text as _atomic_write_text
@@ -80,8 +87,12 @@ def close_startup_launcher():
 
 class Panel(Shell):
 
-    def __init__(self,session=''):
+    def __init__(self,session='',*,executor=False):
         super().__init__()
+        from child_control import Control
+        self.executor=executor
+        self.child_mode=False
+        self.child_control=Control(self)
         self.session=session
         self.session_root=ROOT if session else CONFIG
         self.next_session=None
@@ -97,6 +108,8 @@ class Panel(Shell):
         self.vine_active=False
         self.running=False
         self.hotel_active=False
+        self._timing_key=''
+        self._timing_start=0.
         self.buttons={}
         self.prev={}
         self.packaged=PACKAGED
@@ -106,11 +119,11 @@ class Panel(Shell):
         self.config_warning=''
         self.config_write_blocked=False
         self.config_corrupt_backup=None
-        cfg=dict(DEFAULTS,**TASK_PREFERENCES,theme='dark',mouse_guard=True,launcher_path='',launcher_setup_done=False,entry_record=True,daily_name=DEFAULT_NAME,daily_tier=0,
+        cfg=dict(DEFAULTS,**TASK_PREFERENCES,combat_mode='simple',theme='dark',child_mode=False,mouse_guard=True,launcher_path='',launcher_setup_done=False,entry_record=True,daily_name=DEFAULT_NAME,daily_tier=0,
                  close_launcher_after_start=True,background_mute=False,
                  check_updates=True,daily_launch=True,daily_estate=False,daily_rewards=True,daily_coffee=True,daily_food=True,capture_preference="WGC",show_marks=True,monthly_prompt=True,
                  daily_spend=False,daily_double=True,daily_budget=DEFAULT_BUDGET,
-                 daily_auto_combat=True,vine_auto_enter=True,vine_strategy=DEFAULT_STRATEGY,cafe_entry_restore=False)
+                 daily_auto_combat=True,vine_auto_enter=True,vine_strategy=DEFAULT_STRATEGY,cafe_entry_restore=False,cafe_quick_finish=False)
         legacy=False
         try:
             text=self.cfgpath.read_text(encoding='utf8')
@@ -159,6 +172,17 @@ class Panel(Shell):
         if cfg['theme'] not in dashboard.THEMES:cfg['theme']='dark'
         normalize_story_settings(cfg)
         launcher_ui.load_preferences(self,cfg,legacy)
+        self.invalid_server=False
+        try:
+            source=dict(data or {},launcher_path=self.launcher_path or self.launcher_candidate)
+            self.server_profile=server_profile.from_settings(source)
+        except ValueError:
+            self.invalid_server=True
+            self.server_profile=server_profile.DEFAULT
+            self.config_warning='区服配置异常，请核对设置文件后重新打开助手。'
+            self.config_write_blocked=True
+        self.daily.server_profile=self.server_profile
+        if executor:cfg['child_mode']=False
         dashboard.setup(self,cfg)
         self.suite.plans.bind_preferences(cfg)
         self.suite.audio.silent.setChecked(cfg['background_mute'])
@@ -172,6 +196,7 @@ class Panel(Shell):
         self.preview_updates.toggled.connect(self.updates.clear_preview)
         self.daily.progress.connect(self.entry_note)
         self.daily.login_required.connect(self.prompt_login)
+        self.daily.gate_warning.connect(self.show_gate_warning)
         self.daily.finished.connect(self.entry_done)
         self.worker.objective.connect(self.goal.setText)
         self.worker.objective.connect(self.task_state.setText)
@@ -180,13 +205,14 @@ class Panel(Shell):
         if self.config_warning:
             self.note(self.config_warning)
             self.status.setText(self.config_warning)
-        if read_only(locate()):
+        if not self.child_mode and read_only(locate()):
             self.note("游戏权限较高，当前仅能识别。请右键以管理员身份运行 ok-sp.exe。" if PACKAGED
                       else "游戏权限较高，当前仅能识别。请改用管理员快捷方式。")
             self.status.setText("仅可识别  ·  游戏以管理员权限运行")
         self.worker.status.connect(self.status.setText)
         self.worker.status.connect(self.summary.setText)
         self.worker.event.connect(self.note)
+        self.worker.mode_warning.connect(self.show_mode_warning)
         self.worker.halted.connect(self.halt)
         self.worker.preview.connect(self.picture)
         self.coffee.finished.connect(self.coffee_done)
@@ -201,7 +227,7 @@ class Panel(Shell):
         self.sync()
         self.refresh_window()
         self.worker.thread.start()
-        self.suite.ready=not any(a in sys.argv for a in ('--test','--self-test'))
+        self.suite.ready=not executor and not any(a in sys.argv for a in ('--test','--self-test'))
 
     def change_theme(self,*_):
         theme=self.theme_selector.currentData()
@@ -231,10 +257,12 @@ class Panel(Shell):
         self.ocr_result.show()
 
     def refresh_window(self):
-        h=locate()
+        h=None if self.child_mode else locate()
         # Validation loads the real preferences but must never touch game audio.
-        if not self.config_check:self.suite.tick(h)
-        if not h:
+        if not self.config_check and not self.child_control.active:self.suite.tick(h)
+        if self.child_mode:
+            state,color=('子会话运行中','#2ac88a') if self.child_control.active else ('子会话待命','#4299ed')
+        elif not h:
             state,color='未连接','#888b97'
         elif read_only(h):
             state,color='仅识别','#dc9c39'
@@ -255,17 +283,47 @@ class Panel(Shell):
         self.enable_background.setVisible(bool(self.running and self.connection.text()=='游戏后台'
             and not (self.entering or self.brewing or self.worker.preparing or self.worker.cfg['background'])
             and self.buttons['background'].isEnabled()))
-        stop=self.brewing or self.entering or self.hotel_active or self.suite.running or self.suite.patrol.active or self.worker.inventory_scanning
+        stop=self.child_control.active or self.brewing or self.entering or self.hotel_active or self.suite.running or self.suite.patrol.active or self.worker.inventory_scanning
         title='停止任务' if stop else '停止检查' if self.worker.preparing else '暂停助手' if self.running else '启动助手'
         stop=stop or self.worker.preparing
         if self.power_text.text()!=title:
             self.power_text.setText(title)
-            self.power_icon.symbol=FluentIcon.PAUSE_BOLD if self.running or stop else FluentIcon.POWER_BUTTON
+            symbol=RunIcon.STOP if stop else RunIcon.PAUSE if self.running else RunIcon.POWER
+            self.start.set_kind(symbol.value)
+            self.power_icon.symbol=symbol
+            self.power_icon.tint='danger' if stop else 'ink' if self.running else '#ffffff'
             self.power_icon.refresh()
         self.start.setAccessibleName(title+' F8')
         self.summary.setText(self.status.text())
+        self.refresh_elapsed()
+
+    def refresh_elapsed(self):
+        q=self.suite
+        key=''
+        if self.child_control.active:key=self.child_control.task
+        elif self.entering:key='daily'
+        elif self.brewing:key='vine' if self.vine_active else 'coffee'
+        elif self.hotel_active:key='hotel'
+        elif q.patrol.active:key='巡游'
+        elif self.worker.inventory_scanning:key='背包扫描'
+        elif self.running:key='助手'
+        now=time.monotonic()
+        if key!=self._timing_key:
+            self._timing_key=key
+            self._timing_start=now
+            self.elapsed_label.setVisible(bool(key))
+            self.elapsed_label.setToolTip(TASKS.get(key,key)+' · 本次运行耗时' if key else '')
+        if key:
+            start=q.attempt[1] if q.running and q.attempt and q.attempt[0]==key else self._timing_start
+            minutes,seconds=divmod(max(0,int(now-start)),60)
+            hours,minutes=divmod(minutes,60)
+            elapsed=(f'{hours:02d}:' if hours else '')+f'{minutes:02d}:{seconds:02d}'
+            self.elapsed_label.setText(elapsed)
 
     def power(self):
+        if self.child_control.active:
+            self.child_control.stop()
+            return
         if self.suite.patrol.active:
             self.suite.patrol.stop()
             return
@@ -287,17 +345,23 @@ class Panel(Shell):
         self.pic.setPixmap(QPixmap.fromImage(q).scaled(480,270,Qt.KeepAspectRatio,Qt.SmoothTransformation))
 
     def note(self,msg):
+        if getattr(self,"forward_note",None):self.forward_note(msg)
         if PACKAGED and '防御后已重新按下普攻' in msg:
             print(time.strftime('%Y-%m-%d %H:%M:%S'),msg,flush=True)
         self.events.insertItem(0,time.strftime("%H:%M:%S")+"     "+msg)
         if self.events.count()>80:self.events.takeItem(80)
+
+    def rotation_enabled(self):
+        return (self.combat_mode.currentData()=='rotation' and not self.hotel_active
+                and not self.suite.running and not self.suite.patrol.active
+                and not getattr(self,'managed_task',False))
 
     def sync(self,*_):
         if self.entering:return
         cfg=self.worker.edition_config(DEFAULTS)
         cfg.update({k:v.isChecked() for k,v in self.buttons.items()})
         cfg.update(capture_preference=self.capture_preference,show_marks=self.show_marks,hotel=self.hotel_active,
-                   cursor_sync=self.cursor_sync)
+                   cursor_sync=self.cursor_sync,mouse_guard=self.mouse_guard)
         cfg['combat_background']=cfg['background']
         cfg['dodge_ms']=self.delay.value()
         cfg['hotel_click_ms']=self.hotel_delay.value()
@@ -309,10 +373,20 @@ class Panel(Shell):
         for key in ('navigate','quest_fight'):
             self.buttons[key].setEnabled(cfg['quest'] and not self.brewing)
         editable=not (self.brewing or self.hotel_active)
+        self.combat_mode.setEnabled(editable)
+        self.buttons['assume_combat'].setEnabled(editable and self.combat_mode.currentData()=='simple')
+        if self.hotel_active:
+            cfg['assume_combat']=False
+        elif self.rotation_enabled() and cfg['auto_combat']:
+            cfg['assume_combat']=True
+            if self.running and not self.brewing:
+                from team_workshop import automatic_rotation
+                cfg['team_rotation']=automatic_rotation()
         self.buttons['hotel_start'].setEnabled(editable)
         self.buttons['hotel_route'].setEnabled(editable and cfg['hotel_start'])
         claim_enabled=editable and cfg['hotel_start'] and cfg['hotel_route']
         for select in self.hotel_choices.values():select.setEnabled(claim_enabled)
+        self.buttons['hotel_grapple'].setEnabled(claim_enabled)
         self.buttons['hotel_claim'].setEnabled(claim_enabled)
         self.buttons['hotel_return'].setEnabled(claim_enabled)
         self.hotel_budget.setEnabled(claim_enabled and cfg['hotel_claim'])
@@ -338,7 +412,7 @@ class Panel(Shell):
         else:
             self.goal.setText('等待任务追踪栏' if cfg['quest'] else '可点击「仅识别一次」核对游戏画面。')
         self.task_state.setText(self.goal.text())
-        prepare=(not self.suite.patrol.active and not self.suite.running and
+        prepare=(not self.child_mode and not self.suite.patrol.active and not self.suite.running and
                  cfg['auto_combat'] and self.sender() is self.buttons['auto_combat']
                  and not self.brewing and not cfg.get('assume_combat',False))
         if self.hotel_active:
@@ -348,9 +422,10 @@ class Panel(Shell):
         if prepare:
             self.note('检查简化模式 · 辅助化解开 · 四项进攻辅助开 · F8 中止')
             self.status.setText('正在核对战斗设置 · 请停在大世界或战斗设置页')
-        self.input_mode.setText('PostMessage' if cfg['background'] else '仅前台 · SendInput')
+        self.input_mode.setText('子会话 · 鼠标隔离' if self.child_mode else 'PostMessage' if cfg['background'] else '仅前台 · SendInput')
         self.capture_link.setToolTip('已允许后台运行，点击修改窗口设置' if cfg['background'] else
                                      '后台运行已关闭，切出游戏会暂停。点击选择 PostMessage。')
+        if self.child_mode:self.capture_link.setToolTip('启动任务时自动连接独立桌面，点击查看或修改交互方式。')
         self.tasks.refresh()
         self.refresh_power()
         self.save_config()
@@ -362,12 +437,13 @@ class Panel(Shell):
             self._write_config(dict(self._saved_config,background_mute=enabled))
 
     def save_config(self,*_):
-        if self.config_check:return
+        if self.config_check or self.executor:return
         if self.config_write_blocked or getattr(getattr(self,'suite',None),'temporary_plan',False):return
         cfg=dict(self.worker.cfg,**self.suite.plans.preferences(),theme=self.theme_selector.currentData(),check_updates=self.auto_update.isChecked(),
-                 background_mute=self.suite.audio.silent.isChecked(),
+                 background_mute=self.suite.audio.silent.isChecked(),child_mode=self.child_mode,
                  close_launcher_after_start=self.close_launcher_after_start.isChecked(),
                  launcher_path=self.launcher_path,launcher_setup_done=self.launcher_setup_done,
+                 server_profile=asdict(self.server_profile),
                  entry_record=self.entry_record.isChecked(),
                  daily_name=self.daily_name.currentData(),daily_tier=self.daily_tier.currentIndex(),
                  daily_launch=self.daily_launch.isChecked(),daily_estate=self.daily_estate.isChecked(),
@@ -380,11 +456,15 @@ class Panel(Shell):
                  vine_strategy=self.vine_strategy.currentData(),
                  vine_auto_enter=self.vine_enter.isChecked(),
                  cafe_entry_restore=self.cafe_entry_restore.isChecked(),
+                 cafe_quick_finish=self.cafe_quick_finish.isChecked(),
                  daily_budget=self.daily_budget_preference)
         cfg.pop('combat_background',None)
         cfg.pop('hotel',None)
         cfg.pop('managed_task',None)
         cfg.pop('queue_resume_stay',None)
+        cfg.pop('team_rotation',None)
+        cfg['combat_mode']=self._hotel_mode if self.hotel_active else self.combat_mode.currentData()
+        cfg['assume_combat']=self.buttons['assume_combat'].isChecked()
         cfg.pop('vine_switch_at',None)
         if self.hotel_active:
             cfg.update(hotel_claim=self.buttons['hotel_claim'].isChecked(),hotel_budget=self.hotel_budget.value(),
@@ -395,7 +475,7 @@ class Panel(Shell):
         self._write_config(cfg)
 
     def _write_config(self,cfg):
-        if self.config_check or self.config_write_blocked:return
+        if self.config_check or self.config_write_blocked or self.executor:return
         try:
             _atomic_write_text(self.cfgpath,json.dumps(cfg,indent=2))
             self._saved_config=cfg
@@ -406,11 +486,14 @@ class Panel(Shell):
 
     def toggle_hotel(self):
         if not self.hotel_active and self.suite.unresolved('hotel'):return
+        if self.child_mode:return self.child_control.start('hotel')
         if self.suite.patrol.active or (self.suite.running and not self.suite.launching and not self.hotel_active):return
         if self.entering or self.brewing:return
         if self.hotel_active:
             if self.suite.running and self.suite.j.active:self.suite.interrupt()
             self.hotel_active=self.running=False
+            with QSignalBlocker(self.combat_mode):
+                self.combat_mode.setCurrentIndex(self.combat_mode.findData(self._hotel_mode))
             timer=self.worker.room_timer
             self.worker.room_timer=None
             if timer is not None:self.suite.plans.record(rooms=timer.finish())
@@ -421,6 +504,8 @@ class Panel(Shell):
         else:
             self.worker.cancel_setup()
             self.worker.ledger=self.suite.ledger if self.suite.launching else None
+            self._hotel_mode=self.combat_mode.currentData()
+            with QSignalBlocker(self.combat_mode):self.combat_mode.setCurrentIndex(0)
             self.hotel_active=self.running=True
             from run_details import RoomTimer
             self.worker.room_timer=RoomTimer()
@@ -430,9 +515,7 @@ class Panel(Shell):
                                if w.isEnabled()]
             for widget in self.hotel_locked:widget.setEnabled(False)
             text='希尔伯特旅馆已启动 · 请勿最小化游戏，F8 停止'
-        self.hotel_go.setText('停止任务    F8' if self.hotel_active else '运行任务')
-        self.hotel_go.symbol=FluentIcon.PAUSE if self.hotel_active else FluentIcon.PLAY_SOLID
-        self.hotel_go.refresh()
+        self.hotel_go.set_task_action('停止任务    F8' if self.hotel_active else '运行任务',self.hotel_active)
         self.sync()
         self.hotel_status.setText(text)
         self.status.setText(text)
@@ -440,6 +523,7 @@ class Panel(Shell):
         self.note(text)
 
     def toggle(self):
+        if self.child_mode:return self.child_control.start('trigger')
         if getattr(self.worker,'inventory_scanning',False):
             self.worker.cancel_setup()
             self.status.setText('正在停止背包扫描')
@@ -469,7 +553,11 @@ class Panel(Shell):
         return self.daily_budget.value()
 
     def start_daily(self):
+        if self.invalid_server:
+            self.entry_note(self.config_warning)
+            return
         if not self.entering and self.suite.unresolved('daily'):return
+        if self.child_mode:return self.child_control.start('daily')
         if self.suite.patrol.active or (self.suite.running and not self.suite.launching and not self.entering):return
         if self.hotel_active:return
         if self.entering:
@@ -497,6 +585,7 @@ class Panel(Shell):
                            tier=self.daily_tier.currentIndex(),double=self.daily_double.isChecked(),
                            budget=self.suite.limit('daily',self.daily_limit()),
                            auto_combat=self.daily_auto_combat.isChecked(),
+                           assume_combat=self.rotation_enabled() or self.buttons['assume_combat'].isChecked(),
                            background=self.buttons['background'].isChecked(),
                            guard=self.buttons['guard'].isChecked(),dodge=self.buttons['dodge'].isChecked(),
                            dodge_ms=self.delay.value(),cursor_sync=self.cursor_sync,mouse_guard=self.mouse_guard)
@@ -515,7 +604,7 @@ class Panel(Shell):
             self.vine_go,*self.vine_options) if w.isEnabled()]
         for control in self.entry_controls:control.setEnabled(False)
         self.daily_go.setEnabled(True)
-        self.daily_go.setText('停止任务    F8')
+        self.daily_go.set_task_action('停止任务    F8',True)
         self.refresh_power()
         self.tasks.refresh()
         self.entry_note(' → '.join(name for enabled,name in (
@@ -527,6 +616,10 @@ class Panel(Shell):
         self.daily.account_locked=self.suite.account_mode
         self.suite.goals.page.setEnabled(False)
         self.daily.ledger=self.suite.ledger if self.suite.launching else None
+        self.daily.rotation_plan=None
+        if plan.auto_combat and self.rotation_enabled():
+            from team_workshop import automatic_rotation
+            self.daily.rotation_plan=automatic_rotation(instance=True)
         self.record_daily=self.daily.begin(plan,self.launcher_path,folder) is not False
         if not self.record_daily:
             if self.goal_active:
@@ -582,19 +675,20 @@ class Panel(Shell):
                 self.note('培养目标需核对 · '+str(exc))
         if was_running:self.suite.finish('daily',text,self.daily.stop.is_set())
         for control in self.entry_controls:control.setEnabled(True)
-        self.daily_go.setText('运行任务')
+        self.daily_go.set_task_action('运行任务',False)
         self.daily_exit.setChecked(False)
         self.sync()
         self.entry_note(text)
         if resilience.is_retry_exhausted_message(text):
             self.notify_paused(text)
-        if self.daily.close_assistant and not self.daily.stop.is_set() and not getattr(self,'managed_task',False):
+        if not self.executor and self.daily.close_assistant and not self.daily.stop.is_set() and not getattr(self,'managed_task',False):
             self.close()
             return
         if was_running:
             self.task_stopped(self.daily.stop.is_set() or text==STOP,'每日任务',text)
 
     def cafe_hint(self,*_):
+        self.cafe_quick_finish.setEnabled(self.cafe_mode.currentData()=='daily' and not self.brewing and not self.entering)
         claim=self.cafe_claim.isChecked()
         self.cafe_reserve.setEnabled(claim and not self.brewing and not self.entering)
         if not claim:
@@ -646,11 +740,12 @@ class Panel(Shell):
         self.toggle_coffee(vine=job)
 
     def shared_controls(self):
-        items=[self.hotel_go,self.monthly_prompt,self.hotel_delay,self.daily_go,*self.daily_options,self.entry_record,self.entry_browse,self.probe_button,self.cafe_claim,self.cafe_entry_restore,self.cafe_reserve,self.cafe_mode,*self.buttons.values()]
+        items=[self.combat_mode,self.hotel_go,self.monthly_prompt,self.server_settings,self.hotel_delay,self.daily_go,*self.daily_options,self.entry_record,self.entry_browse,self.probe_button,self.cafe_claim,self.cafe_entry_restore,self.cafe_quick_finish,self.cafe_reserve,self.cafe_mode,*self.buttons.values()]
         return [*items,self.hotel_budget,self.hotel_drops,*self.hotel_choices.values()]
 
     def toggle_coffee(self,*,vine=None):
         if not self.brewing and self.suite.unresolved('vine' if vine else 'coffee'):return
+        if self.child_mode:return self.child_control.start('advice' if vine and vine.advice else 'vine' if vine else 'coffee')
         if self.suite.patrol.active or (self.suite.running and not self.suite.launching and not self.brewing):return
         if self.entering or self.hotel_active:return
         if self.brewing:
@@ -659,21 +754,21 @@ class Panel(Shell):
         if self.running:self.toggle()
         self.worker.cancel_setup()
         self.brewing=True
+        self.vine_active=bool(vine)
         self.delay.setEnabled(False)
         self.brew.setEnabled(not vine)
         for item in self.vine_options:item.setEnabled(False)
         self.vine_go.setEnabled(bool(vine))
         if vine:
-            self.vine_go.setText('停止闯关    F8')
+            self.vine_go.set_task_action('停止闯关    F8',True)
             self.vine_status.setText('正在读取手牌…' if vine.advice else '正在识别红藤秘弈当前进度…')
         else:
-            self.brew.setText("停止咖啡工坊    F8")
+            self.brew.set_task_action('停止咖啡工坊    F8',True)
         for item in self.shared_controls():
             item.setEnabled(False)
         self.tasks.refresh()
         self.refresh_power()
         self.cafe_log.clear()
-        self.vine_active=bool(vine)
         self.advice_only=bool(vine and vine.advice)
         self.coffee_note("正在识别当前进度 · F8 可随时停止" if vine and not vine.advice
                          else "等待游戏画面 · F8 可随时停止")
@@ -690,7 +785,8 @@ class Panel(Shell):
             by_balance=bool(budget) or ('reserve' in settings and self.suite.spending)
             reserve=settings.get('reserve',self.cafe_reserve.value()) if by_balance else 0
             rounds=settings.get('rounds') or (None if by_balance else 1)
-            plan=Plan(settings.get('mode',self.cafe_mode.currentData()),rounds,budget,
+            mode=settings.get('mode',self.cafe_mode.currentData())
+            plan=Plan(mode,rounds,budget,quick_finish=mode=='daily' and self.cafe_quick_finish.isChecked(),
                       retry_cursor=self.cafe_entry_restore.isChecked(),reserve=reserve)
             fee=f'保留 {reserve} 点空闲行程' if by_balance else '不领取奖励'
             title=self.cafe_mode.itemText(self.cafe_mode.findData(plan.mode))
@@ -706,10 +802,10 @@ class Panel(Shell):
             if PACKAGED and text.startswith(('桌边服务','选牌复核','识别复核','印章复核','回合 ')):
                 print(time.strftime('%Y-%m-%d %H:%M:%S'),'红藤秘弈',text,flush=True)
             self.vine_status.setText(text)
-            self.goal.setText('红藤秘弈 · '+text[:60])
+            self.goal.setText('红藤秘弈 · '+text)
         self.cafe_log.insertItem(0,time.strftime("%H:%M:%S")+"    "+text)
         if self.cafe_log.count()>80:self.cafe_log.takeItem(80)
-        self.status.setText(("红藤 · " if getattr(self,'vine_active',False) else "工坊 · ")+text[:42])
+        self.status.setText(("红藤 · " if self.vine_active else "工坊 · ")+text)
 
         self.refresh_power()
 
@@ -720,12 +816,12 @@ class Panel(Shell):
             print(time.strftime('%Y-%m-%d %H:%M:%S'),'红藤秘弈',text,flush=True)
         was_running=self.brewing
         self.brewing=False
-        self.vine_go.setText('自动闯关')
+        self.vine_go.set_task_action('自动闯关',False)
         self.vine_go.setEnabled(True)
         for item in self.vine_options:item.setEnabled(True)
         self.vine_hint()
         self.delay.setEnabled(self.buttons["dodge"].isChecked())
-        self.brew.setText('开始制作')
+        self.brew.set_task_action('开始制作',False)
         self.brew.setEnabled(True)
         for item in self.shared_controls():
             item.setEnabled(True)
@@ -747,7 +843,8 @@ class Panel(Shell):
             self.toggle_hotel()
             self.hotel_status.setText(msg)
         elif self.running:self.toggle()
-        self.status.setText(msg[:110])
+        self.status.setText(msg)
+        self.refresh_power()
         self.note(msg)
         if resilience.is_retry_exhausted_message(msg):
             self.notify_paused(msg)
@@ -769,6 +866,18 @@ class Panel(Shell):
             QApplication.beep()
         except Exception:
             logging.exception('任务栏提醒失败')
+        self.tray_warning('OK-SP 任务已暂停',msg)
+
+    def show_gate_warning(self,msg):
+        if self.entering and not self.daily.stop.is_set():
+            self.tray_warning('OK-SP 历练入口提醒',msg)
+            QApplication.alert(self,15000)
+
+    def show_mode_warning(self,msg):
+        if self.running:
+            self.tray_warning('OK-SP 战斗模式提醒',msg)
+
+    def tray_warning(self,title,msg):
         try:
             if not hasattr(self,'tray'):
                 self.tray=QSystemTrayIcon(self.brand_icon or self.windowIcon(),self)
@@ -776,13 +885,14 @@ class Panel(Shell):
                 self.tray.messageClicked.connect(self.bring_forward)
             if QSystemTrayIcon.isSystemTrayAvailable():
                 self.tray.show()
-                self.tray.showMessage('OK-SP 任务已暂停',msg[:240],
+                self.tray.showMessage(title,msg[:240],
                                       QSystemTrayIcon.Warning,15000)
         except Exception:
-            logging.exception('任务暂停托盘提醒失败')
+            logging.exception('托盘提醒失败')
 
     def keys(self):
-        if self.updates.installing or (QApplication.activeModalWidget() and not self.updates.busy()):return
+        if self.updates.installing or (not self.child_control.active and QApplication.activeModalWidget()
+                                       and not self.updates.busy()):return
         self.worker.attack.watch()
         self.daily.attack.watch()
         paused=self.worker.combat_paused and (self.running or self.worker.preparing)
@@ -795,10 +905,17 @@ class Panel(Shell):
             edge=now and not self.prev.get(vk,False)
             self.prev[vk]=now
             if not edge:continue
-            if vk==0x77 and (self.suite.patrol.active or self.suite.running or self.entering or self.worker.preparing or self.worker.inventory_scanning or self.brewing or self.running or self.isActiveWindow() or is_game(w.GetForegroundWindow())):
+            if self.executor:
+                # Guest F8 is stop-only, including during login and handoff.
+                if hasattr(self,'executor_stop'):self.executor_stop()
+                return
+            if vk==0x77 and (self.child_control.active or self.suite.patrol.active or self.suite.running or self.entering or self.worker.preparing or self.worker.inventory_scanning or self.brewing or self.running or self.isActiveWindow() or is_game(w.GetForegroundWindow())):
                 self.power()
 
     def probe(self):
+        if self.child_mode:
+            self.status.setText('请通过「查看独立桌面」核对游戏画面')
+            return
         if not self.worker.inventory_scanning:self.worker.probe=True
 
     def closeEvent(self,event):
@@ -807,6 +924,8 @@ class Panel(Shell):
             return
         self.timer.stop()
         self.window_monitor.stop()
+        self.suite.ready=False
+        self.child_control.shutdown()
         self.suite.close()
         self.updates.shutdown()
         self.daily.stop.set()
@@ -834,8 +953,11 @@ class Panel(Shell):
 def check_portable(app,win):
     """Exercise the shipped UI and OCR without polling hotkeys or capturing the game."""
     from vision import Vision
-    from PySide6.QtGui import QPainter,QFont
+    from PySide6.QtGui import QPainter,QFont,QFontDatabase,QFontMetrics
     import numpy as np
+    # Check the viewer imports without connecting to or enabling a session.
+    from child_desktop import prepare_viewer
+    prepare_viewer()
     win.timer.stop()
     win.window_monitor.stop()
     win.setAttribute(Qt.WA_DontShowOnScreen)
@@ -843,10 +965,18 @@ def check_portable(app,win):
     app.processEvents()
     if win.running or not win.worker.thread.is_alive() or win.grab().isNull():
         raise RuntimeError("标准版窗口初始化失败")
+    # The offscreen Qt backend may start with an empty system font database.
+    font=QFont("Microsoft YaHei UI",32)
+    if not QFontMetrics(font).inFont("城"):
+        path=Path(os.environ.get("SystemRoot","C:/Windows"))/"Fonts"/"msyh.ttc"
+        if path.is_file():QFontDatabase.addApplicationFont(str(path))
+        font=QFont("Microsoft YaHei UI",32)
+        if not QFontMetrics(font).inFont("城"):
+            raise RuntimeError("自检无法绘制中文，请检查当前系统的中文字体")
     image=QImage(540,120,QImage.Format_BGR888)
     image.fill(Qt.black)
     painter=QPainter(image)
-    painter.setFont(QFont("Microsoft YaHei UI",32))
+    painter.setFont(font)
     painter.setPen(Qt.white)
     painter.drawText(36,84,"白银之城助手")
     painter.end()
@@ -876,8 +1006,7 @@ def run_managed(app,win,request):
         target=(choices['hotel_level'].currentText()+' '+choices['hotel_difficulty'].currentText()
                 if choices['hotel_level'].currentData() else '未指定关卡，仅接手当前旅馆')
         command_log('旅馆 · '+target+' · 体力预算 '+str(request.budget))
-        command_log('战斗设置 · '+('沿用游戏当前设置' if win.buttons['assume_combat'].isChecked()
-                             else '需在大世界核对简化模式和战斗辅助'))
+        command_log('旅馆固定使用简化模式 · 首次从大世界核对，房间内接手只提醒')
     if request.check_config:
         problem=win.suite.command_problem(request)
         command_log('配置检查失败 · '+problem if problem else '配置检查通过，未启动任务')
@@ -893,7 +1022,7 @@ def run_managed(app,win,request):
     def check_result():
         nonlocal code
         suite=win.suite
-        if suite.running:return
+        if suite.running or win.child_control.active:return
         timer.stop()
         if suite.command_result=='' and not suite.j.pending and not suite.j.blocked:
             if request.close_game and not win.daily.close_assistant:
@@ -925,7 +1054,7 @@ def run_managed(app,win,request):
         command_log('启动 '+request.task+' · 预算 '+str(request.budget))
         if request.resolution:command_log('管家分辨率提示 '+request.resolution+' · 按游戏实际窗口识别')
         try:
-            handle=locate()
+            handle=None if win.child_mode else locate()
             if handle and w.IsIconic(handle):
                 win.suite.command_result='游戏已最小化，请还原游戏窗口，可以保持在后台'
             elif handle and request.headless and not background and w.GetForegroundWindow()!=handle:
@@ -959,6 +1088,15 @@ if __name__=='__main__':
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('OKSP.Standard')
     app=QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(ROOT/'icons/icon.ico')))
+    from child_desktop import viewer_running,offer_reconnect,show_desktop
+    if CHILD_EXECUTOR:
+        from child_executor import run
+        sys.exit(run(app,Panel,RUNTIME,sys.argv[2]))
+    if viewer_running(RUNTIME):
+        if SCHEDULE_WAKE:sys.exit(0)
+        if not request and '--self-test' not in sys.argv:
+            QMessageBox.information(None,'OK-SP','独立桌面窗口已打开，请在里面启动助手。')
+        sys.exit(2)
     lock=QLockFile(str(RUNTIME/'app.lock'))
     if not lock.tryLock(50):
         if request:
@@ -966,14 +1104,30 @@ if __name__=='__main__':
             sys.exit(2)
         if SCHEDULE_WAKE:sys.exit(0)
         if '--self-test' in sys.argv:sys.exit(2)
+        if offer_reconnect(RUNTIME,lock):sys.exit(0)
         QMessageBox.information(None,"OK-SP","白银之城助手已运行。请在任务栏切换窗口。\n"
                                 "如果当前显示「仅识别」，请先退出旧实例，再以管理员身份重新启动 ok-sp.exe。")
         sys.exit(0)
+    from child_link import executor_lock
+    previous=executor_lock(RUNTIME)
+    if not previous.tryLock(0):
+        if not request and not SCHEDULE_WAKE:
+            QMessageBox.information(None,'OK-SP','独立桌面执行端尚未退出，请稍后再试。')
+        sys.exit(2)
+    previous.unlock()
     if SCHEDULE_WAKE:
         from task_plan import Journal, due
         from windows_schedule import token
         from datetime import datetime
-        saved=Journal(RUNTIME/'automation')
+        try:
+            data=json.loads((CONFIG/'settings-standard.json').read_text(encoding='utf8'))
+            profile=server_profile.from_settings(data)
+        except FileNotFoundError:
+            profile=server_profile.DEFAULT
+        except (OSError,ValueError,AttributeError):
+            lock.unlock()
+            sys.exit(2)
+        saved=Journal(profile.workspace(RUNTIME/'automation'))
         if (saved.blocked or saved.pending or token(saved.mode,saved.anchor,saved.weekdays)!=SCHEDULE_WAKE
                 or not due(saved.mode,saved.anchor,datetime.now(),saved.last,saved.weekdays)):
             lock.unlock()
@@ -1031,13 +1185,21 @@ if __name__=='__main__':
         QTimer.singleShot(6200,finish)
     while True:
         app.exec()
-        if not win.next_session:break
+        desktop=getattr(win,'open_child_desktop',False)
+        if not win.next_session and not desktop:break
         threads=(win.worker.thread,win.daily.thread,win.coffee.thread,win.suite.patrol._thread)
         if any(thread and thread.is_alive() for thread in threads):
             QMessageBox.warning(None,'未切换会话','上一会话仍在结束，请稍后重新打开助手。')
             break
+        if desktop:
+            # No parent task loop or global hotkey polling while viewing.
+            # Release the installation lock for the normal app inside Windows.
+            win.deleteLater()
+            show_desktop(ROOT/'runtime',lock)
+            sys.exit(0)
         from sessions import enter
         name,identity=win.next_session
+        reload_profile=getattr(win,'reload_profile',False)
         win.deleteLater()
         try:CONFIG,LOGS=enter(ROOT,name,identity,PACKAGED)
         except (ValueError,OSError) as exc:
@@ -1046,5 +1208,5 @@ if __name__=='__main__':
         RUNTIME=LOGS
         win=Panel(name)
         win.show()
-        win.switchTo(win.pages['sessions'])
+        win.switchTo(win.pages['settings' if reload_profile else 'sessions'])
     lock.unlock()
