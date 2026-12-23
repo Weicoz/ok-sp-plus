@@ -59,7 +59,7 @@ def positions(n=8):
     return [round(351+73.5*j) for j in range(8)]
 
 
-def lifted(g,n=None):
+def lifted(g,n=None,verify=None):
     # Bright scenery behind the hand can look like a raised card. Require the
     # pale strip immediately to the right of its printed rank as well.
     def raised(x):
@@ -71,7 +71,18 @@ def lifted(g,n=None):
         rank=g[506:520,x+1:x+17]
         return face.mean()>185 and face.std()<8 and np.mean(rank<100)>.035
     n=n or hand_size(g) or 8
-    return tuple(i for i,x in enumerate(positions(n)) if raised(x))
+    # Bright scenery and a bright card face can both fool the probe in the
+    # eight-card layout too (the reported failure was slot 4, a moon card).
+    # Require the raised rank (or its enlarged face) for every table hand.
+    # The stamp tray still passes verify=False; its raised layout differs.
+    if verify is None:verify=True
+    found=[i for i,x in enumerate(positions(n)) if raised(x)]
+    if verify and found:
+        # In the tighter 10-card layout the plain brightness probe at slot 8
+        # can overlap bright scenery/selection UI. Eight-card hands have the
+        # same risk when a bright card face or scenery fills the top strip.
+        found=[i for i in found if _raised_face_ok(g,positions(n)[i])]
+    return tuple(found)
 
 
 def rank_at(g,x):
@@ -189,6 +200,16 @@ def _raised_rank(g,x):
     return k,p,p-q
 
 
+def _raised_face_ok(g,x):
+    _,strength,margin=_raised_rank(g,x)
+    if strength>=.62 and margin>=.025:return True
+    # Hovered/last-clicked cards can be larger than the raised templates.
+    # The ordinary enlarged-face reader still rejects flat scenery/buttons.
+    face=enlarged_face(g,x,True)
+    _,strength,margin=read_rank(face[:30,:29])
+    return strength>=.72 and margin>=.04
+
+
 def _read_faces(img,g,raised,n=None,known=None):
     n=n or hand_size(g) or 8
     if known is not None and len(known)!=n:known=None
@@ -263,7 +284,9 @@ def stamp_cards(img,g):
     # The stamp tray shifts all hand slots up 32 px at 720p.
     shifted=np.roll(g,32,axis=0)
     n=hand_size(g)
-    raised=lifted(shifted,n)
+    # The stamp tray's raised layout differs from the table; keep its original
+    # brightness probe rather than applying the table's 10-card rank proof.
+    raised=lifted(shifted,n,verify=False)
     return _read_faces(np.roll(img,32,axis=0),shifted,raised,n),raised
 
 
@@ -339,7 +362,7 @@ def counters(v,img):
 
 def preview(v,img):
     text=''.join(w[0] for w in v.words(img,557,57,724,89,.72,3))
-    return text.split(' ')[0].rstrip('级0123456789 ')
+    return text.split(' ')[0].rstrip('级0123456789 lI|丨.')
 
 def stamps(g):
     found={}

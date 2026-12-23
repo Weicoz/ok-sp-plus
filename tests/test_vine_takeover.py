@@ -7,13 +7,20 @@ import numpy as np
 from tests.test_vine_entry import canvas, paste
 from vine import (Vine, VinePlan, ResumablePageChange, core, stage, gray,
                   same_round_prompt, same_shop_next, delayed_click_check)
-from vine_vision import BANK, lifted, positions, informants
+from vine_vision import BANK, RAISED_RANKS, lifted, positions, informants
 
 
 def screen(*labels):
     g=canvas()
     for key in labels:paste(g,BANK[key],*BANK['xy_'+key])
     return np.repeat(g[:,:,None],3,axis=2)
+
+
+def raise_card(a,j,n=8):
+    x=positions(n)[j]
+    a[496:521,x:x+59]=240
+    t=RAISED_RANKS[j%len(RAISED_RANKS)][1][1]
+    a[482:482+t.shape[0],x-28:x-28+t.shape[1]]=t[:,:,None]
 
 
 class Run(Vine):
@@ -253,7 +260,7 @@ class DuplicateFaces(TestCase):
         a=screen('table','wax','hand8','empty')
         b=screen('table','wax','hand8','play')
         x=positions()[6]
-        b[496:521,x:x+59]=240
+        raise_card(b,6)
         bot=Run(a,b)
         with patch('vine.read_hand',return_value=self.cards):
             with self.assertRaises(core.BotError):bot.set_selection(self.cards,(),(5,5))
@@ -375,8 +382,7 @@ class CaptureRecovery(TestCase):
         from vine_rules import Choice
         cards=tuple('AY AR QY TR TG 7B 6Y 4G'.split())
         for i in (0,1,3,4):
-            left=positions()[i]
-            self.hand[496:521,left:left+59]=240
+            raise_card(self.hand,i)
         b=self.b
         b.frames.append(screen())
         b.round,b.levels,b.read_levels=1,{},False
@@ -512,7 +518,7 @@ class RecognitionRecovery(TestCase):
     def test_preview_recovers_without_repeating_selection(self):
         from vine_rules import Choice
         picked=screen('table','wax','hand8','play')
-        for x in positions()[1:3]:picked[496:521,x:x+59]=240
+        for j in (1,2):raise_card(picked,j)
         b=self.table(picked,self.a)
         b.frames[0]=picked
         with patch('vine.plan',return_value=('',Choice('成对',(1,2),100))), \
@@ -521,6 +527,47 @@ class RecognitionRecovery(TestCase):
             b.play(self.a)
         self.assertEqual(select.call_count,1)
         self.assertEqual(b.clicks,[(817,462)])
+
+    def test_transient_preview_miss_at_click_does_not_abort(self):
+        from vine_rules import Choice
+        picked=screen('table','wax','hand8','play')
+        for j in (1,2):raise_card(picked,j)
+        b=self.table(picked,self.a)
+        b.frames[0]=picked
+        clicked=[]
+        def click(x,y,delay=.19,**kwargs):
+            check=kwargs.get('entry_check')
+            if check is not None and not check():
+                raise core.AbortRequested('未确认原手牌或出牌状态，已暂停，未重复提交')
+            clicked.append((x,y))
+            return True
+        b.click=click
+        with patch('vine.plan',return_value=('',Choice('成对',(1,2),100))), \
+             patch.object(b,'set_selection',return_value=picked), \
+             patch('vine.preview',side_effect=['成对','','成对']):
+            b.play(self.a)
+        self.assertEqual(clicked,[(817,462)])
+
+    def test_persistent_preview_mismatch_at_click_still_refuses_submit(self):
+        from vine_rules import Choice
+        picked=screen('table','wax','hand8','play')
+        for j in (1,2):raise_card(picked,j)
+        b=self.table(picked,self.a)
+        b.frames[0]=picked
+        clicked=[]
+        def click(x,y,delay=.19,**kwargs):
+            check=kwargs.get('entry_check')
+            if check is not None and not check():
+                raise core.AbortRequested('未确认原手牌或出牌状态，已暂停，未重复提交')
+            clicked.append((x,y))
+            return True
+        b.click=click
+        with patch('vine.plan',return_value=('',Choice('成对',(1,2),100))), \
+             patch.object(b,'set_selection',return_value=picked), \
+             patch('vine.preview',side_effect=['成对','','','','']):
+            with self.assertRaisesRegex(core.AbortRequested,'未确认原手牌'):
+                b.play(self.a)
+        self.assertEqual(clicked,[])
 
     def test_waiting_after_submit_does_not_send_again(self):
         b=self.table()
@@ -580,9 +627,7 @@ class SelectionRecovery(TestCase):
 
     def table(self,*picked):
         a=screen('table','wax','hand8','play' if picked else 'empty')
-        for j in picked:
-            x=positions()[j]
-            a[496:521,x:x+59]=240
+        for j in picked:raise_card(a,j)
         self.assertEqual(lifted(gray(a)),picked)
         return a
 
@@ -916,9 +961,7 @@ class DelayedClick(TestCase):
         a=screen('table','wax','hand8','play','discard')
         for x,y,w,h in ((827,455,11,13),(471,455,11,13),(1094,49,61,16),(590,65,103,18)):
             a[y:y+h,x:x+w]=np.where(np.indices((h,w))[1]%3,32,170)[:,:,None]
-        for j in (2,3,4):
-            left=positions()[j]
-            a[496:521,left:left+59]=240
+        for j in (2,3,4):raise_card(a,j)
         return a
 
     def test_delayed_table_submit_ignores_only_background_brightness(self):
@@ -974,7 +1017,7 @@ class DelayedClick(TestCase):
             self.assertEqual(delayed_click_check(old,after,pixel),('未重新读齐八张手牌',True))
         with patch('vine.read_hand',side_effect=[cards,cards[::-1]]):
             self.assertEqual(delayed_click_check(old,after,pixel),('手牌变化',False))
-        after[496:521,351:410]=241
+        raise_card(after,0)
         self.assertEqual(delayed_click_check(old,after,pixel),('选牌状态变化',False))
 
 
@@ -1046,18 +1089,18 @@ class Takeover(TestCase):
         for j,k in enumerate(names):paste(g,BANK[k],208,109+42*j)
         self.assertEqual(informants(g),names)
 
-    def test_selected_requires_a_card_face(self):
+    def test_selected_requires_a_raised_rank_not_just_brightness(self):
         g=canvas()
         x=positions()[2]
-        g[496:521,x:x+59]=186
-        self.assertEqual(lifted(g),())
         g[496:521,x:x+59]=241
+        self.assertEqual(lifted(g),())
+        t=RAISED_RANKS[2%len(RAISED_RANKS)][1][1]
+        g[482:482+t.shape[0],x-28:x-28+t.shape[1]]=t
         self.assertEqual(lifted(g),(2,))
 
     def test_reject_ambiguous_reset(self):
         a=screen('table','wax','hand8','play')
-        x=positions()[3]
-        a[496:521,x:x+59]=245
+        raise_card(a,3)
         b=Run(a)
         with self.assertRaises(core.BotError):b.run()
         self.assertEqual(b.clicks,[])
@@ -1457,7 +1500,7 @@ class Takeover(TestCase):
     def test_changed_selection_cannot_submit(self):
         a=screen('table','wax','hand8','play')
         x=positions()[2]
-        a[496:521,x:x+59]=245
+        raise_card(a,2)
         b=Run(a,a)
         with patch('vine.read_hand',return_value=tuple('ABCDEFGH')):
             with self.assertRaises(core.BotError):b.run()

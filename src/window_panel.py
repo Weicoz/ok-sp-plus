@@ -11,7 +11,7 @@ from update_ui import VERSION
 
 
 METHODS=(
-    ('WGC','WGC','默认方式，支持后台窗口采集。'),
+    ('WGC','WGC','默认方式，支持后台窗口采集（需 Windows 10 1903 及以上）。'),
     ('WGC HDR','WGC_HDR','开启 HDR 后画面过亮时可尝试。'),
     ('窗口 RenderFull','BitBlt_RenderFull','兼容模式，速度较慢，适合排查黑屏。'),
 )
@@ -26,7 +26,8 @@ def configure(p,cfg):
     if p.capture_preference not in {key for key,_,_ in METHODS}:p.capture_preference='WGC'
     Capture.preferred=p.capture_preference
     p.method.setText(dict((k,title) for k,title,_ in METHODS)[p.capture_preference])
-    p.method.setToolTip('优先截图方式。不可用时会自动回退，实际方式见窗口采集。')
+    p.method.setToolTip('优先截图方式。不可用时会自动回退，实际方式见窗口采集。'
+                       'Windows 10 1903 以下的旧系统不支持 WGC，会自动使用「窗口 RenderFull」。')
     p.show_marks=cfg.get('show_marks',True)
     p.cursor_sync=bool(cfg.get('cursor_sync',True))
     p.mouse_guard=cfg.get('mouse_guard',True)

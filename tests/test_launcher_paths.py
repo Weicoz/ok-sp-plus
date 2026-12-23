@@ -3,9 +3,35 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock,patch
 
+import numpy as np
 import entry
+
+
+class LauncherButton(unittest.TestCase):
+    def test_split_button_requires_a_unique_aligned_pair(self):
+        for left,right in [('开始','游戏'),('開始','遊戲'),('Start','GAME'),('LAUNCH','Game')]:
+            rows=[(right,1132,578),(left,1068,574)]
+            self.assertEqual(entry.classify(rows,True),entry.Cue('start',(1100,576)))
+            for extra in ('开始游戏','Updating','登入','驗證碼','选择服务器'):
+                self.assertFalse(entry.classify(rows+[(extra,1100,620)],True).point)
+            for x,y in [(1070,612),(1200,578),(1020,574),(1068,500)]:
+                self.assertFalse(entry.classify([rows[1],(right,x,y)],True).point)
+
+    def test_crop_only_after_unblocked_full_frame_miss(self):
+        frame=np.zeros((736,1296,3),np.uint8)
+        button=('开始游戏',1100,575)
+        reader=Mock()
+        reader.words.side_effect=[[],[button]]
+        self.assertEqual(entry.recognize(frame,True,reader),entry.Cue('start',button[1:]))
+        self.assertEqual(reader.words.call_args.args[1:],(870,480,1280,690,.79,2))
+        for rows in ([button,button],[('登录',640,350)],[('Updating',640,350)],[('用户协议',640,350)]):
+            reader.words.side_effect=[rows]
+            self.assertFalse(entry.recognize(frame,True,reader).point)
+        for crop in ([button,button],[button,('下载中',1100,650)],[('游戏',1132,578)]):
+            reader.words.side_effect=[[('开始',1068,574)],crop]
+            self.assertFalse(entry.recognize(frame,True,reader).point)
 
 
 class Proc:

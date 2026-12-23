@@ -6,6 +6,9 @@ can be cancelled; the verified package is installed only once the assistant is
 idle and in front, then OK-SP restarts. A source checkout only reports releases.
 """
 import logging
+from pathlib import Path
+import shutil
+import tempfile
 import os
 import re
 import threading
@@ -39,6 +42,30 @@ def newer_entries(entries, preview=False):
         if v<=current or (not preview and (v.is_prerelease or entry.get('prerelease'))):continue
         found[v]=entry
     return [found[v] for v in sorted(found,reverse=True)]
+
+
+def rollback_target(tag):
+    # Earlier archives predate the shared native launcher.
+    if not isinstance(tag,str) or not re.fullmatch(r'v\d+\.\d+\.\d+',tag):return False
+    try:return Version('0.2.15')<=Version(tag)<Version(pyappify.app_version or '')
+    except InvalidVersion:return False
+
+
+def backup_settings(panel,tag):
+    root=Path(panel.session_root)
+    base=root/'runtime'/'rollback-backups'
+    base.mkdir(parents=True,exist_ok=True)
+    dest=Path(tempfile.mkdtemp(prefix=f'{pyappify.app_version}-to-{tag}-',dir=base))
+    files=[root/'settings-standard.json',*(root/'runtime'/'sessions').glob('*/settings-standard.json')]
+    if panel.cfgpath not in files or not panel.cfgpath.is_file():
+        raise OSError('未找到当前配置，已停止回退')
+    for path in files:
+        if not path.is_file():continue
+        if not path.resolve().is_relative_to(root.resolve()):raise OSError('配置路径异常')
+        target=dest/path.relative_to(root)
+        target.parent.mkdir(parents=True,exist_ok=True)
+        shutil.copy2(path,target)
+    return dest
 
 
 def newest(entries):
@@ -151,6 +178,7 @@ class Updates(QObject):
         self.panel = panel
         self.packaged = packaged
         self.available = {}
+        self.pause_checks = False
         self.offered = None
         self.once_source = None
         self.check_job = None   # cancel event of the running check
@@ -197,12 +225,36 @@ class Updates(QObject):
             self.panel.refresh_versions(self.available,selected)
 
     def can_select(self,tag):
-        return self.packaged and tag in self.available and not (
+        return self.packaged and (tag in self.available or rollback_target(tag)) and not (
             self.check_job or self.job or self.stage or self.installing or self.closing)
 
     def select_version(self):
         tag=self.panel.history.currentData()
         if not self.can_select(tag):return
+        if rollback_target(tag):
+            if not pyappify.is_package_install():
+                self.manage_versions()
+                return
+            if self.busy():
+                self.report('请先停止任务，再回退版本。')
+                return
+            self.offered=None
+            self.prompt_timer.stop()
+            self.once_source=None
+            box=QMessageBox(self.panel)
+            box.setWindowTitle('确认回退 OK-SP')
+            box.setText(f'{pyappify.app_version} → {tag}')
+            box.setInformativeText('将从 GitHub 下载并校验完整包，备份各会话设置后安装并重启。旧版可能不支持部分新设置。')
+            pause=QCheckBox('暂停当前会话的启动检查（可在设置中恢复）',box)
+            pause.setEnabled(self.panel.auto_update.isChecked())
+            box.setCheckBox(pause)
+            confirm=box.addButton('确认回退',QMessageBox.AcceptRole)
+            box.setDefaultButton(box.addButton('取消',QMessageBox.RejectRole))
+            box.exec()
+            if box.clickedButton()!=confirm or not self.can_select(tag) or self.busy():return
+            self.pause_checks=pause.isChecked()
+            self.download(tag,source='github')
+            return
         self.offered=self.available[tag]
         self.report(f"已选择 {tag}，助手空闲后确认安装。")
         self.prompt_timer.start()
@@ -449,9 +501,18 @@ class Updates(QObject):
         self.install_timer.stop()
         version, job_path = self.stage
         self.installing = True
+        paused=False
         try:
+            if rollback_target(version):
+                dest=backup_settings(self.panel,version)
+                self.panel.note(f'回退设置已备份到 {dest}')
+                if self.pause_checks and self.panel.auto_update.isChecked():
+                    self.panel.auto_update.setChecked(False)
+                    paused=True
+                    if self.panel.config_write_blocked:raise OSError('无法保存启动检查设置')
             start_install(job_path)
-        except OSError as e:
+        except (OSError,RuntimeError,ValueError) as e:
+            if paused:self.panel.auto_update.setChecked(True)
             self.installing = False
             self.stage = None
             self.refresh_choices()

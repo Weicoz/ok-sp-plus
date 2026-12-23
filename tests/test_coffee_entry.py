@@ -553,3 +553,15 @@ class CoffeeEntry(unittest.TestCase):
         with self.assertRaisesRegex(core.BotError,'重新挑战'):
             self.task.replay(end)
         self.b.click.assert_not_called()
+
+    def test_settlement_diagnostics_keeps_last_frame_after_stop(self):
+        frame=scene('complete','claim','chest')
+        self.task.last_frame=frame
+        self.task.v=Mock()
+        self.task.v.words.return_value=[('营业完成',600,300)]
+        self.b.grab.side_effect=core.AbortRequested('事务已停止')
+        with patch('affairs.core.log.error') as error:
+            self.task.settlement_diagnostics()
+        messages=[' '.join(map(str,call.args)) for call in error.call_args_list]
+        self.assertTrue(any('改用最后一张已读画面' in message for message in messages))
+        self.assertTrue(any('画面分类=' in message for message in messages))

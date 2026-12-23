@@ -39,6 +39,43 @@ class Details(TestCase):
         v.words.return_value=[('永恒与瞬息·阶',1033,81)]
         self.assertIsNone(dv.detail_title(v,None))
 
+    def test_dropped_title_glyph_is_recovered(self):
+        # The live v0.2.21 OCR reads 凶手的执意 as 凶的执意 (the stylised 手 is dropped).
+        v=Mock()
+        v.words.return_value=[('凶的执意·二阶',1033,81)]
+        self.assertEqual(dv.detail_title(v,None),('凶手的执意',2))
+
+    def test_ocr_tier_aliases_and_separators(self):
+        for raw,expected in (('凶的执意-仁阶',('凶手的执意',2)),
+                             ('凶的执意▪二阶',('凶手的执意',2)),
+                             ('凶的执意·二阶',('凶手的执意',2)),
+                             ('凶手的执意·二阶',('凶手的执意',2))):
+            with self.subTest(raw=raw):
+                v=Mock()
+                v.words.return_value=[(raw,1033,81)]
+                self.assertEqual(dv.detail_title(v,None),expected)
+
+    def test_lone_dash_cannot_supply_missing_tier(self):
+        for dash in ('—','–'):
+            self.assertIsNone(dv._parse_detail_title('凶的执意'+dash+'阶'))
+            self.assertEqual(dv._parse_detail_title('凶的执意·'+dash+'阶'),('凶手的执意',1))
+
+    def test_ambiguous_low_similarity_title_is_rejected(self):
+        for raw in ('凶的意·二阶','狼的执意·二阶','实验·二阶'):
+            with self.subTest(raw=raw):
+                v=Mock()
+                v.words.return_value=[(raw,1033,81)]
+                self.assertIsNone(dv.detail_title(v,None))
+
+    def test_contrast_enhancement_recovers_missing_tier(self):
+        v=Mock()
+        def words(img,x,y,r,b,threshold,scale):
+            if x==0:return [('凶手的执意·二阶',210,42)]
+            return [('凶的执意·阶',1033,81)]
+        v.words.side_effect=words
+        img=np.zeros((720,1280,3),np.uint8)
+        self.assertEqual(dv.detail_title(v,img),('凶手的执意',2))
+
     def test_switch_waits_for_new_target_and_rechecks_cost(self):
         plan=dv.Plan(group='重案回顾',name='告别与焚毁',budget=60,tier=3)
         from daily import Ledger

@@ -102,6 +102,117 @@ class Flow(unittest.TestCase):
     setUpClass=classmethod(test_task_plan.Dispatch.setUpClass.__func__)
     setUp=test_task_plan.Dispatch.setUp
 
+    def test_manual_daily_explains_queue_block_without_leaving_tasks(self):
+        q,p=self.q,self.p
+        q.j.order=['daily']
+        q.j.begin()
+        q.j.dispatch()
+        p.daily_spend.setChecked(True)
+        with patch.object(p,'switchTo') as switch:
+            p.start_daily()
+            self.assertIn('运行与恢复',p.daily_status.text())
+            q.j.accounts.open('daily',{'energy':60}).reserve('energy',30)
+            p.start_daily()
+            self.assertIn('资源与账单',p.daily_status.text())
+            self.assertEqual(q.j.accounts.pending,('daily','energy',30))
+            q.j.blocked=True
+            p.start_daily()
+            self.assertIn('queue.json',p.daily_status.text())
+            switch.assert_not_called()
+        self.daily.assert_not_called()
+        self.assertEqual(q.j.active,'daily')
+
+    def test_manual_vine_stays_on_task_until_queue_reviewed(self):
+        q,p=self.q,self.p
+        q.j.order=['vine']
+        q.j.begin()
+        q.j.dispatch()
+        with patch.object(p,'switchTo') as switch:
+            p.vine_go.click()
+            switch.assert_not_called()
+            self.assertIn('运行与恢复',p.vine_status.text())
+            self.assertIn('红藤秘弈',p.events.item(0).text())
+            self.assertIn('红藤秘弈未启动',p.status.text())
+            self.assertIn('红藤秘弈未启动',p.summary.text())
+            q.j.accounts.open('vine',{'leisure':5}).reserve('leisure',5)
+            p.vine_go.click()
+            self.assertIn('资源与账单',p.vine_status.text())
+            self.assertEqual(q.j.accounts.pending,('vine','leisure',5))
+            q.j.blocked=True
+            p.vine_go.click()
+            self.assertIn('queue.json',p.vine_status.text())
+            switch.assert_not_called()
+        self.assertEqual(q.j.active,'vine')
+        self.coffee.assert_not_called()
+        self.assertFalse(p.brewing)
+        self.assertFalse(p.vine_active)
+
+    def test_manual_vine_starts_without_pending_queue(self):
+        self.p.vine_go.click()
+        self.coffee.assert_called_once()
+        self.assertTrue(self.p.vine_active)
+        self.p.coffee_done('测试结束')
+
+    def test_vine_advice_also_stays_on_task_until_queue_reviewed(self):
+        q,p=self.q,self.p
+        q.j.order=['vine']
+        q.j.begin()
+        q.j.dispatch()
+        with patch.object(p,'switchTo') as switch:
+            p.vine_tip.click()
+            switch.assert_not_called()
+            self.assertIn('运行与恢复',p.vine_status.text())
+        self.coffee.assert_not_called()
+        self.assertFalse(p.vine_active)
+        self.assertEqual(q.j.active,'vine')
+
+    def test_manual_coffee_stays_on_task_until_queue_reviewed(self):
+        q,p=self.q,self.p
+        q.j.order=['coffee']
+        q.j.begin()
+        q.j.dispatch()
+        with patch.object(p,'switchTo') as switch:
+            p.brew.click()
+            switch.assert_not_called()
+            self.assertIn('运行与恢复',p.fee_hint.text())
+            self.assertIn('咖啡工坊未启动',p.status.text())
+            self.assertIn('咖啡工坊未启动',p.summary.text())
+            self.assertIn('咖啡工坊',p.events.item(0).text())
+            q.j.accounts.open('coffee',{'leisure':5}).reserve('leisure',5)
+            p.brew.click()
+            self.assertIn('资源与账单',p.fee_hint.text())
+            self.assertEqual(q.j.accounts.pending,('coffee','leisure',5))
+            q.j.blocked=True
+            p.brew.click()
+            self.assertIn('queue.json',p.fee_hint.text())
+            switch.assert_not_called()
+        self.coffee.assert_not_called()
+        self.assertFalse(p.brewing)
+        self.assertEqual(q.j.active,'coffee')
+
+    def test_manual_hotel_stays_on_task_until_queue_reviewed(self):
+        q,p=self.q,self.p
+        q.j.order=['hotel']
+        q.j.begin()
+        q.j.dispatch()
+        with patch.object(p,'switchTo') as switch:
+            p.hotel_go.click()
+            switch.assert_not_called()
+            self.assertIn('运行与恢复',p.hotel_status.text())
+            self.assertIn('希尔伯特旅馆未启动',p.status.text())
+            self.assertIn('希尔伯特旅馆未启动',p.summary.text())
+            self.assertIn('希尔伯特旅馆',p.events.item(0).text())
+            q.j.accounts.open('hotel',{'energy':60}).reserve('energy',30)
+            p.hotel_go.click()
+            self.assertIn('资源与账单',p.hotel_status.text())
+            self.assertEqual(q.j.accounts.pending,('hotel','energy',30))
+            q.j.blocked=True
+            p.hotel_go.click()
+            self.assertIn('queue.json',p.hotel_status.text())
+            switch.assert_not_called()
+        self.assertFalse(p.hotel_active)
+        self.assertEqual(q.j.active,'hotel')
+
     def transfer(self,previous):
         q=self.q
         self.locate.return_value=42

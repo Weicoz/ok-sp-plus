@@ -17,6 +17,35 @@ class RecoveryTests(unittest.TestCase):
             rows[33]=[]
             self.assertEqual(room_objective(None,self.v,self.img),'')
 
+    def test_embers_low_progress_door_hud_uses_ocr_instead_of_timed_battle(self):
+        from hotel import room_objective
+        rows={20:[('6/12',55,111),('640',85,151),('辉煌岁月层级难度IV',103,171),
+                  ('选择一扇门进入下一房间',128,204)],
+              33:[('选择一扇门进入下一房间',128,204)]}
+        self.v.words.side_effect=lambda img,x,*args:rows.get(x,[])
+        scores={'progress':.69,'level':.75,'exit':.80,'doors':.56}
+        with patch('hotel.score',side_effect=lambda g,k:scores.get(k,0)),patch('hotel.timed_battle',return_value=''):
+            # Frame measured from the 23:29 recording: progress template .69
+            # hides the door objective, leaving Hotel on "等待限时战斗".
+            self.assertEqual(room_objective(None,self.v,self.img),'doors')
+            rows[33]=[]
+            self.assertEqual(room_objective(None,self.v,self.img),'')
+            rows[33]=[('选择一扇门进入下一房间',128,204)]
+            rows[20][0]=('12/8',55,111)
+            self.assertEqual(room_objective(None,self.v,self.img),'')
+            rows[20][0]=('6/12',55,111)
+            scores['exit']=.50
+            self.v.words.reset_mock()
+            self.assertEqual(room_objective(None,self.v,self.img),'')
+            self.v.words.assert_not_called()
+            scores['exit']=.80
+            rows[20]=rows[20][:2]
+            self.assertEqual(room_objective(None,self.v,self.img),'')
+        with patch('hotel.score',side_effect=lambda g,k:scores.get(k,0)),patch('hotel.timed_battle',return_value='normal'):
+            rows[20]=[('6/12',55,111),('640',85,151),('辉煌岁月层级难度IV',103,171),
+                      ('选择一扇门进入下一房间',128,204)]
+            self.assertEqual(room_objective(None,self.v,self.img),'')
+
     def test_weekly_overlay_dismissed_once_without_losing_saved_room(self):
         r=DoorRecovery()
         r.phase,r.floor,r.context,r.deadline='save',9,self.context,60

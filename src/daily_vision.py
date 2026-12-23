@@ -1,5 +1,6 @@
 """Silver Palace daily pages and F2 training checks. Coordinates use 1280 x 720."""
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from training_batch import TrainingBatch
 from project_paths import ASSETS
 import re
@@ -193,10 +194,20 @@ def estate_roster(g):
     return ('pick'+str(count+1),*available[0])
 
 
+def _estate_income_visible(img,g,reader):
+    if has(g,'estate_income',.82):return True
+    if reader is None:return False
+    try:
+        rows=reader.words(img,160,50,330,102,.80,2)
+        text=''.join(re.sub(r'\s+','',s) for s,_,_ in rows)
+    except Exception:return False
+    return '当前可领取' in text or ('可领取' in text and len(text)<=8)
+
+
 def estate_action(img,reader,claimed=False,income_pending=False,started=False):
     g=gray(img)
-    if income_pending and has(g,'got') and has(g,'dismiss',.68):
-        return ('income_close',640,661)
+    if income_pending and has(g,'got'):
+        return ('income_close',640,661) if has(g,'dismiss',.68) else None
     state=estate_page(g)
     if state=='estate_report':
         # Clicking the completed icon can go straight to the report.
@@ -206,11 +217,11 @@ def estate_action(img,reader,claimed=False,income_pending=False,started=False):
         if any(_COST.search(s) for s,_,_ in rows):return ('manual',0,0)
         return ('repeat',810,659)
     if state=='estate_city':
+        if _estate_income_visible(img,g,reader):
+            return ('income',237,76)
         if started:
             if has(g,'estate_icon') and not has(g,'estate_done_note'):return ('verify',1225,110)
             return None
-        if not income_pending and has(g,'estate_income',.82):
-            return ('income',237,76)
         return ('open',1225,110)
     if income_pending:return None
     if state=='estate_team':return estate_roster(g)
@@ -385,23 +396,70 @@ def stage_reward(img):
     pt=locate(gray(img),'plan_claim',(22,510,1245,615),.82)
     return pt if pt and red(img,pt[0]+101,pt[1]-269,12) else ()
 
+def _prompt_word(g,key):
+    # A partially covered native caption needs the separate key + stroke check.
+    threshold=.74 if key=='open_dim' else .69
+    scales=(1.15,1.25,1.35,1.5,.9,.8,1.65,1.8,2.)
+    if key=='take':
+        threshold=.50
+        scales=(1.,.95,.9,.85,.8,1.05,1.1,1.15,1.2,1.25,1.3,1.35,
+                1.4,1.5,1.6,1.65,1.7,1.8,1.9,2.,2.2)
+    native=(710,360,789,393) if key=='open_dim' else (694,357,800,397)
+    return (locate(g,key,native,threshold) or
+            _scaled_match(g,key,(665,338,835,418),threshold,scales))
+
+
+def _scaled_match(g,key,box,threshold,scales):
+    """Match a prompt template across the HUD/keycap scales in current builds."""
+    t0=T[key]; x,y,r,b=box; roi=g[y:b,x:r]
+    for scale in scales:
+        t=t0 if scale==1 else cv2.resize(t0,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+        h,w=t.shape
+        if roi.shape[0]<h or roi.shape[1]<w:continue
+        _,score,_,(u,v)=cv2.minMaxLoc(cv2.matchTemplate(roi,t,cv2.TM_CCOEFF_NORMED))
+        if score>=threshold and roi[v:v+h,u:u+w].std()>=max(3,.30*t.std()):
+            return x+u+w//2,y+v+h//2
+    return None
+
+
+def _keycap(g,box=(611,352,651,398),threshold=.58):
+    """The reward/gate F can be larger and gold after a HUD scale change."""
+    point=locate(g,'key',box,.70) or locate(g,'key_dim',box,.70)
+    if point:return point
+    x,y,r,b=box; roi=g[y:b,x:r]
+    for name in ('key','key_dim'):
+        t0=T[name]
+        for size in range(14,41):
+            t=t0 if size==t0.shape[0] else cv2.resize(t0,(size,size),interpolation=cv2.INTER_AREA)
+            h,w=t.shape
+            if roi.shape[0]<h or roi.shape[1]<w:continue
+            _,score,_,(u,v)=cv2.minMaxLoc(cv2.matchTemplate(roi,t,cv2.TM_CCOEFF_NORMED))
+            if score>=threshold and roi[v:v+h,u:u+w].std()>=max(3,.30*t.std()):
+                return x+u+w//2,y+v+h//2
+    return None
+
+
 def _occluded_gate_f(img):
     # Quest distances and markers can cover the keycap border. Match the
     # gold letter itself with reduced weight on white overlay text.
     roi=img[357:395,611:651].astype(np.float32)
     gold=roi[:,:,2]-.7*roi[:,:,0]
-    glyph=T['key'][1:-1,4:15].astype(np.float32)
-    _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(gold,glyph,cv2.TM_CCOEFF_NORMED))
-    if score>=.80 and gold[y:y+16,x:x+11].std()>=10:
-        return 611+x+5,357+y+8
+    glyph0=T['key'][1:-1,4:15].astype(np.float32)
+    for scale in (1.0,1.15,1.25,1.35,1.45,1.55,1.7,1.85):
+        glyph=cv2.resize(glyph0,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+        h,w=glyph.shape
+        if h>gold.shape[0] or w>gold.shape[1]:continue
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(gold,glyph,cv2.TM_CCOEFF_NORMED))
+        if score>=.68 and gold[y:y+h,x:x+w].std()>=6:
+            return 611+x+w//2,357+y+h//2
 
 def open_prompt(img,reader=None):
     """Distinguish an unreadable key at the gate from a missing action."""
     g=gray(img)
-    word=locate(g,'open',(694,357,800,397),.69) or locate(g,'open_dim',(710,360,789,393),.74)
+    word=_prompt_word(g,'open') or _prompt_word(g,'open_dim')
     key=None
     if interaction_label()=='F':
-        key=locate(g,'key',(611,352,651,398),.70) or locate(g,'key_dim',(611,352,651,398),.70)
+        key=_keycap(g)
         if not word and not key:return None
         if word and not key:key=_occluded_gate_f(img)
     if not key and reader is not None and interaction_badge(img,reader):
@@ -430,9 +488,21 @@ def prompt(img,kind,reader=None):
     if kind=='open':return open_prompt(img,reader)=='open'
     if kind!='take':return False
     g=gray(img)
-    if not locate(g,kind,(694,357,800,397),.69):return False
-    if interaction_label()!='F':return interaction_badge(img,reader)
-    return any(locate(g,k,(611,352,651,398),.70) for k in ('key','key_dim'))
+    word=_prompt_word(g,kind)
+    f=interaction_label()=='F'
+    key=_keycap(g) if f else None
+    if not word and f and key is not None:
+        # The template score for 领取奖励 is highly sensitive to a 1-3 px
+        # capture alignment change. Once the F keycap is confirmed, OCR is a
+        # reliable second opinion for this short, fixed caption.
+        try:rows=reader.words(img,660,338,840,418,.82,2) if reader is not None else ()
+        except Exception:rows=()
+        hits=[(x,y) for text,x,y in rows
+              if re.sub(r'\s+','',text) in ('领取奖励','领取奖励。','领取奖励!','领取奖励！')]
+        if len(hits)==1:word=hits[0]
+    if not word:return False
+    if not f:return interaction_badge(img,reader)
+    return bool(key and abs(key[1]-word[1])<=10)
 
 def weekly_complete(img):
     # The arena has no world minimap. Require both the objective and exit HUD.
@@ -581,6 +651,32 @@ def cost(v,img,result=False):
                  and (m:=re.fullmatch(r'消耗:?(30|60)',number(s)))]
         if len(amounts)==1:return int(amounts[0])
 
+_TIER_VALUE={'一':1,'—':1,'–':1,'二':2,'仁':2,'三':3,'四':4,'五':5,'六':6}
+
+
+def _title_name(text):
+    """Accept a unique near-match when OCR drops a stylised title glyph."""
+    text=text.strip(' ·•.・-–—▪')
+    if text in ALL_NAMES:return text
+    ranked=sorted(((SequenceMatcher(None,text,name).ratio(),name) for name in ALL_NAMES),
+                  reverse=True)
+    if len(ranked)>=2 and ranked[0][0]>=.78 and ranked[0][0]-ranked[1][0]>=.20:
+        return ranked[0][1]
+    return None
+
+
+def _parse_detail_title(title):
+    # OCR also turns 二 into 仁, drops the thin 一/二, or uses a hyphen/dot.
+    m=re.fullmatch(r'(.+?)[-–—·•.・▪]?(一|二|三|四|五|六|仁|—|–)阶',title.strip())
+    if not m:return None
+    # A lone dash may just be the separator with the tier lost.
+    if m[2] in ('—','–') and m.start(2)==m.end(1):return None
+    name=_title_name(m[1])
+    tier=_TIER_VALUE.get(m[2])
+    if name and tier:return name,tier
+    return None
+
+
 def detail_title(v,img):
     # Thin strokes of 一/二 can disappear during downsampling. Change the
     # sampling grid, but never infer the missing rank from the requested one.
@@ -588,9 +684,24 @@ def detail_title(v,img):
         rows=sorted((x,y,number(s)) for s,x,y in v.words(img,*box,.75,scale)
                     if abs(y-81)<=13 and 955<=x<=1220)
         if not rows or len(rows)>3 or max(r[1] for r in rows)-min(r[1] for r in rows)>6:continue
-        title=''.join(r[2] for r in rows)
-        m=re.fullmatch(r'(.+?)[·•.・]?(一阶|二阶|三阶|四阶|五阶|六阶)',title)
-        if m and m[1] in ALL_NAMES:return m[1],TIER.index(m[2])
+        parsed=_parse_detail_title(''.join(r[2] for r in rows))
+        if parsed:return parsed
+    # The stylised 手 in 凶手的执意 can be skipped by the recogniser. A
+    # contrast-enhanced pass restores it while keeping the same strict title
+    # and tier checks (no guessing from the requested difficulty).
+    if not isinstance(img,np.ndarray):return None
+    for box in ((952,56,1192,113),(939,54,1254,109)):
+        x,y,r,b=box
+        roi=img[y:b,x:r]
+        if not roi.size:continue
+        try:enhanced=cv2.detailEnhance(roi,sigma_s=10,sigma_r=.15)
+        except (AttributeError,cv2.error):return None
+        for scale in (2,2.5):
+            rows=sorted((x,y,number(s)) for s,x,y in
+                        v.words(enhanced,0,0,roi.shape[1],roi.shape[0],.75,scale))
+            if not rows or len(rows)>3 or max(r[1] for r in rows)-min(r[1] for r in rows)>8:continue
+            parsed=_parse_detail_title(''.join(r[2] for r in rows))
+            if parsed:return parsed
 
 def detail(v,img,diagnostics=None):
     def missing(field):
@@ -836,7 +947,11 @@ def map_cost(v,img,evidence=None):
         # Misaligned fragments or icon noise need a new observation. Keep
         # the numeric evidence above, including on a rejected line.
         if max(y for x,y,s in rows)-min(y for x,y,s in rows)>7:continue
-        if re.fullmatch(r'消耗[精体]力:?[^0-9]?(30|60)',line):return int(seen)
+        if re.fullmatch(r'消耗[精体]力:?[^0-9]?(30|60)',line):
+            # Joining unrelated boxes across the icon can invent a fee.
+            # Confirm split digits in the amount crop, keeping seen as a veto.
+            if rows[-1][2].endswith(seen):return int(seen)
+            if abs(rows[0][0]-1055)<=24:anchored=True
         if re.fullmatch(r'消耗[精体]力:?[^0-9]?',line) and abs(rows[0][0]-1055)<=24:
             anchored=True
 
@@ -847,10 +962,15 @@ def map_cost(v,img,evidence=None):
         if not label or not re.fullmatch(r'消耗[精体]力:?', ''.join(s for x,y,s in label)):return None
         if abs(label[0][0]-1055)>26:return None
     digits=read('金额',(1113,598,1153,631),5,.85)
-    if len(digits)==1:
+    if len(digits)==2:
+        (x,y,a),(u,t,b)=digits
+        if len(a)!=1 or len(b)!=1 or abs(y-t)>4 or not 5<=u-x<=15:return None
+        x,s=(x+u)/2,a+b
+    elif len(digits)==1:
         x,y,s=digits[0]
-        if seen and s!=seen:return None
-        if s in ('30','60') and abs(x-1128)<=10:return int(s)
+    else:return None
+    if seen and s!=seen:return None
+    if s in ('30','60') and abs(x-1128)<=10:return int(s)
 
 
 def travel(v,img,plan,evidence=None):

@@ -141,6 +141,16 @@ def build_settings(p,cfg):
     field(box,'自动领取小月卡','所有账号共用开关，按区服和 UID 记录，刷新时间见「区服设置」。关闭后遇到小月卡会暂停并提醒手动处理，普通奖励照常继续。',saved('monthly_prompt','自动领取小月卡'))
     box=section('运行日志')
     field(box,'本地记录','查看任务进度和异常提示。',control(Icon.HISTORY,'查看日志',lambda:p.switchTo(p.pages['logs'])))
+    # Session-only: never written to the settings file, so every start is quiet.
+    p.detail_switch=toggle(False,'详细模式')
+    p.detail_switch.checkedChanged.connect(lambda on:p.set_detail_mode(on))
+    field(box,'详细模式','记录旅馆识别、选门与恢复的逐帧判据，供排查使用。每次启动都默认关闭，需要时手动开启，重启后失效。',
+          p.detail_switch)
+    p.detail_warning=label('启用后会产生大量日志，一般不要开启。',13,ink='danger',wrap=True)
+    p.detail_warning.setContentsMargins(16,0,16,10)
+    box.addWidget(p.detail_warning)
+    p.detail_reveal=control(Icon.FOLDER,'打开详细日志',lambda:p.reveal_detail_log())
+    field(box,'详细日志文件','在资源管理器中定位本次的详细日志；未开启详细模式时会打开日志目录。',p.detail_reveal)
     if getattr(p,'lumine',False):
         field(box,'演示采集','查看本地演示记录和训练权重。',control(Icon.FOLDER,'打开目录',lambda:os.startfile(str(ROOT/'demos'))))
     rail.addStretch()

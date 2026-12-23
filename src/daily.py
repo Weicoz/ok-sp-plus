@@ -592,7 +592,7 @@ class RewardApproach:
                             self.moves+=1
                             route.send('left' if pos[0]<640 else 'right',delay=.15)
                             return False
-                        if self.turns>=96:raise RuntimeError('未能对准奖励点，已停止转向')
+                        if self.turns>=120:raise RuntimeError('未能对准奖励点，已停止转向')
                         self.turns+=1
                         if background:
                             if self.turn_origin and abs(pos[0]-self.turn_origin[0])<9 and abs(pos[1]-self.turn_origin[1])<9:
@@ -609,7 +609,7 @@ class RewardApproach:
                         route.send('turn_left' if pos[0]<640 else 'turn_right',pos,.12)
                     else:
                         self.turn_origin=None
-                        if self.moves>=28:raise RuntimeError('未能靠近奖励点，已停止移动')
+                        if self.moves>=36:raise RuntimeError('未能靠近奖励点，已停止移动')
                         self.moves+=1
                         # The badge sticks to the top of the HUD arc at close
                         # range. A long stride here can cross the entire F zone.
@@ -916,32 +916,66 @@ class Route:
         self.page(source)
         self.free+=1
 
-    def estate(self,initial='world'):
+    def estate(self,initial='world',*,income_retry=False):
         self.note('一键派遣 · 检查协助总览')
-        if initial not in dv.ESTATE:
+        if initial=='estate_list':
+            # Leave the assistance overview and enter 城市地产 from the menu so
+            # the left-top property income is not skipped on list-page takeovers.
+            self.note('一键派遣 · 从协助总览返回城市地产领取收益')
+            self.home()
+            self.menu('estate')
+            initial='estate_city'
+        elif initial not in dv.ESTATE:
             self.menu('estate')
         sent=set()
+        income_clicks=0
+        income_counted=False
+        income_done=False
         started=False
         collected=False
-        for _ in range(12):
+        for _ in range(20):
             def read(img):
                 action=dv.estate_action(img,self.reader,'collect' in sent,
-                                        'income' in sent and 'open' not in sent,started)
-                if not action or action[0] in sent:return None
+                                        'income' in sent and not income_done,started)
+                if not action:return None
+                if income_retry and action[0] not in ('income','income_close','open','busy','manual'):
+                    return None
+                if action[0]=='income':
+                    if income_clicks<2:return action
+                    raise RuntimeError('一键派遣 · 已两次点击左上角地产收益，仍未确认领取，已暂停')
+                if action[0] in sent:return None
                 # After dispatch, the only accepted transition is an active
                 # countdown with 召回. Do not issue another team or repeat.
-                if started and action[0] not in ('busy','verify'):return None
+                if started and action[0] not in ('busy','verify','income_close'):return None
                 return action
             op,x,y=self.stable(read,'一键派遣 · 未确认协助画面，未重复派遣或召回',timeout=15)
+            if op=='income':income_clicks+=1
+            if op=='income_close':income_done=True
             if op=='open' and 'income' in sent:
                 self.note('一键派遣 · 已检查左上角收益，继续右侧协助')
-                if 'income_close' in sent:self.free+=1
+            if 'income' in sent and not income_counted and op in ('open','verify','busy'):
+                income_counted=True
+                self.free+=1
+            if 'income' in sent and op in ('open','verify','busy'):
+                income_done=True
+            if income_retry and op in ('open','busy'):
+                # This pass only revisits 城市地产 to collect the left-top
+                # income; never open the assistance list or dispatch again.
+                self.home()
+                return
             if 'collect' in sent and not collected and op in ('dismiss','offer','repeat','busy'):
                 collected=True
                 self.free+=1
             if op=='busy':
                 self.note('一键派遣 · '+('派遣成功，已确认进行中' if started else '队伍正在协助，跳过'))
                 self.home()
+                if 'income' not in sent and not income_retry:
+                    # Starting from the report / team page can finish dispatch
+                    # before we ever see 城市地产. Re-enter once from the world
+                    # to collect its top-left income; the active team is left
+                    # untouched and the second pass cannot dispatch again.
+                    self.note('一键派遣 · 返回城市地产补领左上角地产收益')
+                    Route.estate(self,'world',income_retry=True)
                 return
             if op=='manual':
                 if dv.navigation(self.frame())=='estate_list':

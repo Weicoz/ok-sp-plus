@@ -6,6 +6,7 @@ import psutil
 from update_ui import VERSION, RELEASES
 from actions import DEFAULTS
 from PySide6.QtCore import Qt, QTimer, QSignalBlocker
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout
 from qfluentwidgets import (FluentIcon as Icon, CheckBox, ComboBox, SpinBox, ListWidget,
                             Theme, setTheme, setThemeColor)
@@ -486,10 +487,80 @@ def logs(p):
         entries=ListWidget()
         entries.setMinimumHeight(178)
         entries.setWordWrap(True)
-        form(box,Icon.HISTORY,name,widget=control(Icon.BROOM,'清空',entries.clear))
+        row=form(box,Icon.HISTORY,name)
+        amount=number(1,100,20)
+        amount.setFixedWidth(72)
+        amount.setToolTip('复制最近多少条记录，1-100')
+        amount.setAccessibleName(name+' · 复制条数')
+        copy=Button('secondary','复制图片',Icon.COPY,
+                    lambda checked=False,src=entries,n=amount:copy_log_image(p,src,n.value()),32)
+        copy.setToolTip('把最近记录渲染成图片放进剪贴板，字号 14')
+        copy.setAccessibleName(name+' · 复制图片')
+        export=Button('secondary','导出诊断包',Icon.DOWNLOAD,lambda checked=False:export_diagnostics(p),32)
+        export.setToolTip('等同于「开发 · 诊断」的导出诊断包')
+        export.setAccessibleName(name+' · 导出诊断包')
+        row.addWidget(amount)
+        row.addWidget(copy)
+        row.addWidget(export)
+        row.addWidget(control(Icon.BROOM,'清空',entries.clear))
         box.addWidget(entries,1)
         stack.setStretchFactor(box.parentWidget(),1)
         setattr(p,attr,entries)
+
+
+def log_image(rows,size=14):
+    """Render log lines as a flat image so they can be pasted elsewhere."""
+    lines=[str(row) for row in rows]
+    face=QFont('Microsoft YaHei UI')
+    face.setPixelSize(size)
+    metrics=QFontMetrics(face)
+    padding=16
+    width=max([metrics.horizontalAdvance(line) for line in lines] or [240])+padding*2
+    width=min(max(width,240),2000)
+    height=metrics.height()*len(lines)+padding*2
+    picture=QPixmap(width,height)
+    picture.fill(QColor('#ffffff'))
+    painter=QPainter(picture)
+    painter.setFont(face)
+    painter.setPen(QColor('#1a1a1a'))
+    y=padding+metrics.ascent()
+    for line in lines:
+        painter.drawText(padding,y,metrics.elidedText(line,Qt.ElideRight,width-padding*2))
+        y+=metrics.height()
+    painter.end()
+    return picture
+
+
+def _tell(p,message):
+    note=getattr(p,'note',None)
+    if callable(note):note(message)
+
+
+def copy_log_image(p,widget,count):
+    rows=_log_rows(widget,count)
+    if not rows:
+        _tell(p,'没有可复制的日志')
+        return
+    QApplication.clipboard().setPixmap(log_image(rows))
+    _tell(p,f'已复制最近 {len(rows)} 条日志到剪贴板')
+
+
+def _log_rows(widget,count):
+    if widget is None:
+        return []
+    try:
+        total=min(widget.count(),count)
+        return [widget.item(i).text() for i in range(total)]
+    except Exception:
+        return []
+
+
+def export_diagnostics(p):
+    tools=getattr(getattr(p,'suite',None),'tools',None)
+    if tools is None:
+        _tell(p,'诊断工具尚未就绪')
+        return
+    tools.export_diagnostics()
 
 
 def settings(p,cfg):

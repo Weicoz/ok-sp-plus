@@ -1261,8 +1261,25 @@ class Vine:
         self.wait(ready_to_submit,'手牌、选中状态或按钮已变化，未提交',2)
         self.last_play=nums,cards
         def still_ready():
-            a=self.sample()
-            return ready_to_submit(a,gray(a)) and (discard or preview(self.v,a)==move.name)
+            # A single transition/OCR frame must not abort an otherwise
+            # verified play. Re-check briefly; only a page/selection that
+            # stays wrong is refused (and still never pressed).
+            deadline=time.monotonic()+.6
+            while True:
+                a=self.sample(); g=gray(a)
+                page=stage(g)
+                picked=lifted(g)
+                hand=read_hand(a,allow_selected=True,known=cards)
+                button=match(g,action,.73)
+                shown=None if discard else preview(self.v,a)
+                if (page=='table' and picked==move.picks and button
+                        and hand==cards and (discard or shown==move.name)):
+                    return True
+                if time.monotonic()>=deadline:
+                    core.log.warning('红藤提交前核对未通过 · 回合=%s 页面=%r 选中=%r 期望=%r 按钮=%s 手牌=%r 预览=%r 期望=%r',
+                                     current,page,picked,move.picks,button,hand,shown,move.name)
+                    return False
+                self.pause(.08)
         if self.click(*SUBMIT_POINTS[action],delay=1.25 if discard else 1.0,entry_check=still_ready) is False:
             raise core.AbortRequested('未确认原手牌或出牌状态，已暂停，未重复提交')
         if 'orphan' in effects and move.name=='散证' and len(move.picks)==5:

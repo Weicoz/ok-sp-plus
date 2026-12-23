@@ -7,6 +7,7 @@ from PySide6.QtWidgets import QLineEdit
 from qfluentwidgets import ComboBox, FluentIcon as Icon
 
 from panel_kit import Button, label, layout, scroll, surface
+import detail_log
 import screen
 
 
@@ -108,6 +109,8 @@ def enter(root,name,identity,packaged):
     folder=directory(root,name)
     logs=folder/'runtime'
     logs.mkdir(parents=True,exist_ok=True)
+    # The new panel starts with its detail switch off, even on profile reload.
+    detail_log.stop()
     if packaged:
         old=sys.stdout
         sys.stdout=sys.stderr=open(logs/'assistant.log','a',encoding='utf8',buffering=1)

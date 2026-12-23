@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from PySide6.QtWidgets import QApplication
+import detail_log
 import sessions
 
 
@@ -284,6 +285,22 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(
             self.bind_game.call_args_list,
             [call(first), call(second), call(None)])
+
+    def test_enter_closes_previous_detail_log_and_requires_opt_in(self):
+        self.addCleanup(detail_log.stop)
+        original = Path(detail_log.start(self.root))
+        with patch.dict(sys.modules, {'simple_combat': Mock()}):
+            folder, logs = sessions.enter(self.root, 'alpha', (11, 101, 1.25), False)
+            self.assertFalse(detail_log.enabled())
+            detail_log.log('before opt-in')
+            self.assertFalse((logs / 'detail.log').exists())
+            self.assertEqual(Path(detail_log.start(folder)), logs / 'detail.log')
+            detail_log.log('alpha-only')
+            sessions.enter(self.root, '', None, False)
+        self.assertFalse(detail_log.enabled())
+        self.assertNotIn('before opt-in', original.read_text(encoding='utf8'))
+        self.assertNotIn('alpha-only', original.read_text(encoding='utf8'))
+        self.assertIn('alpha-only', (logs / 'detail.log').read_text(encoding='utf8'))
 
     def test_enter_named_session_requires_binding(self):
         forget = Mock()

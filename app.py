@@ -28,6 +28,7 @@ from daily_vision import Plan as DailyPlan, DEFAULT_GROUP, DEFAULT_NAME, DEFAULT
 from entry import AUTH,STOP
 import launcher_ui
 import server_profile
+import detail_log
 from dataclasses import asdict
 from vine import VinePlan
 from vine_rules import DEFAULT_STRATEGY
@@ -193,6 +194,7 @@ class Panel(Shell):
         self.enable_background.clicked.connect(self.resume_background)
         self.worker.ocr_text.connect(self.display_ocr)
         self.updates=Updates(self,PACKAGED)
+        self.updates.refresh_choices()
         self.preview_updates.toggled.connect(self.updates.clear_preview)
         self.daily.progress.connect(self.entry_note)
         self.daily.login_required.connect(self.prompt_login)
@@ -351,6 +353,22 @@ class Panel(Shell):
         self.events.insertItem(0,time.strftime("%H:%M:%S")+"     "+msg)
         if self.events.count()>80:self.events.takeItem(80)
 
+    def set_detail_mode(self,enabled):
+        """Session-only verbose logging. Never touches the settings file."""
+        if enabled:
+            path=detail_log.start(CONFIG)
+            self.note(('详细模式已开启 · '+Path(path).name+' · 仅当前会话有效') if path
+                      else '详细模式已在运行')
+        else:
+            detail_log.stop()
+            self.note('详细模式已关闭')
+
+    def reveal_detail_log(self):
+        try:
+            detail_log.reveal(CONFIG)
+        except OSError:
+            self.note('无法打开日志目录')
+
     def rotation_enabled(self):
         return (self.combat_mode.currentData()=='rotation' and not self.hotel_active
                 and not self.suite.running and not self.suite.patrol.active
@@ -463,6 +481,9 @@ class Panel(Shell):
         cfg.pop('managed_task',None)
         cfg.pop('queue_resume_stay',None)
         cfg.pop('team_rotation',None)
+        # Verbose logging is session-only by design: never persist it.
+        cfg.pop('detail',None)
+        cfg.pop('detail_log',None)
         cfg['combat_mode']=self._hotel_mode if self.hotel_active else self.combat_mode.currentData()
         cfg['assume_combat']=self.buttons['assume_combat'].isChecked()
         cfg.pop('vine_switch_at',None)
