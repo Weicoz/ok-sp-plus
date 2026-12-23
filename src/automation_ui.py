@@ -519,8 +519,35 @@ class Suite:
         if self.handoff:return True
         if self.running:return False
         if self.j.active!=task and not self.j.accounts.pending and not self.j.blocked:return False
-        self.show_plan('上次任务未完成，请核对后继续或跳过')
-        self.p.switchTo(self.p.pages['schedule'])
+        if self.j.blocked:
+            reason='计划记录异常，请检查 runtime/automation/queue.json'
+        elif self.j.accounts.pending:
+            reason='有消费待核对，请到「计划任务 → 资源与账单」核实扣除情况'
+        else:
+            reason='上次队列中的'+TASKS[task]+'未完成，请到「计划任务 → 运行与恢复」继续队列或核对后跳过当前项'
+        self.show_plan(reason)
+        if task=='daily':
+            self.p.entry_note('未启动 · '+reason)
+        elif task=='vine':
+            text='红藤秘弈未启动 · '+reason
+            self.p.vine_status.setText(text)
+            self.p.status.setText(text)
+            self.p.summary.setText(text)
+            self.p.note(text)
+        elif task=='coffee':
+            text='咖啡工坊未启动 · '+reason
+            self.p.status.setText(text)
+            self.p.summary.setText(text)
+            self.p.note(text)
+            if hasattr(self.p,'fee_hint'):self.p.fee_hint.setText(text)
+        elif task=='hotel':
+            text='希尔伯特旅馆未启动 · '+reason
+            self.p.hotel_status.setText(text)
+            self.p.status.setText(text)
+            self.p.summary.setText(text)
+            self.p.note(text)
+        else:
+            self.p.switchTo(self.p.pages['schedule'])
         return True
 
     def command_problem(self,args):

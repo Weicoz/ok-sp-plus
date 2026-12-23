@@ -1,4 +1,6 @@
 """Qt tests for the PyAppify update flow, with PyAppify's network calls replaced."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import time
 from types import SimpleNamespace
@@ -40,6 +42,48 @@ class UpdatesTest(unittest.TestCase):
         self.u = ui.Updates(p, True)
         self.u.dialog.setAttribute(Qt.WA_DontShowOnScreen)
         self.addCleanup(self.u.shutdown)
+
+    def test_history_only_allows_compatible_explicit_rollback(self):
+        ui.pyappify.app_version='v0.2.21'
+        for tag in ('v0.2.21','v0.2.14','v0.2.19-beta','v0.2.22','../v0.2.17',None):
+            self.assertFalse(self.u.can_select(tag))
+        self.assertTrue(self.u.can_select('v0.2.19'))
+        self.panel.history=SimpleNamespace(currentData=lambda:'v0.2.19')
+        with (patch.object(ui.pyappify,'is_package_install',return_value=True),
+              patch.object(self.u,'download') as download,patch.object(ui,'QMessageBox') as box,
+              patch.object(ui,'QCheckBox')):
+            self.panel.running=True
+            self.u.select_version()
+            box.assert_not_called()
+            self.panel.running=False
+            box.return_value.clickedButton.return_value=None
+            self.u.select_version()
+            download.assert_not_called()
+            box.return_value.clickedButton.return_value=box.return_value.addButton.return_value
+            self.u.select_version()
+            download.assert_called_once_with('v0.2.19',source='github')
+        self.u.packaged=False
+        self.assertFalse(self.u.can_select('v0.2.19'))
+
+    def test_rollback_backups_before_install_and_stops_on_failure(self):
+        ui.pyappify.app_version='v0.2.21'
+        root=self.panel.session_root=Path(self.enterContext(TemporaryDirectory()))
+        self.panel.cfgpath=root/'settings-standard.json'
+        extra=root/'runtime/sessions/secondary/settings-standard.json'
+        extra.parent.mkdir(parents=True)
+        extra.write_text('secondary')
+        with (patch.object(self.u,'ready',return_value=True),patch.object(ui,'start_install') as start,
+              patch.object(ui.QMessageBox,'warning')):
+            self.u.stage=('v0.2.19','job')
+            self.u.install()
+            start.assert_not_called()
+            self.panel.cfgpath.write_text('main')
+            self.u.stage=('v0.2.19','job')
+            self.u.install()
+            start.assert_called_once_with('job')
+            saved=next((root/'runtime/rollback-backups').glob('*/settings-standard.json'))
+            self.assertEqual(saved.read_text(),'main')
+            self.assertEqual((saved.parent/extra.relative_to(root)).read_text(),'secondary')
 
     def test_package_preferences_preserve_blank_and_only_clear_explicitly(self):
         info=dict(sources=['mirrorchyan','github'],selected='github',chosen=True,has_mirrorchyan_cdk=True)

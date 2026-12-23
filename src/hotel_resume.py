@@ -4,6 +4,7 @@ import numpy as np
 from hotel_setup import TIERS, ROMAN, names, level_info, tier_target, StayRetry
 from hotel_route import PREFIX, floor_number
 from vision import Seen
+import detail_log
 
 SEARCH_TIMEOUT=10.
 CROSSING_TIMEOUT=20.
@@ -40,13 +41,19 @@ def room_context(v,img):
 
 def pause_choice(v,img,floor,expected=None):
     header=names(v,img,(18,25,337,250))
-    if '暂停中' not in header or '进度' not in header:return
+    if '暂停中' not in header or '进度' not in header:
+        detail_log.snapshot('暂停页.非暂停界面',floor=floor,header=header[:8])
+        return
     progress=[s for s in header if re.fullmatch(r'[1-9][0-9]?/(?:8|12)',s)]
     if not progress:
         progress=names(v,img,(29,131,119,164),3)
-    if len(progress)!=1 or not re.fullmatch(r'[1-9][0-9]?/(?:8|12)',progress[0]):return
+    if len(progress)!=1 or not re.fullmatch(r'[1-9][0-9]?/(?:8|12)',progress[0]):
+        detail_log.snapshot('暂停页.进度不符',floor=floor,header=header[:8],progress=progress)
+        return
     current,total=map(int,progress[0].split('/'))
-    if current!=floor or current>=total:return
+    if current!=floor or current>=total:
+        detail_log.snapshot('暂停页.层数不符',floor=floor,current=current,total=total)
+        return
     # In a full header OCR pass the narrow I of IV can disappear.
     # A thin I can also vanish at 2.5x. Retry only the difficulty line;
     # never infer a rank from the absence of a numeral.
@@ -58,12 +65,17 @@ def pause_choice(v,img,floor,expected=None):
         difficulty=names(v,img,(27,200,269,244),scale)
         contexts=[(tier,i) for tier in TIERS for i in range(1,len(ROMAN))
                   if tier+'难度'+ROMAN[i] in difficulty]
-        if len(contexts)>1:return
+        if len(contexts)>1:
+            detail_log.snapshot('暂停页.难度多重',scale=scale,contexts=contexts)
+            return
         if contexts:
             tier,rank=contexts[0]
             if rank in (1,2) and three_stems(img,165+16*(len(tier)-6),218):
                 contexts=[(tier,3)]
-            if expected and expected!=contexts[0]:return
+            if expected and expected!=contexts[0]:
+                detail_log.snapshot('暂停页.难度与预期不符',scale=scale,
+                                    read=contexts[0],expected=expected)
+                return
             break
         missing.update(tier for tier in TIERS if tier+'难度' in difficulty)
         extra_strokes.update(tier for tier in TIERS
@@ -71,26 +83,43 @@ def pause_choice(v,img,floor,expected=None):
     else:
         # At 1440p the cropped III can gain strokes at every scale. Require
         # the registered rank, full header and actual glyphs to agree.
-        if not expected:return
+        if not expected:
+            detail_log.snapshot('暂停页.难度未定且无预期',missing=sorted(missing),
+                                extra=sorted(extra_strokes))
+            return
         tier,rank=expected
         if extra_strokes:
             if tier+'难度"I' in header:
                 header=names(v,img,(18,25,337,250),1.5)
             if (extra_strokes!={tier} or missing-{tier} or rank!=3
                     or tier+'难度III' not in header
-                    or not three_stems(img,165+16*(len(tier)-6),218)):return
-        elif missing!={tier}:return
+                    or not three_stems(img,165+16*(len(tier)-6),218)):
+                detail_log.snapshot('暂停页.难度回退不符',expected=expected,
+                                    missing=sorted(missing),extra=sorted(extra_strokes),
+                                    header=header[:8])
+                return
+        elif missing!={tier}:
+            detail_log.snapshot('暂停页.缺失层级不符',expected=expected,missing=sorted(missing))
+            return
         contexts=[expected]
     for scale in (2,2.5):
         rows=v.words(img,22,500,306,686,.84,scale)
         hits=[(x,y) for t,x,y in rows if t=='保留进度' and 90<x<180 and abs(y-597)<12]
-        if len(hits)>1:return
-        if not hits or not any(t in ('退出战斗','退出旅馆') and y>642 for t,x,y in rows):continue
+        if len(hits)>1:
+            detail_log.snapshot('暂停页.多个保留进度',scale=scale,hits=hits)
+            return
+        if not hits or not any(t in ('退出战斗','退出旅馆') and y>642 for t,x,y in rows):
+            detail_log.snapshot('暂停页.按钮行不符',scale=scale,
+                                keep=len(hits),texts=[t for t,_,_ in rows][:8])
+            continue
         # The first line sometimes disappears in the full menu at 1080p.
         # Re-read just that line instead of relaxing the three-button check.
-        if (any(t=='继续' and y<555 for t,x,y in rows)
-                or names(v,img,(81,516,157,562),1.5)==['继续']):
+        more=(any(t=='继续' and y<555 for t,x,y in rows)
+              or names(v,img,(81,516,157,562),1.5)==['继续'])
+        if more:
             return contexts[0],hits[0]
+        detail_log.snapshot('暂停页.缺继续按钮',scale=scale,keep=hits[0],
+                            texts=[t for t,_,_ in rows][:8])
 
 
 def weekly_overlay(v,img):
@@ -104,11 +133,20 @@ def weekly_overlay(v,img):
 
 
 def renew(v,img,context):
-    if not context or level_info(v,img)!=context:return
+    if not context:
+        detail_log.snapshot('续订.无上下文')
+        return
+    info=level_info(v,img)
+    if info!=context:
+        detail_log.snapshot('续订.层级不符',read=info,context=context)
+        return
     rows=v.words(img,705,590,1275,702,.9,1.5)
-    if any(s in ('登记入住','配置阵容') for s,_,_ in rows):return
+    if any(s in ('登记入住','配置阵容') for s,_,_ in rows):
+        detail_log.snapshot('续订.当前是入住按钮',texts=[s for s,_,_ in rows][:8])
+        return
     hits=[(x,y) for s,x,y in rows if s=='续订客房' and 750<x<1240 and 610<y<685]
     if len(hits)==1:return hits[0]
+    detail_log.snapshot('续订.按钮不唯一',hits=hits,texts=[s for s,_,_ in rows][:8])
 
 
 class DoorRecovery:
@@ -165,6 +203,10 @@ class DoorRecovery:
                 self.extended=True
         timeout=(CROSSING_LIMIT if self.extended else CROSSING_TIMEOUT) if self.crossing else SEARCH_TIMEOUT
         if now-self.since<timeout:return
+        # Timed out: record which allowance ran out and how much was left.
+        detail_log.snapshot('恢复.超时',floor=floor,crossing=self.crossing,extended=self.extended,
+                            timeout=timeout,elapsed=round(now-self.since,3),
+                            used=floor in self.used,repeated=floor in self.repeated)
         # After a successful renewal the camera may finally show the exit.
         # Permit one more reset for a failed crossing, never loop on a blind search.
         if floor in self.repeated:return self.stop('本层已恢复两次，仍未过门，请手动过门')
@@ -249,6 +291,17 @@ class DoorRecovery:
             return tier_target(v,img,self.context[0])
 
     def observe(self,v,img,g,stage,now):
+        # One snapshot per call covers every return below. Without it the
+        # branch that keeps returning the same label is invisible.
+        if detail_log.enabled():
+            detail_log.snapshot('恢复.observe',
+                                phase=self.phase or '-',floor=self.floor,stage=stage or '-',
+                                until=round(now-self.until,3),deadline=round(self.deadline-now,3),
+                                ctx=self.context,exp=self.expected,
+                                v='-' if v is None else 'ok',
+                                retry=self.retry.point is not None,
+                                menu_retry=self.menu_retry.point is not None,
+                                last=self.last)
         if now>=self.deadline:
             reason={'pause':('已识别保留进度，未能完成点击，请检查鼠标是否空闲'
                              if self.context else '未能核对暂停页进度、难度或保留进度按钮'),

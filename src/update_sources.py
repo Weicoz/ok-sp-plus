@@ -20,6 +20,19 @@ from pyappify import package_update as pu, package_apply
 _download_lock = threading.Lock()
 
 
+class InstallPathError(RuntimeError):
+    pass
+
+
+def check_install_path(folder,package):
+    if os.name!='nt' or not package.get('files'):return
+    longest=max(package['files'],key=len)
+    path=Path(folder).absolute()/longest
+    if len(str(path))<260 or path.exists():return
+    if Path('\\\\?\\'+str(path)).exists():
+        raise InstallPathError('Windows 无法访问安装目录中的长路径。请备份配置，在较短路径（如 D:\\OK-SP）安装后重试。')
+
+
 class MirrorUnavailable(RuntimeError):
     """Only safe, locally generated explanations may reach the UI."""
 
@@ -121,6 +134,7 @@ def _download(version, timeout, cancel, source):
         return pu.update_to_version(version, timeout=timeout, exit_event=cancel, start=False)
     try:
         folder, package, entry = source_config(source)
+        check_install_path(folder,package)
         if source == "mirrorchyan":
             key = pu._cdk(folder)
             if not key:
@@ -151,7 +165,7 @@ def _download(version, timeout, cancel, source):
         if urlsplit(url).scheme != "https" or not re.fullmatch(r"[a-fA-F0-9]{64}",digest or ""):
             raise ValueError("更新包缺少有效的下载地址或校验值。")
         return stage_full(folder,package,version,notes,url,digest,timeout,cancel)
-    except (InterruptedError, MirrorUnavailable):
+    except (InterruptedError, MirrorUnavailable, InstallPathError):
         raise
     except HTTPError as exc:
         with exc:

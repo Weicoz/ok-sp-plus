@@ -7,7 +7,7 @@ import numpy as np
 
 from actions import DEFAULTS
 from vision import Seen
-from worker import Worker
+from worker import FrameLog, Worker
 
 
 class WorkerPressed(unittest.TestCase):
@@ -327,6 +327,23 @@ class WorkerPressed(unittest.TestCase):
                 result=HotelNavigation.recheck(lambda:image,lambda img:True,NAV_RECHECK_MAX)
                 self.assertEqual(result,(delay,'') if delay<2. else (None,'stale_frame'))
 
+    def test_frame_log_requires_opt_in_and_limits_changing_labels(self):
+        frames=FrameLog()
+        with (patch('worker.detail_log.enabled',return_value=False) as enabled,
+              patch('worker.detail_log.log') as log,patch('worker.CLOCK',return_value=1.) as clock):
+            frames.record('状态','前台','关闭',.9)
+            log.assert_not_called()
+            enabled.return_value=True
+            for i in range(20):
+                frames.record('状态','前台',str(i),.9)
+            frames.record('输入','前台','跳过',.9,'skip','sent')
+            frames.record('丢弃','前台','跳过',.9,'整帧门')
+            self.assertEqual(log.call_count,3)
+            self.assertIn('帧龄 100ms',log.call_args.args[0])
+            clock.return_value=1.25
+            frames.record('状态','前台','更新',1.)
+            self.assertEqual(log.call_count,4)
+
     def test_pressed_false_result_still_records_cooldown(self):
         w=Worker()
         w.configure(dict(DEFAULTS,background=False,auto_combat=False),True)
@@ -353,7 +370,10 @@ class WorkerPressed(unittest.TestCase):
             win.IsIconic.return_value=False
             cam.return_value.grab.return_value=np.zeros((720,1280,3),np.uint8)
             vis.return_value.scan.return_value=Seen('测试跳过','skip',(640,360))
-            w.loop()
+            with patch('worker.print') as output:
+                w.loop()
+            for event in ('状态 ·','丢弃 ·','输入 ·'):
+                self.assertNotIn(event,str(output.call_args_list))
         self.assertEqual(send.call_count,1)
         self.assertTrue(attempts and attempts[0] is not None and attempts[0].pressed)
         record.assert_called_once()

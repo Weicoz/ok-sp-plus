@@ -2,6 +2,7 @@
 import ctypes as c
 import os
 import re
+import sys
 import threading
 import time,logging
 import importlib.metadata
@@ -27,6 +28,17 @@ class CaptureUnavailable(RuntimeError):
 
 class StaleFrame(RuntimeError):
     """No safe new frame. Keep the session open, withhold actions."""
+
+
+# Desktop window capture through GraphicsCaptureItemInterop needs Windows 10
+# 1903 (build 18362) or newer.  On 1809 the WinRT type exists but activation
+# and interop fail with E_NOINTERFACE, so retrying WGC can never recover.
+WGC_MIN_BUILD=18362
+
+
+def wgc_supported():
+    try:return sys.getwindowsversion().build>=WGC_MIN_BUILD
+    except Exception:return True
 
 
 class CaptureHealth:
@@ -404,6 +416,7 @@ class Capture:
         self.preference=''
         self.degraded=False
         self.waiting_for_frame=False
+        self._wgc_os_noted=False
 
     def close(self):
         if self.cam:
@@ -460,6 +473,14 @@ class Capture:
         choices=sorted(self.backends,key=lambda pair:pair[0]!=preference)
         if self.cam:
             choices.sort(key=lambda pair:pair[0]!=self.method)
+        if not wgc_supported():
+            skipped=[name for name,_ in choices if name.startswith('WGC')]
+            choices=[pair for pair in choices if not pair[0].startswith('WGC')]
+            if skipped and not self._wgc_os_noted:
+                self._wgc_os_noted=True
+                try:build=sys.getwindowsversion().build
+                except Exception:build='unknown'
+                logging.warning('Windows build %s 不支持 WGC（需要 18362+），直接使用「窗口 RenderFull」',build)
         for name,ctor in choices:
             if time.monotonic()<self.backoff.get(name,0):
                 continue

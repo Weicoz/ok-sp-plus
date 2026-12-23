@@ -4,13 +4,20 @@ from unittest.mock import Mock, patch
 
 from tests.test_vine_entry import canvas, paste
 from vine import Vine, VinePlan, core, gray
-from vine_vision import BANK, lifted, positions
+from vine_vision import BANK, RAISED_RANKS, lifted, positions
 
 
 def screen(*labels):
     g=canvas()
     for key in labels:paste(g,BANK[key],*BANK['xy_'+key])
     return g[:,:,None].repeat(3,axis=2)
+
+
+def raise_card(a,j,n=8):
+    x=positions(n)[j]
+    a[496:521,x:x+59]=240
+    t=RAISED_RANKS[j%len(RAISED_RANKS)][1][1]
+    a[482:482+t.shape[0],x-28:x-28+t.shape[1]]=t[:,:,None]
 
 
 class FakeClock:
@@ -82,9 +89,7 @@ class ClearSelectionFallback(TestCase):
 
     def table(self,*picked):
         a=screen('table','wax','hand8','play' if picked else 'empty')
-        for j in picked:
-            x=positions()[j]
-            a[496:521,x:x+59]=240
+        for j in picked:raise_card(a,j)
         self.assertEqual(lifted(gray(a)),picked)
         return a
 

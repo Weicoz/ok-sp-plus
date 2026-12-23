@@ -15,11 +15,25 @@ from replay import Journal
 import threading
 import time
 import logging
+import detail_log
 import resilience
 import pythoncom
 from PySide6.QtCore import QObject, Signal
 
 CLOCK=time.monotonic
+
+class FrameLog:
+    """Limit each event type independently, even when labels change every frame."""
+    def __init__(self):
+        self.next_at={}
+
+    def record(self,kind,mode,label,stamp,*fields):
+        if not detail_log.enabled():return
+        now=CLOCK()
+        if now<self.next_at.get(kind,0):return
+        self.next_at[kind]=now+.25
+        detail_log.log(' · '.join((kind,mode,label,*map(str,fields),f'帧龄 {round((now-stamp)*1000)}ms')))
+
 
 def story_pointer(h,bg,img):
     # WGC can omit a hardware cursor. Count it only over the actual foreground
@@ -301,6 +315,7 @@ class Worker(QObject):
         previous_layout=None
         setup_wait=None
         last_state=None
+        frame_log=FrameLog()
         try:
             while not self.exit.wait(.025):
                 if not self.live and not self.preparing and not self.probe :
@@ -669,6 +684,7 @@ class Worker(QObject):
                         self.journal.add('state',label=seen.label,action=seen.action,
                                          point=list(seen.point),background=bool(bg),
                                          observing=bool(observing or probe))
+                        frame_log.record('状态',mode,seen.label,stamp)
                         last_state=state_key
                     self.status.emit(f"{mode} · {cam.method} · {warning or seen.label} / {layout.label}")
                     if probe or stamp>=update:
@@ -747,6 +763,8 @@ class Worker(QObject):
                             cfg=dict(cfg,refresh=refresh_card)
                     stable=allowed() and (w.GetForegroundWindow()!=h)==bg
                     if not stable or (not nav and CLOCK()-stamp>.85):
+                        reason='窗口或前台状态变化' if not stable else '整帧门 0.85s'
+                        frame_log.record('丢弃',mode,seen.label,stamp,reason)
                         if director:director.interrupt(CLOCK())
                         attack.release()
                         gate.hits=0
@@ -802,7 +820,10 @@ class Worker(QObject):
                     if hotel_on:
                         recovering=hotel.recovery.phase or seen.label==PAUSE_LABEL
                         limit=battle_limit if battle else .8 if recovering else HOTEL_ACTION_TTL
-                        move=seen.action if card_move or CLOCK()-nav_stamp<limit else None
+                        fresh=bool(card_move) or CLOCK()-nav_stamp<limit
+                        move=seen.action if fresh else None
+                        if seen.action and not fresh:
+                            frame_log.record('丢弃',mode,seen.label,nav_stamp,f'动作门 {limit:g}s',seen.action)
                     elif battle:
                         gate=Gate()
                         move=seen.action if CLOCK()-stamp<battle_limit else None
@@ -927,6 +948,7 @@ class Worker(QObject):
                         result='sent' if sent else ('unknown' if attempt.pressed else 'not_sent')
                         self.journal.add('input',move=move,label=seen.label,background=bool(bg),
                                          pressed=bool(attempt.pressed),result=result)
+                        frame_log.record('输入',mode,seen.label,stamp,move,result)
                         if door_move and last_door_report!=(hotel.route.floor,result):
                             last_door_report=hotel.route.floor,result
                             message={'sent':'后台投递' if bg else '前台发送',

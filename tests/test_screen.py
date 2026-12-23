@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import numpy as np
+import screen
 
 from screen import Capture, CaptureHealth, WindowGDI, read_only, StaleFrame
 
@@ -45,6 +46,30 @@ class PermissionFailClosed(unittest.TestCase):
 
 
 class CaptureHealthStats(unittest.TestCase):
+    def test_wgc_is_skipped_before_windows_10_1903(self):
+        for build,expected in ((17134,False),(17763,False),(18362,True),(19045,True),(22631,True)):
+            with self.subTest(build=build), \
+                 patch('screen.sys.getwindowsversion',return_value=SimpleNamespace(build=build)):
+                self.assertIs(screen.wgc_supported(),expected)
+
+    def test_old_windows_build_skips_wgc_and_uses_renderfull(self):
+        cam=Capture(validator=lambda _:True,health=CaptureHealth())
+        live,fallback=Mock(),Mock()
+        cam.backends=(('WGC',lambda _:live),('WGC HDR',lambda _:live),('窗口 RenderFull',lambda _:fallback))
+        frame=np.full((80,120,3),20,np.uint8)
+        fallback.get_frame_for_probe.return_value=frame
+        with patch('screen.wgc_supported',return_value=False), \
+             patch('screen.w.GetClientRect',return_value=(0,0,120,80)), \
+             patch('screen.win32process.GetWindowThreadProcessId',return_value=(1,123)), \
+             self.assertLogs(level='WARNING') as logs:
+            np.testing.assert_array_equal(cam.grab(12),frame)
+        self.assertEqual(cam.method,'窗口 RenderFull')
+        live.get_frame_for_probe.assert_not_called()
+        fallback.get_frame_for_probe.assert_called_once_with(1.5)
+        self.assertFalse(cam.failures)
+        self.assertTrue(any('不支持 WGC' in line for line in logs.output))
+        cam.close()
+
     def test_wgc_one_missed_frame_keeps_session_second_miss_falls_back(self):
         cam=Capture(validator=lambda _:True,health=CaptureHealth())
         live,fallback=Mock(),Mock()

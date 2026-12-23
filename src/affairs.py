@@ -75,7 +75,9 @@ def screen_name(g):
 # In the same HUD row the F keycap can be smaller than its usual 37 px
 # while the adjacent icon and title stay the same size.
 _F_KEYS = tuple(cv2.resize(ANCHORS['f'],(size,size),interpolation=cv2.INTER_AREA)
-                for size in (37,33,35,31,39))
+                for size in (37,33,35,31,39,41,43,45,46,47,49,51,53,55,
+                             57,59,61,63,65,67,69,71,73,75,25,27,29,
+                             77,79,81,83,85))
 
 
 def interaction_key(g,reader=None):
@@ -83,9 +85,9 @@ def interaction_key(g,reader=None):
     row=cv2.resize(g[353:400,600:661],(122,94))
     for t in _F_KEYS:
         _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(row,t,cv2.TM_CCOEFF_NORMED))
-        if score<=.79:continue
+        if score<=.68:continue
         patch=row[y:y+t.shape[0],x:x+t.shape[1]]
-        if patch.max()>=.74*t.max() and patch.std()>.50*t.std():
+        if patch.max()>=.62*t.max() and patch.std()>.30*t.std():
             return True
     return False
 
@@ -795,6 +797,7 @@ class Affairs:
         self.bridge = bridge
         self.bot = bot
         self.report = report
+        self.last_frame=None
 
     @property
     def manual(self):
@@ -812,6 +815,7 @@ class Affairs:
                 last = None
                 self.pause(.15)
                 continue
+            self.last_frame = frame
             g = gray720(frame)
             name,point = cafe_entry(g,self.v)
             if not name:name = service_screen(g,self.v)
@@ -1314,7 +1318,15 @@ class Affairs:
     def settlement_diagnostics(self):
         """Leave enough evidence to identify an unrecognised results layout."""
         try:
-            frame=self.bridge.grab(); g=gray720(frame)
+            try:
+                frame=self.bridge.grab()
+            except Exception as exc:
+                # Stopping the task can make bridge.grab() raise immediately.
+                # Keep the last frame that wait() actually saw for diagnosis.
+                frame=getattr(self,'last_frame',None)
+                if frame is None:raise
+                core.log.error('结算复核 · 当前画面不可取（%r），改用最后一张已读画面',exc)
+            g=gray720(frame)
             flags={key:bool(visible(g,key)) for key in (
                 'complete','claim','chest','exit','retry','obtained',
                 'failed','failure_note','score_label','score_orders','score_continue')}

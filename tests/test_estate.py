@@ -60,17 +60,19 @@ class EstateTest(unittest.TestCase):
         self.assertIsNone(f([('领取',1125,211)],False))
         self.assertIsNone(f([('领取',1125,211)],True,True))
 
-    def test_timed_income_precedes_right_side_and_is_not_retried(self):
+    def test_timed_income_precedes_right_side_and_retries_if_still_visible(self):
         a=draw('estate_city','estate_bright_home','estate_income','estate_done')
+        settled=draw('estate_city','estate_bright_home','estate_done')
         self.assertEqual(dv.navigation(a),'estate_city')
         self.assertEqual(dv.estate_action(a,Mock()),('income',237,76))
-        self.assertEqual(dv.estate_action(a,Mock(),income_pending=True),('open',1225,110))
+        self.assertEqual(dv.estate_action(a,Mock(),income_pending=True),('income',237,76))
+        self.assertEqual(dv.estate_action(settled,Mock(),income_pending=True),('open',1225,110))
         self.assertIsNone(dv.estate_action(draw('estate_income','estate_city','estate_bright_home'),Mock()))
         self.assertIsNone(dv.estate_action(draw('got','dismiss'),Mock()))
         r=Mock(free=0)
         busy=draw('estate_title','estate_tab','home','estate_recall')
         busy[87:111,44:72]=200
-        images=iter([a,draw('got','dismiss'),a,busy])
+        images=iter([a,draw('got','dismiss'),settled,busy])
         r.stable.side_effect=lambda read,*args,**kw:read(next(images))
         Route.estate(r,'estate_city')
         self.assertEqual([c.args[1] for c in r.send.call_args_list],[(237,76),(640,661),(1225,110)])
@@ -81,14 +83,16 @@ class EstateTest(unittest.TestCase):
         r.reader.words.return_value=[('滨河公园',394,206)]
         report=draw('estate_report','estate_close','estate_again')
         city=draw('estate_city','estate_icon','estate_income','home')
+        settled=draw('estate_city','estate_icon','home')
         busy=draw('estate_title','estate_tab','home','estate_recall')
         busy[87:111,44:72]=200
         self.assertIsNone(dv.estate_action(draw('estate_report','estate_close'),r.reader))
         self.assertIsNone(dv.estate_action(report,r.reader,started=True))
-        images=iter([report,city,busy])
+        images=iter([report,city,settled,busy])
         r.stable.side_effect=lambda read,*args,**kw:read(next(images))
         Route.estate(r,'estate_report')
-        self.assertEqual([c.args[1] for c in r.send.call_args_list],[(810,659),(1225,110)])
+        self.assertEqual([c.args[1] for c in r.send.call_args_list],[(810,659),(237,76),(1225,110)])
+        self.assertEqual(r.free,1)
         r.home.assert_called_once()
         r.reader.words.return_value=[('消耗',700,355)]
         self.assertEqual(dv.estate_action(report,r.reader),('manual',0,0))
@@ -107,18 +111,24 @@ class EstateTest(unittest.TestCase):
         overview=draw('estate_title','estate_tab','home')
         overview[87:111,44:72]=199
         receipt=draw('got','dismiss')
+        city=draw('estate_city','estate_icon','estate_income','home')
+        settled=draw('estate_city','estate_icon','home')
         r=Mock(free=0)
-        r.reader.words.side_effect=[[('一键领取',1134,666)],[],[('再次派遣',864,642)],[]]
-        frames=iter((overview,receipt,draw('estate_title','estate_tab','home','estate_recall')))
+        r.reader.words.side_effect=[[], [('一键领取',1134,666)],[],[('再次派遣',864,642)],[]]
+        busy=draw('estate_title','estate_tab','home','estate_recall')
+        frames=iter((city,receipt,settled,overview,receipt,busy))
         def stable(read,*_,**kw):
             a=next(frames)
             a[87:111,44:72]=199
             return read(a)
         r.stable.side_effect=stable
         Route.estate(r,'estate_list')
-        self.assertEqual(r.free,1)
-        self.assertEqual(r.send.call_args_list,[call('click',(1134,666),.38),call('click',(864,642),.38)])
-        r.home.assert_called_once()
+        self.assertEqual(r.free,2)
+        self.assertEqual(r.send.call_args_list,[call('click',(237,76),.9),call('click',(640,661),.38),
+                                               call('click',(1225,110),.38),call('click',(1134,666),.38),
+                                               call('click',(864,642),.38)])
+        self.assertEqual(r.home.call_count,2)
+        r.menu.assert_called_once_with('estate')
 
     def test_only_continue_on_the_right_receipt(self):
         img=draw()
@@ -141,3 +151,64 @@ class EstateTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):Route.estate(r,'estate_list')
         r.send.assert_called_once()
         self.assertEqual(r.free,0)
+
+    def test_income_falls_back_to_ocr_when_template_misses(self):
+        city=draw('estate_city','estate_icon','home')
+        reader=Mock()
+        reader.words.return_value=[('当前可领取',230,72)]
+        self.assertEqual(dv.estate_action(city,reader),('income',237,76))
+        reader.words.return_value=[('协助',230,72)]
+        self.assertEqual(dv.estate_action(city,reader),('open',1225,110))
+
+    def test_estate_list_start_returns_to_city_for_income(self):
+        r=Mock(free=0)
+        city=draw('estate_city','estate_icon','estate_income','home')
+        settled=draw('estate_city','estate_icon','home')
+        busy=draw('estate_title','estate_tab','home','estate_recall')
+        busy[87:111,44:72]=200
+        images=iter([city,draw('got','dismiss'),settled,busy])
+        r.stable.side_effect=lambda read,*args,**kw:read(next(images))
+        Route.estate(r,'estate_list')
+        r.menu.assert_called_once_with('estate')
+        self.assertEqual(r.home.call_count,2)
+        self.assertEqual([c.args[1] for c in r.send.call_args_list],[(237,76),(640,661),(1225,110)])
+        self.assertEqual(r.free,1)
+
+    def test_unclaimed_income_is_retried_then_counted_without_receipt(self):
+        r=Mock(free=0)
+        city=draw('estate_city','estate_icon','estate_income','home')
+        settled=draw('estate_city','estate_icon','home')
+        busy=draw('estate_title','estate_tab','home','estate_recall')
+        busy[87:111,44:72]=200
+        images=iter([city,city,settled,busy])
+        r.stable.side_effect=lambda read,*args,**kw:read(next(images))
+        Route.estate(r,'estate_city')
+        self.assertEqual([c.args[1] for c in r.send.call_args_list],[(237,76),(237,76),(1225,110)])
+        self.assertEqual(r.free,1)
+        r.home.assert_called_once()
+
+    def test_income_stops_after_two_unconfirmed_clicks(self):
+        r=Mock(free=0)
+        city=draw('estate_city','estate_icon','estate_income','home')
+        r.stable.side_effect=lambda read,*args,**kw:read(city)
+        with self.assertRaisesRegex(RuntimeError,'已两次点击左上角地产收益'):
+            Route.estate(r,'estate_city')
+        self.assertEqual(len(r.send.call_args_list),2)
+        self.assertEqual(r.free,0)
+
+    def test_busy_after_team_dispatch_makes_one_income_pass(self):
+        r=Mock(free=0)
+        r.reader.words.return_value=[('滨河公园',394,206)]
+        report=draw('estate_report','estate_close','estate_again')
+        city=draw('estate_city','estate_icon','estate_income','home')
+        settled=draw('estate_city','estate_icon','home')
+        busy=draw('estate_title','estate_tab','home','estate_recall')
+        busy[87:111,44:72]=200
+        images=iter([report,busy,city,draw('got','dismiss'),settled,busy])
+        r.stable.side_effect=lambda read,*args,**kw:read(next(images))
+        Route.estate(r,'estate_report')
+        self.assertEqual([c.args[1] for c in r.send.call_args_list],
+                         [(810,659),(237,76),(640,661)])
+        self.assertEqual(r.menu.call_count,1)
+        self.assertEqual(r.home.call_count,2)
+        self.assertEqual(r.free,1)

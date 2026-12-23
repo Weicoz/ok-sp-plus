@@ -9,7 +9,7 @@ from qfluentwidgets import CheckBox
 import pyappify
 from qfluentwidgets import ComboBox,FluentIcon as Icon
 from panel_kit import Button,Glyph,label,caption,layout,scroll,surface,rule
-from update_ui import MIRROR_URL,notes_text
+from update_ui import MIRROR_URL,notes_text,rollback_target
 
 PROJECTS=(
     ('ok-script','窗口采集','ok-oldking/ok-script'),
@@ -90,7 +90,7 @@ def build_about(p,edition,version=None,releases=None):
         details.addLayout(tools)
         tools.addWidget(caption('版本'))
         p.history=ComboBox()
-        p.history.setAccessibleName('选择版本并查看说明')
+        p.history.setAccessibleName('选择版本，查看说明、更新或回退')
         p.history.setFixedWidth(146)
         tools.addWidget(p.history)
         p.update_status=caption('可手动检查正式版更新。')
@@ -115,7 +115,7 @@ def build_about(p,edition,version=None,releases=None):
         p.history_text.setAttribute(Qt.WA_TransparentForMouseEvents,False)
         details.addWidget(p.history_text)
         footer=QHBoxLayout()
-        footer.addWidget(caption('可查看历史版本说明。Mirror酱高速下载需要 CDK。'),1)
+        footer.addWidget(caption('选择旧版可通过 GitHub 回退至 v0.2.15 及之后的兼容版本。Mirror酱高速下载需要 CDK。'),1)
         footer.addWidget(link('发布页',Icon.LINK,releases))
         footer.addWidget(link('Mirror酱下载',Icon.LINK,MIRROR_URL))
         details.addLayout(footer)
@@ -128,7 +128,10 @@ def build_about(p,edition,version=None,releases=None):
             p.history_text.setText(body_text or '\n'.join('•  '+s for s in entries.get(tag,[]))
                                    or '暂无本地说明，可前往发布页查看。')
             allowed=bool(updater and updater.can_select(tag))
-            p.install_choice.setText('当前版本' if tag==version else '下载更新' if allowed else '仅查看')
+            action='当前版本' if tag==version else '下载更新' if allowed else '仅查看'
+            if rollback_target(tag) and updater and updater.packaged:
+                action='回退版本' if pyappify.is_package_install() else '启动器管理'
+            p.install_choice.setText(action)
             p.install_choice.setEnabled(allowed)
 
         def refresh_versions(tags=(),selected=None):

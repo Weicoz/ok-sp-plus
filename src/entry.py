@@ -214,7 +214,24 @@ def title_caption(tokens):
     return ''.join(s for _,s in parts).replace(' ','').upper()
 
 
-def classify(rows,launcher=False,reward=(),*,read_title=None,read_logo=None):
+def launcher_buttons(rows):
+    # OCR can split a spaced caption. Only join adjacent words on the same
+    # button line, and keep multiple matches ambiguous even on a crop retry.
+    labels={'启动游戏','开始游戏','进入游戏','啟動遊戲','開始遊戲','進入遊戲','startgame','launchgame'}
+    area=sorted(((s.casefold(),x,y) for s,x,y in rows if 955<=x<=1240 and 510<=y<=654),
+                key=lambda row:row[1])
+    points=[(x,y) for s,x,y in area if s in labels]
+    for i,(left,x,y) in enumerate(area):
+        if left not in ('启动','开始','进入','啟動','開始','進入','start','launch'):continue
+        for right,u,v in area[i+1:]:
+            if abs(y-v)>10:continue
+            if left+right in labels and 16<=u-x<=105:
+                points.append(((x+u)//2,(y+v)//2))
+            break
+    return points
+
+
+def classify(rows,launcher=False,reward=(),*,read_title=None,read_logo=None,read_button=None):
     """OCR centres use 1280 x 720 coordinates. Only positive matches can click."""
     rows=[(re.sub(r'\s+','',s),x,y) for s,x,y in rows]
     words=''.join(s for s,_,_ in rows)
@@ -240,12 +257,15 @@ def classify(rows,launcher=False,reward=(),*,read_title=None,read_logo=None):
     if any(s in ('登录','登陆','立即登录','一键登录','注册','登录其他账号','登录其他帐号') for s,_,_ in rows):
         return Cue('auth')
     if launcher:
-        if re.search('游戏运行中|正在启动|下载中|更新中|正在更新|校验中|GameRunning|StartingGame|'
+        if re.search('游戏运行中|正在启动|下载中|更新中|正在更新|校验中|遊戲運行中|正在啟動|下載中|校驗中|GameRunning|StartingGame|'
                      'Downloading|Updating|Verifying',words,re.I):return Cue('busy')
-        if re.search('SignIn|LogIn|VerificationCode|UserAgreement|PrivacyPolicy|SwitchAccount',words,re.I):
+        if re.search('登入|驗證碼|隱私政策|使用者協議|選擇伺服器|SignIn|LogIn|VerificationCode|UserAgreement|PrivacyPolicy|SwitchAccount',words,re.I):
             return Cue('review')
-        btn=one('启动游戏|开始游戏|进入游戏|(?i:startgame|launchgame)',955,510,1240,654)
-        return Cue('start',btn) if btn else Cue('idle')
+        buttons=launcher_buttons(rows)
+        if not buttons and read_button:
+            # Don't combine partial captions from two independent OCR passes.
+            return classify(read_button(),True)
+        return Cue('start',buttons[0]) if len(buttons)==1 else Cue('idle')
     if one('提示',565,224,717,297) and one('更新已完成[，,]?请重新启动游戏[。!！]?',433,325,849,390):
         btn=one('确认',583,448,705,498)
         if btn:return Cue('confirm',btn)
@@ -359,8 +379,10 @@ def recognize(img,launcher,reader):
         # Animation behind the lettering can hide the logo from full-frame OCR.
         labels=reader.words(small,450,230,835,420,.70,1)
         return any(s=='白银之城' and 580<=x<=700 and 295<=y<=358 for s,x,y in labels)
+    def read_button():
+        return reader.words(small,870,480,1280,690,.79,2)
     return classify(reader.words(small,0,0,1280,720,.79),launcher,read_title=read_title,
-                    read_logo=read_logo)
+                    read_logo=read_logo,read_button=read_button)
 
 
 class Flow:

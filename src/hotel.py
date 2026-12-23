@@ -126,15 +126,28 @@ def room_objective(g,v,img):
         # A real hotel title and progress fraction must replace that proof.
         # A lamp behind Esc can obscure the exit anchor in the event room.
         # Require both independent HUD anchors and the exact OCR header.
-        if score(g,'progress')<.78 or max(score(g,'exit'),score(g,'level'))<.78:return stage
+        # Skip OCR when neither the standard nor the door fallback can pass.
+        exit_score=score(g,'exit')
+        standard=score(g,'progress')>=.78 and (exit_score>=.78 or score(g,'level')>=.78)
+        if not standard and (exit_score<=.75 or score(g,'doors')<.40):return stage
         header=v.words(img,20,89,235,226,.76,2)
+        fraction=any(re.fullmatch(r'(?:[1-8]/8|(?:[1-9]|1[0-2])/12)',s) and abs(y-111)<10
+                     for s,x,y in header)
+        # Embers/fire can lower the progress template just below .70 while
+        # "进度 x/12", the tier and the exact door caption are still readable.
+        # That is a room waiting at a door, not a timed battle. Keep this
+        # OCR proof independent of the failing progress template score.
+        if (fraction and exit_score>.75 and not timed_battle(g)
+                and any('难度' in s and abs(y-171)<10 for s,x,y in header)
+                and door_objective(v,img,g)):
+            return 'buy' if score(g,'buy')>.77 else 'doors'
+        if not standard:return stage
         # Bright wallpaper can erase the tier glyphs at point blank range.
         # Keep the exact objective, room fraction and two HUD anchors.
         if (score(g,'exit')>.78 and score(g,'doors')>.7 and not timed_battle(g)
-                and any(re.fullmatch(r'(?:[1-9]|1[0-2])/(?:8|12)',s) and abs(y-111)<10
-                        for s,x,y in header) and door_objective(v,img,g)):
+                and fraction and door_objective(v,img,g)):
             return 'buy' if score(g,'buy')>.77 else 'doors'
-        if not (any(re.fullmatch(r'(?:[1-9]|1[0-2])/(?:8|12)',s) and abs(y-111)<10 for s,x,y in header)
+        if not (fraction
                 and any(s.startswith(TIERS) and '难度' in s and abs(y-171)<10 for s,x,y in header)):
             return stage
     if timed_battle(g):return stage
@@ -984,7 +997,10 @@ class Hotel:
                 if stage=='start':
                     return Seen(PREFIX+'开启战斗','F' if self.start_hits>=2 else '',(1260,752))
                 return self.path.observe(img,g,now,v)
-            return Seen(PREFIX+(MENU[stage]+' · 等待手动操作' if stage else '等待限时战斗'))
+            # Not in a confirmed fight: keep the idle fallback neutral so a
+            # missed room HUD (e.g. at a door) is not reported as waiting for
+            # a timed battle.
+            return Seen(PREFIX+(MENU[stage]+' · 等待手动操作' if stage else '等待房间状态'))
         self.route.interrupt()
         self.start_hits=0
         self.path.last=None
