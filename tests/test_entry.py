@@ -265,7 +265,8 @@ class TestEntry(unittest.TestCase):
 
     def replay(self,sequence,folder=None,denied=False,overlap=0,multiple=False,step=1.3,background=None,
                launch=True,starting=0,sole=None,monthly=True,uid='',valid_path=True,profile=entry.DEFAULT_SERVER,
-               channel=None,bound=False,grab_error=None,progress=None,diagnosis=None):
+               channel=None,bound=False,grab_error=None,progress=None,diagnosis=None,
+               clock_log=None,click_ticks=None):
         # One entry per iteration. The first frame of a new window is used to focus it.
         task=Entry()
         if progress is not None:task.progress.connect(progress.append)
@@ -278,11 +279,14 @@ class TestEntry(unittest.TestCase):
             tick[0]+=1
             return tick[0]>=len(sequence)
         def state():return sequence[tick[0]]
-        def clock():return tick[0]*step+100
+        def clock():
+            if clock_log is not None:clock_log.append(tick[0])
+            return tick[0]*step+100
         def game():return state()[0] if state()[0]>=10 else 0
         def detect(*args):return state()[1]
         def dispatch(who,p,*args,mouse_guard=False):
             events.append((who[0],p))
+            if click_ticks is not None:click_ticks.append(tick[0])
             return True
         def retry(who,cue,layout,stop,refresh,*,cursor_sync,mouse_guard=False):
             if not refresh():return 'changed'
@@ -374,15 +378,41 @@ class TestEntry(unittest.TestCase):
             self.assertIn(label,lines)
             self.assertTrue(any(line.startswith(label+' · ') for line in lines))
 
-    def test_bound_session_waits_for_old_client_exit_during_update_restart(self):
-        trace=[(10,classify(UPDATE))]*3+[(0,None)]*3
+    def test_bound_session_fails_closed_immediately_after_old_client_exits(self):
+        # Real process exit: the bound old client disappears after the update
+        # confirmation, so the loop must fail closed on the next frame instead
+        # of waiting out RESTART_GRACE on the binding pid.
+        trace=[(10,classify(UPDATE))]*3+[(0,None)]*20
+        progress=[];stamps=[];clicks=[]
+        step=5
+        result,events,count=self.replay(trace,bound=True,starting=0,step=step,progress=progress,
+                                        clock_log=stamps,click_ticks=clicks)
+        self.assertEqual(result,'当前会话的游戏窗口不可用，已停止')
+        self.assertEqual(events,[(10,(642,474))])
+        self.assertEqual(count,0)
+        self.assertEqual(len(clicks),1)
+        self.assertIn('已确认更新 · 等待游戏重启',progress)
+        self.assertNotIn('已点击更新确认，但旧客户端没有退出',progress)
+        self.assertNotIn('已确认更新 · 等待旧客户端退出',progress)
+        self.assertEqual(max(stamps),clicks[0]+1)
+        elapsed=(max(stamps)-clicks[0])*step
+        self.assertLess(elapsed,entry.RESTART_GRACE/10)
+
+    def test_bound_session_waits_while_bound_window_is_rebuilt_without_exit(self):
+        # The bound window closes and reappears while the old process is still
+        # alive: keep waiting for the update exit and never misreport it as
+        # closed, unavailable or exited.
+        trace=([(10,classify(UPDATE))]*3+[(0,None)]*2+[(10,classify(UPDATE))]*2+
+               [(0,None)]*3)
         progress=[]
-        result,events,count=self.replay(trace,bound=True,starting=100,progress=progress)
+        result,events,count=self.replay(trace,bound=True,starting=100,step=5,progress=progress)
         self.assertEqual(result,entry.STOP)
-        self.assertNotIn('绑定窗口已关闭',result)
         self.assertEqual(events,[(10,(642,474))])
         self.assertEqual(count,0)
         self.assertIn('已确认更新 · 等待旧客户端退出',progress)
+        self.assertNotIn('绑定窗口已关闭',result)
+        self.assertNotIn('当前会话的游戏窗口不可用',result)
+        self.assertNotIn('旧客户端没有退出',result)
 
     def test_cold_start_update_to_world(self):
         trace=[(0,None)]+[(1,classify(LAUNCH,True))]*4+[(10,classify(UPDATE))]*4+[(0,None)]*9

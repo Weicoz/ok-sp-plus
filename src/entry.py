@@ -814,26 +814,30 @@ class Entry(QObject):
                 if now>=deadline:return '等待进入游戏超时 · 已停止'
                 if down(0x77):return STOP
                 pids=game_pids()
-                if binding() is not None:
+                bound=binding()
+                if bound is not None:
                     # A bound window can disappear briefly while the old client
                     # exits after an update confirmation. Keep waiting for that
                     # exit; once it is gone, fail closed instead of rebinding.
                     if not locate() and not flow.wait_exit:
                         return '绑定窗口已关闭或最小化，请还原游戏或重新绑定'
-                    pids={binding()[1]}
+                # Only the bound client counts for the overlap gate. Keep the
+                # real process list for flow.wait_exit so a bound session can
+                # still observe the old client exiting.
+                window_pids={bound[1]} if bound is not None else pids
                 matched=None
-                if len(pids)>1:
+                if len(window_pids)>1:
                     if multiple_game_windows():return '发现多个游戏窗口，请只保留一个'
                     if overlap_since is None:overlap_since=now
                     if now-overlap_since>=RESTART_GRACE:return '多个游戏进程仍未退出，已停止'
-                    matched=None if flow.wait_exit else sole_current_game(pids)
+                    matched=None if flow.wait_exit else sole_current_game(window_pids)
                     if not candidate or candidate[0]!=matched:
                         candidate=(matched,now)
                         flow.previous=None
                         world_since=None
                     if not matched or now-candidate[1]<2:
                         show('正在核对唯一游戏窗口' if matched else
-                             f'检测到 {len(pids)} 个游戏进程，等待确认唯一窗口（最多 {int(RESTART_GRACE)} 秒）')
+                             f'检测到 {len(window_pids)} 个游戏进程，等待确认唯一窗口（最多 {int(RESTART_GRACE)} 秒）')
                         continue
                 else:
                     overlap_since=candidate=None
@@ -854,7 +858,7 @@ class Entry(QObject):
                 if watch and now>watch[0]:return watch[1]
                 h=locate()
                 if matched and (h!=matched[0] or owner(h)!=matched[:2]):continue
-                if binding() is not None and not h:return '当前会话的游戏窗口不可用，已停止'
+                if bound is not None and not h:return '当前会话的游戏窗口不可用，已停止'
                 launcher=not h
                 if h:
                     if reader is None:show('游戏已启动 · 正在识别当前画面')
