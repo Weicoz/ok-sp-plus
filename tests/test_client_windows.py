@@ -1,5 +1,7 @@
 """Synthetic game windows only. No capture or input."""
+import itertools
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import screen
@@ -11,15 +13,24 @@ class ClientWindows(unittest.TestCase):
         self.w=self.enterContext(patch.object(screen,'w',error=screen.w.error))
         self.w.IsWindowVisible.return_value=True
         self.w.IsIconic.return_value=False
+        self.w.IsWindow.return_value=True
+        self.w.IsWindowEnabled.return_value=True
         self.w.GetClassName.return_value='UnrealWindow'
         self.w.GetWindowText.return_value='Silver Palace Global'
+        self.w.GetClientRect.return_value=(0,0,1280,720)
+        self.w.GetForegroundWindow.return_value=1
         self.handles=[1]
         self.w.EnumWindows.side_effect=lambda callback,arg:[callback(h,arg) for h in self.handles]
         self.enterContext(patch.object(screen.win32process,'GetWindowThreadProcessId',
                                       side_effect=lambda h:(0,h+10)))
+        self.cloaked=self.enterContext(patch.object(screen,'_dwm_cloaked',return_value=False))
+        self.enterContext(patch.object(screen.u,'GetDpiForWindow',return_value=96))
+        self.enterContext(patch.object(screen.win32ts,'ProcessIdToSessionId',return_value=1))
         self.proc=self.enterContext(patch.object(screen.psutil,'Process')).return_value
         self.proc.name.return_value='SilverPalaceClient-Win64-Shipping.exe'
         self.proc.create_time.return_value=100
+        self.proc.is_running.return_value=True
+        self.proc.status.return_value='running'
 
     def test_child_session_excludes_parent_and_exited_processes(self):
         from types import SimpleNamespace
@@ -78,3 +89,66 @@ class ClientWindows(unittest.TestCase):
         self.assertEqual(screen.locate(),0)
         self.assertIn('重新绑定',screen.game_window_issue({11,12}))
         self.assertIn('已关闭',screen.game_window_issue({11}))
+
+    def test_cloaked_zero_size_and_exiting_process_are_explained(self):
+        self.cloaked.return_value=True
+        self.assertFalse(screen.locate())
+        self.assertIn('隐藏',screen.game_window_issue({11}))
+        self.cloaked.return_value=False
+        self.w.GetClientRect.return_value=(0,0,0,0)
+        self.assertFalse(screen.locate())
+        self.assertIn('尺寸为 0',screen.game_window_issue({11}))
+        self.w.GetClientRect.return_value=(0,0,1280,720)
+        self.proc.is_running.return_value=False
+        self.assertFalse(screen.locate())
+        self.assertIn('正在退出',screen.game_window_issue({11}))
+
+    def test_any_disqualifying_window_state_never_binds(self):
+        for visible,iconic,cloaked,width,title_ok,running in itertools.product([True,False],repeat=6):
+            with self.subTest(visible=visible,iconic=iconic,cloaked=cloaked,width=width,
+                              title_ok=title_ok,running=running):
+                self.w.IsWindowVisible.return_value=visible
+                self.w.IsIconic.return_value=iconic
+                self.cloaked.return_value=cloaked
+                self.w.GetClientRect.return_value=(0,0,width and 1280,720)
+                self.w.GetWindowText.return_value=('Silver Palace' if title_ok else 'private account')
+                self.proc.is_running.return_value=running
+                self.proc.status.return_value='running' if running else screen.psutil.STATUS_ZOMBIE
+                bound=visible and not iconic and not cloaked and width and title_ok and running
+                self.assertEqual(bool(screen.locate()),bound)
+                if not bound:
+                    hint=screen.game_window_issue({11})
+                    self.assertTrue(hint)
+                    self.assertNotIn('private',hint)
+
+    def test_window_diagnosis_is_structured_and_sanitized(self):
+        self.w.GetWindowText.return_value='private account'
+        capture=SimpleNamespace(attempts={'WGC':3,'WGC HDR':2},failures={'WGC':3},
+                                last_errors={'WGC':'未返回有效帧'},preference='WGC',method='')
+        diag=screen.window_diagnosis(1,capture=capture,binding_identity=(1,11,100),pids={11})
+        state=diag['window']
+        self.assertTrue(state['hwnd_valid'])
+        self.assertEqual((state['width'],state['height'],state['dpi']),(1280,720,96))
+        self.assertTrue(state['visible'])
+        self.assertFalse(state['minimized'])
+        self.assertFalse(state['cloaked'])
+        self.assertTrue(state['foreground'])
+        self.assertTrue(state['pid_matches_window'])
+        self.assertTrue(state['process_exists'])
+        self.assertFalse(state['process_exiting'])
+        self.assertTrue(state['session_ok'])
+        self.assertFalse(state['title_ok'])
+        self.assertEqual(diag['attempts'],{'WGC':3,'WGC HDR':2})
+        text=screen.format_window_diagnosis(diag)
+        for field in ('类型=游戏主窗口','绑定=是','hwnd有效=是','尺寸=1280×720','DPI=96',
+                      '前台=是','可见=是','最小化=否','系统隐藏=否','PID归属=是',
+                      '进程=存在','退出中=否','会话=一致','后端尝试=WGC×3、WGC HDR×2',
+                      '窗口标题不匹配','最近失败=WGC:未返回有效帧'):
+            self.assertIn(field,text)
+        self.assertNotIn('private',text)
+        self.assertNotIn('Silver Palace',text)
+        launcher=screen.window_diagnosis(1,launcher=True)
+        launcher_text=screen.format_window_diagnosis(launcher)
+        self.assertIn('类型=启动器窗口',launcher_text)
+        self.assertIn('绑定=否',launcher_text)
+        self.assertNotIn('窗口标题不匹配',launcher_text)

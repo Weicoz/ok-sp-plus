@@ -9,6 +9,14 @@ import screen
 from screen import Capture, CaptureHealth, WindowGDI, read_only, StaleFrame
 
 
+class Clock:
+    def __init__(self,value=1000.):
+        self.now=value
+
+    def __call__(self):
+        return self.now
+
+
 class StaticRenderFull(unittest.TestCase):
     def gdi(self):
         g=WindowGDI.__new__(WindowGDI)
@@ -141,6 +149,56 @@ class CaptureHealthStats(unittest.TestCase):
         snap=h.snapshot()
         self.assertIn('close',[e['kind'] for e in snap['events']])
         self.assertGreaterEqual(snap['last_session_ms'],0.)
+
+    def test_persistent_failure_records_backend_attempts_and_reasons(self):
+        clock=Clock()
+        cam=Capture(validator=lambda _:True,health=CaptureHealth())
+        live,render=Mock(),Mock()
+        cam.backends=(('WGC',lambda _:live),('WGC HDR',lambda _:live),
+                      ('窗口 RenderFull',lambda _:render))
+        live.get_frame_for_probe.return_value=None
+        render.get_frame_for_probe.return_value=None
+        with patch('screen.time.monotonic',side_effect=clock), \
+             patch('screen.w.GetClientRect',return_value=(0,0,120,80)), \
+             patch('screen.win32process.GetWindowThreadProcessId',return_value=(1,123)), \
+             patch('screen.time.sleep'):
+            with self.assertRaises(screen.CaptureUnavailable):
+                cam.grab(12)
+            self.assertEqual(cam.attempts,{'WGC':1,'WGC HDR':1,'窗口 RenderFull':1})
+            clock.now+=10
+            with self.assertRaises(screen.CaptureUnavailable):
+                cam.grab(12)
+        self.assertEqual(cam.attempts,{'WGC':2,'WGC HDR':2,'窗口 RenderFull':2})
+        self.assertEqual(cam.last_errors,{'WGC':'未返回有效帧','WGC HDR':'未返回有效帧',
+                                         '窗口 RenderFull':'未返回有效帧'})
+        self.assertEqual(cam.health.snapshot()['attempts'],
+                         {'WGC':2,'WGC HDR':2,'窗口 RenderFull':2})
+
+    def test_new_window_discards_old_client_backoff_and_retries_preferred(self):
+        clock=Clock()
+        cam=Capture(validator=lambda _:True,health=CaptureHealth())
+        live,render=Mock(),Mock()
+        cam.backends=(('WGC',lambda _:live),('WGC HDR',lambda _:live),
+                      ('窗口 RenderFull',lambda _:render))
+        live.get_frame_for_probe.return_value=None
+        render.get_frame_for_probe.side_effect=[np.full((80,120,3),10,np.uint8),
+                                                np.full((80,120,3),11,np.uint8)]
+        owners=iter([(1,123),(1,123),(1,124),(1,124)])
+        with patch('screen.time.monotonic',side_effect=clock), \
+             patch('screen.time.sleep'), \
+             patch('screen.w.GetClientRect',return_value=(0,0,120,80)), \
+             patch('screen.win32process.GetWindowThreadProcessId',
+                   side_effect=lambda h:next(owners)):
+            np.testing.assert_array_equal(cam.grab(12),np.full((80,120,3),10,np.uint8))
+            self.assertEqual(cam.method,'窗口 RenderFull')
+            self.assertEqual(set(cam.failures),{'WGC','WGC HDR'})
+            self.assertTrue(cam.backoff)
+            live.get_frame_for_probe.return_value=np.full((80,120,3),50,np.uint8)
+            np.testing.assert_array_equal(cam.grab(12),np.full((80,120,3),50,np.uint8))
+        self.assertEqual(cam.method,'WGC')
+        self.assertFalse(cam.failures)
+        self.assertFalse(cam.backoff)
+        render.close.assert_called_once()
 
 
 if __name__=='__main__':

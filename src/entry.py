@@ -3,6 +3,8 @@ from dataclasses import dataclass,field
 from pathlib import Path
 from project_paths import ASSETS
 from math import ceil
+import json
+import logging
 import re
 import subprocess
 import threading
@@ -11,7 +13,8 @@ import resilience
 import monthly_ledger
 from server_profile import DEFAULT as DEFAULT_SERVER
 from account_vision import read_uid
-from screen import GAME, binding, game_pids, game_window_issue, session_processes
+from screen import (GAME, binding, game_pids, game_window_issue, session_processes,
+                    window_diagnosis, format_window_diagnosis)
 
 import numpy as np
 import pythoncom
@@ -54,9 +57,22 @@ READY='已进入大世界 · 任务完成'
 WAIT='正在识别登录、月卡或日常任务进度 · 未确认页面时不会点击'
 WORLD_GRACE=8.  # The world HUD can precede the login overlay by several seconds.
 RESTART_GRACE=90.
+CAPTURE_FAIL_DIAG_AFTER=3
+CAPTURE_DIAG_INTERVAL=5.
+CAPTURE_PHASE_LABELS={'launcher':'等待有效窗口画面 · 启动器窗口',
+                      'game':'等待有效窗口画面 · 游戏主窗口',
+                      'bound':'已绑定窗口无有效帧 · 等待有效窗口画面'}
 ENTRY=re.compile(r'(?:请)?(?:点击|轻触)?(?:屏幕|任意位置|任意处)?(?:进入游戏|开始游戏|进入白银之城|进入|开始|继续)')
 ACCOUNT=re.compile('密码|验证码|扫码|二维码|登录账号|账号登录|帐号登录|手机登录|手机号|短信登录|实名|人脸验证|扫码登陆|通行证登录|切换登录方式|[+]86')
 REVIEW=re.compile('隐私政策|用户协议|同意并|服务条款|年龄确认|更新失败|网络错误|重新下载|卸载游戏')
+
+
+def capture_wait_text(launcher,bound,diag=None):
+    """Phase-specific wait text that keeps the hub's capture-unavailable marker."""
+    phase='launcher' if launcher else ('bound' if bound else 'game')
+    label=CAPTURE_PHASE_LABELS[phase]
+    if diag is None:return label
+    return label+' · '+format_window_diagnosis(diag)
 
 
 def official_identity(path):
@@ -770,6 +786,8 @@ class Entry(QObject):
         manual_login=None
         retried_config=False
         config_check=0.
+        capture_failures=0
+        next_capture_diagnosis=0.
         watch=None
         snapshots=set()
         world_since=None
@@ -797,7 +815,11 @@ class Entry(QObject):
                 if down(0x77):return STOP
                 pids=game_pids()
                 if binding() is not None:
-                    if not locate():return '绑定窗口已关闭或最小化，请还原游戏或重新绑定'
+                    # A bound window can disappear briefly while the old client
+                    # exits after an update confirmation. Keep waiting for that
+                    # exit; once it is gone, fail closed instead of rebinding.
+                    if not locate() and not flow.wait_exit:
+                        return '绑定窗口已关闭或最小化，请还原游戏或重新绑定'
                     pids={binding()[1]}
                 matched=None
                 if len(pids)>1:
@@ -918,8 +940,24 @@ class Entry(QObject):
                     img=cams[launcher].grab(h)
                 except RuntimeError:
                     flow.previous=None
-                    show('等待有效窗口画面')
+                    capture_failures+=1
+                    now_diag=time.monotonic()
+                    bound=binding() is not None and not launcher
+                    label=capture_wait_text(launcher,bound)
+                    if capture_failures<CAPTURE_FAIL_DIAG_AFTER:
+                        show(label)
+                    elif now_diag>=next_capture_diagnosis:
+                        next_capture_diagnosis=now_diag+CAPTURE_DIAG_INTERVAL
+                        diag=window_diagnosis(h,capture=cams[launcher],launcher=launcher,
+                                              binding_identity=None if launcher else binding(),
+                                              pids=pids)
+                        show(capture_wait_text(launcher,bound,diag))
+                        logging.warning('采集持续无有效帧[%s]: %s',
+                                        'launcher' if launcher else ('bound' if bound else 'game'),
+                                        json.dumps(diag,ensure_ascii=False,sort_keys=True))
                     continue
+                capture_failures=0
+                next_capture_diagnosis=0.
                 captured=time.monotonic()
                 layout=img.shape if launcher else Viewport.detect(img)
                 if layout!=previous_layout:
