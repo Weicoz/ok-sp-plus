@@ -70,6 +70,7 @@ class CaptureHealth:
             self.failures={}
             self.rejected={}
             self.probe_retries={}
+            self.attempts={}
             self.fallbacks=0
             self.recoveries=0
             self.events=[]
@@ -124,6 +125,10 @@ class CaptureHealth:
             self.probe_retries[name]=self.probe_retries.get(name,0)+1
             self._event('probe_retry',f'{name} · 空帧重试 {attempt}/{limit}')
 
+    def attempt(self,name):
+        with self._lock:
+            self.attempts[name]=self.attempts.get(name,0)+1
+
     def fallback(self,preferred,actual):
         with self._lock:
             self.fallbacks+=1
@@ -170,6 +175,7 @@ class CaptureHealth:
                                          'max':percentile(self.intervals,100)},
                     'failures':dict(self.failures),'rejected':dict(self.rejected),
                     'probe_retries':dict(self.probe_retries),
+                    'attempts':dict(self.attempts),
                     'fallbacks':self.fallbacks,'recoveries':self.recoveries,
                     'events':list(self.events)}
 
@@ -290,14 +296,219 @@ def binding():
 
 GAME='silverpalaceclient-win64-shipping.exe'
 GAME_TITLE=re.compile(r'(?:Silver\s*Palace|白银之城)(?:\s*Global)?(?:[\s(\[（【:：_–—-].*)?',re.I)
+DWMWA_CLOAKED=14
+
+
+def _dwm_cloaked(h):
+    """True when DWM hides the window (other virtual desktop or cloaked app)."""
+    try:
+        value=c_int(0)
+        result=c.windll.dwmapi.DwmGetWindowAttribute(
+            c.c_void_p(int(h)),DWMWA_CLOAKED,c.byref(value),c.sizeof(value))
+        if result!=0:return None
+        return bool(value.value)
+    except Exception:
+        return None
+
+
+def _client_size(h):
+    try:
+        left,top,right,bottom=w.GetClientRect(h)
+        return int(right-left),int(bottom-top)
+    except Exception:
+        return None
+
+
+def _window_dpi(h):
+    try:return int(u.GetDpiForWindow(h))
+    except Exception:return 0
+
+
+def _process_exiting(proc):
+    try:
+        status=proc.status()
+        return bool(not proc.is_running() or status in (psutil.STATUS_ZOMBIE,psutil.STATUS_DEAD))
+    except (psutil.Error,OSError):
+        return None
+
+
+def _process_state(pid,created=None):
+    """Sanitized process liveness; never reads command lines, paths or titles."""
+    state={'process_exists':None,'process_exiting':None,'pid_matches_binding':None}
+    if not pid:
+        state.update(process_exists=False,process_exiting=False)
+        if created is not None:state['pid_matches_binding']=False
+        return state
+    try:
+        proc=psutil.Process(pid)
+        state['process_exists']=True
+        state['process_exiting']=_process_exiting(proc)
+        if created is not None:
+            try:state['pid_matches_binding']=abs(proc.create_time()-created)<=1e-3
+            except (psutil.Error,OSError):state['pid_matches_binding']=False
+    except psutil.NoSuchProcess:
+        state.update(process_exists=False,process_exiting=True)
+        if created is not None:state['pid_matches_binding']=False
+    except psutil.Error:
+        pass
+    return state
+
+
+def _generic_window_issue(h):
+    if not w.IsWindow(h):return '窗口已关闭，请重新绑定'
+    if not w.IsWindowVisible(h):return '窗口尚未显示'
+    if w.IsIconic(h):return '窗口已最小化，请还原游戏'
+    if _dwm_cloaked(h):return '窗口被系统隐藏或位于其他虚拟桌面，请还原游戏窗口'
+    size=_client_size(h)
+    if size is not None and (size[0]<=0 or size[1]<=0):return '窗口尺寸为 0，请还原游戏'
+    return ''
 
 
 def _window_issue(h):
-    if not w.IsWindowVisible(h):return '窗口尚未显示'
-    if w.IsIconic(h):return '窗口已最小化，请还原游戏'
-    if w.GetClassName(h)!='UnrealWindow':return '窗口类不匹配，等待 UnrealWindow'
-    if not GAME_TITLE.fullmatch(w.GetWindowText(h).strip()):return '游戏窗口标题不匹配，请反馈窗口标题'
-    return ''
+    try:
+        if not w.IsWindowVisible(h):return '窗口尚未显示'
+        if w.IsIconic(h):return '窗口已最小化，请还原游戏'
+        if w.GetClassName(h)!='UnrealWindow':return '窗口类不匹配，等待 UnrealWindow'
+        if not GAME_TITLE.fullmatch(w.GetWindowText(h).strip()):return '游戏窗口标题不匹配，请反馈窗口标题'
+        if not w.IsWindow(h):return '窗口已关闭，请重新绑定'
+        if _dwm_cloaked(h):return '窗口被系统隐藏或位于其他虚拟桌面，请还原游戏窗口'
+        size=_client_size(h)
+        if size is not None and (size[0]<=0 or size[1]<=0):return '窗口尺寸为 0，请还原游戏'
+        return ''
+    except (w.error,OSError):
+        return '窗口已关闭，请重新绑定'
+
+
+def window_state(h,*,game_window=False,expected_pid=None,expected_create=None,pids=None):
+    """Read-only sanitized window state for diagnostics. Never returns titles/paths."""
+    def safe(fn,default=None):
+        try:return fn()
+        except Exception:return default
+    hwnd_valid=False if not h else safe(lambda:bool(w.IsWindow(h)),None)
+    visible=safe(lambda:bool(w.IsWindowVisible(h)),None) if h else False
+    minimized=safe(lambda:bool(w.IsIconic(h)),None) if h else False
+    enabled=safe(lambda:bool(w.IsWindowEnabled(h)),None) if h else None
+    foreground=safe(lambda:bool(w.GetForegroundWindow()==h),None) if h else False
+    cloaked=_dwm_cloaked(h) if h else None
+    size=_client_size(h) if h else None
+    width,height=size if size is not None else (None,None)
+    dpi=_window_dpi(h) if h else 0
+    owner_pid=safe(lambda:int(win32process.GetWindowThreadProcessId(h)[1]),None) if h else None
+    class_ok=title_ok=None
+    if game_window and h:
+        class_ok=safe(lambda:w.GetClassName(h)=='UnrealWindow',None)
+        title_ok=safe(lambda:bool(GAME_TITLE.fullmatch(w.GetWindowText(h).strip())),None)
+    pid_matches_window=None
+    if expected_pid is not None and owner_pid is not None:
+        pid_matches_window=owner_pid==expected_pid
+    pid_in_game_pids=None
+    if pids is not None and owner_pid is not None:
+        pid_in_game_pids=owner_pid in pids
+    process=_process_state(owner_pid or expected_pid,expected_create)
+    session_ok=None
+    if owner_pid:
+        try:
+            session_ok=(win32ts.ProcessIdToSessionId(owner_pid)
+                        ==win32ts.ProcessIdToSessionId(os.getpid()))
+        except (pywintypes.error,OSError,psutil.Error):
+            session_ok=None
+    issue=''
+    if not hwnd_valid:
+        issue='窗口已关闭，请重新绑定'
+    elif game_window:
+        issue=safe(lambda:_window_issue(h),'窗口状态检查失败')
+    else:
+        issue=safe(lambda:_generic_window_issue(h),'窗口状态检查失败')
+    return {'hwnd_valid':hwnd_valid,'width':width,'height':height,'dpi':dpi,
+            'visible':visible,'minimized':minimized,'enabled':enabled,
+            'foreground':foreground,'cloaked':cloaked,
+            'class_ok':class_ok,'title_ok':title_ok,
+            'pid_matches_window':pid_matches_window,
+            'pid_in_game_pids':pid_in_game_pids,
+            'process_exists':process['process_exists'],
+            'process_exiting':process['process_exiting'],
+            'pid_matches_binding':process['pid_matches_binding'],
+            'session_ok':session_ok,
+            'issue':issue}
+
+
+def window_diagnosis(h,capture=None,*,launcher=False,binding_identity=None,pids=None):
+    """Structured, sanitized capture/window diagnosis for persistent no-frame waits."""
+    expected_pid=expected_create=None
+    if binding_identity is not None and not launcher:
+        try:
+            _,expected_pid,expected_create=binding_identity
+        except (TypeError,ValueError):
+            expected_pid=expected_create=None
+    state=window_state(h,game_window=not launcher,expected_pid=expected_pid,
+                       expected_create=expected_create,pids=None if launcher else pids)
+    attempts={}
+    failures={}
+    last_errors={}
+    preferred=method=''
+    if capture is not None:
+        attempts=dict(getattr(capture,'attempts',{}) or {})
+        failures=dict(getattr(capture,'failures',{}) or {})
+        last_errors=dict(getattr(capture,'last_errors',{}) or {})
+        preferred=str(getattr(capture,'preference','') or getattr(capture,'preferred','') or '')
+        method=str(getattr(capture,'method','') or '')
+    return {'launcher':bool(launcher),'bound':binding_identity is not None and not launcher,
+            'window':state,'attempts':attempts,'failures':failures,
+            'last_errors':last_errors,'preferred':preferred,'method':method}
+
+
+def _tri(value):
+    return '未知' if value is None else ('是' if value else '否')
+
+
+def _session_text(value):
+    return '未知' if value is None else ('一致' if value else '不一致')
+
+
+def _process_text(value):
+    if value is None:return '未知'
+    return '存在' if value else '不存在'
+
+
+_BACKEND_ORDER=('WGC','WGC HDR','窗口 RenderFull')
+
+
+def format_window_diagnosis(diag):
+    """One-line key=value diagnosis with no titles, UIDs, credentials or paths."""
+    diag=diag or {}
+    state=diag.get('window') or {}
+    width,height=state.get('width'),state.get('height')
+    size=f'{width}×{height}' if width is not None and height is not None else '未知'
+    attempts=diag.get('attempts') or {}
+    order=[name for name in _BACKEND_ORDER if name in attempts]
+    order.extend(name for name in sorted(attempts) if name not in order)
+    tried='、'.join(f'{name}×{attempts[name]}' for name in order) or '无'
+    pid_owner=state.get('pid_matches_window')
+    if pid_owner is None and not diag.get('launcher'):
+        pid_owner=state.get('pid_in_game_pids')
+    fields=[
+        '类型=' + ('启动器窗口' if diag.get('launcher') else '游戏主窗口'),
+        '绑定=' + ('是' if diag.get('bound') else '否'),
+        'hwnd有效=' + _tri(state.get('hwnd_valid')),
+        '尺寸=' + size,
+        'DPI=' + str(state.get('dpi') or '未知'),
+        '前台=' + _tri(state.get('foreground')),
+        '可见=' + _tri(state.get('visible')),
+        '最小化=' + _tri(state.get('minimized')),
+        '系统隐藏=' + _tri(state.get('cloaked')),
+        'PID归属=' + _tri(pid_owner),
+        '进程=' + _process_text(state.get('process_exists')),
+        '退出中=' + _tri(state.get('process_exiting')),
+        '会话=' + _session_text(state.get('session_ok')),
+        '后端尝试=' + tried,
+    ]
+    if state.get('class_ok') is False:fields.append('窗口类不匹配')
+    if state.get('title_ok') is False:fields.append('窗口标题不匹配')
+    if state.get('issue'):fields.append('原因=' + str(state['issue'])[:120])
+    last_errors=[f'{name}:{str(reason)[:60]}' for name,reason in (diag.get('last_errors') or {}).items()
+                 if reason]
+    if last_errors:fields.append('最近失败=' + '；'.join(last_errors))
+    return ' · '.join(fields)
 
 
 def game_identity(h):
@@ -305,7 +516,8 @@ def game_identity(h):
         if _window_issue(h):return None
         pid=win32process.GetWindowThreadProcessId(h)[1]
         process=psutil.Process(pid)
-        if process.name().lower()==GAME:return h,pid,process.create_time()
+        if process.name().lower()==GAME and _process_exiting(process) is not True:
+            return h,pid,process.create_time()
     except (psutil.Error,w.error):
         return None
 
@@ -330,10 +542,17 @@ def game_window_issue(pids=None):
     try:
         if pids is None:pids=game_pids()
         if _binding is not None:
-            h,pid,_=_binding
-            if pid not in pids or not w.IsWindow(h) or win32process.GetWindowThreadProcessId(h)[1]!=pid:
-                return '绑定窗口已关闭，请重新绑定'
-            return _window_issue(h) or '绑定的进程已变化，请重新绑定'
+            h,pid,created=_binding
+            if not w.IsWindow(h):return '绑定窗口已关闭，请重新绑定'
+            if win32process.GetWindowThreadProcessId(h)[1]!=pid:
+                return '绑定窗口 PID 归属已变化，请重新绑定'
+            if pid not in pids:return '绑定窗口已关闭，请重新绑定'
+            state=_process_state(pid,created)
+            if state.get('pid_matches_binding') is False:
+                return '绑定的进程已变化，请重新绑定'
+            if state.get('process_exiting') is True:
+                return '游戏进程正在退出，等待窗口重建'
+            return _window_issue(h) or '绑定的窗口状态异常，请重新绑定'
         if not pids:return '未发现游戏进程'
         handles=[]
         w.EnumWindows(lambda h,_:handles.append(h),None)
@@ -341,8 +560,11 @@ def game_window_issue(pids=None):
         reasons={}
         for h in handles:
             try:
-                if win32process.GetWindowThreadProcessId(h)[1] not in pids:continue
+                owner_pid=win32process.GetWindowThreadProcessId(h)[1]
+                if owner_pid not in pids:continue
                 reason=_window_issue(h)
+                if not reason and _process_state(owner_pid).get('process_exiting') is True:
+                    reason='游戏进程正在退出，等待窗口重建'
                 if not reason:
                     matches+=1
                 else:
@@ -353,6 +575,8 @@ def game_window_issue(pids=None):
         if matches>1:return '多个游戏窗口，请在子会话绑定目标窗口或只保留一个'
         if matches:return '无法核实游戏进程，请检查权限或重试'
         if reasons:return reasons[max(reasons)]
+        if all(_process_state(pid).get('process_exiting') is True for pid in pids):
+            return '游戏进程正在退出，等待窗口重建'
         return '游戏进程已启动，等待窗口出现'
     except (psutil.Error,w.error,OSError):
         return '无法检查游戏窗口，请核对运行权限'
@@ -409,12 +633,15 @@ class Capture:
         self.failures={}
         self.backoff={}
         self.cam = self.sig = None
+        self.target_sig=None
         self.method=''
         self.prev=None
         self.changed=0
         self.retry_after=0
         self.preference=''
         self.degraded=False
+        self.attempts={}
+        self.last_errors={}
         self.waiting_for_frame=False
         self._wgc_os_noted=False
 
@@ -461,10 +688,21 @@ class Capture:
         # just to probe WGC again. A changed target gets a clean selection.
         keep_fallback=(self.sticky_fallback and self.method=='窗口 RenderFull'
                        and preference.startswith('WGC'))
-        if self.sig!=sig or getattr(self,'requested',None)!=preference:
-            if self.sticky_fallback and self.sig is not None:
+        previous_target=self.target_sig
+        new_target=previous_target is not None and previous_target!=sig
+        preference_changed=getattr(self,'requested',None)!=preference
+        self.target_sig=sig
+        if new_target or preference_changed or self.sig!=sig:
+            # A new window/process (for example after an update restart) must
+            # not inherit the old client's backend failures and backoff.
+            if new_target or (self.sticky_fallback and self.sig is not None):
                 self.failures.clear()
                 self.backoff.clear()
+                self.retry_after=0
+                self.degraded=False
+            if new_target or preference_changed:
+                self.attempts.clear()
+                self.last_errors.clear()
             self.close()
         elif (self.method!=preference and not keep_fallback
                 and now>self.retry_after and now>=self.backoff.get(preference,0)):
@@ -484,12 +722,16 @@ class Capture:
         for name,ctor in choices:
             if time.monotonic()<self.backoff.get(name,0):
                 continue
+            self.attempts[name]=self.attempts.get(name,0)+1
+            self.health.attempt(name)
+            self.last_errors.pop(name,None)
             try:
                 if not self.cam:
                     self._open(h,width,height,sig,name,ctor)
                 frame=self._probe(name)
                 if frame is None:
                     self.health.reject('no_frame')
+                    self.last_errors[name]='等待窗口返回新帧'
                     # A slow background frame can outlive one probe. Let the
                     # caller release held input before waiting on the same
                     # healthy session once more. Never replay a cached frame.
@@ -497,19 +739,23 @@ class Capture:
                             and not self.waiting_for_frame):
                         self.waiting_for_frame=True
                         raise StaleFrame('等待窗口返回新帧')
+                    self.last_errors[name]='未返回有效帧'
                     raise ValueError("窗口未返回有效帧")
                 self.waiting_for_frame=False
                 if frame.shape[:2]!=(height,width):
                     self.health.reject('invalid_size')
+                    self.last_errors[name]='无效尺寸'
                     raise ValueError("窗口未返回有效尺寸")
                 if not valid(h) or win32process.GetWindowThreadProcessId(h)[1]!=sig[-1]:
                     self.health.note_stale('窗口已改变')
+                    self.last_errors[name]='窗口已改变'
                     self.close()
                     raise StaleFrame("窗口已改变")
                 thumb=frame[::13,::13,:3]
                 now=time.monotonic()
                 if np.max(thumb)<3:
                     self.health.reject('black')
+                    self.last_errors[name]='黑帧'
                     raise ValueError("黑帧")
                 changed=self.prev is None or not np.array_equal(thumb,self.prev)
                 if changed:
@@ -517,6 +763,7 @@ class Capture:
                     self.prev=thumb.copy()
                 elif now-self.changed>1.6:
                     self.health.note_stale('连续静帧')
+                    self.last_errors[name]='连续静帧'
                     if now-self.changed>6:
                         raise ValueError("连续静帧，重连")
                     raise StaleFrame("等待游戏画面变化")
@@ -532,11 +779,14 @@ class Capture:
                     self.degraded=False
                     self.health.recovered(name)
                     logging.info("Capture 已恢复: %s",name)
+                self.attempts.clear()
+                self.last_errors.clear()
                 return np.ascontiguousarray(frame[:, :, :3])
             except StaleFrame:
                 raise
             except Exception as exc:
                 logging.warning("%s Capture %s: %s",time.strftime('%Y-%m-%d %H:%M:%S'),name,exc)
+                self.last_errors.setdefault(name,type(exc).__name__)
                 self.health.failed(name,exc)
                 self._fail_backend(name)
                 self.close()

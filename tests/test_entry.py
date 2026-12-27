@@ -264,9 +264,12 @@ class TestEntry(unittest.TestCase):
         self.assertFalse(f.can_send((6,4),s))
 
     def replay(self,sequence,folder=None,denied=False,overlap=0,multiple=False,step=1.3,background=None,
-               launch=True,starting=0,sole=None,monthly=True,uid='',valid_path=True,profile=entry.DEFAULT_SERVER,channel=None):
+               launch=True,starting=0,sole=None,monthly=True,uid='',valid_path=True,profile=entry.DEFAULT_SERVER,
+               channel=None,bound=False,grab_error=None,progress=None,diagnosis=None,
+               clock_log=None,click_ticks=None):
         # One entry per iteration. The first frame of a new window is used to focus it.
         task=Entry()
+        if progress is not None:task.progress.connect(progress.append)
         task.server_profile=profile
         task.plan=Mock(background=bool(background),launch=launch,monthly_prompt=monthly)
         tick=[-1]
@@ -276,11 +279,14 @@ class TestEntry(unittest.TestCase):
             tick[0]+=1
             return tick[0]>=len(sequence)
         def state():return sequence[tick[0]]
-        def clock():return tick[0]*step+100
+        def clock():
+            if clock_log is not None:clock_log.append(tick[0])
+            return tick[0]*step+100
         def game():return state()[0] if state()[0]>=10 else 0
         def detect(*args):return state()[1]
         def dispatch(who,p,*args,mouse_guard=False):
             events.append((who[0],p))
+            if click_ticks is not None:click_ticks.append(tick[0])
             return True
         def retry(who,cue,layout,stop,refresh,*,cursor_sync,mouse_guard=False):
             if not refresh():return 'changed'
@@ -306,9 +312,13 @@ class TestEntry(unittest.TestCase):
             stub('subprocess.Popen',side_effect=lambda *a,**k:launches.append(a))
             stub('owner',side_effect=lambda h:(h,h))
             stub('read_only',return_value=denied)
+            stub('binding',return_value=(10,10) if bound else None)
             focus=stub('focus')
             stub('w',GetForegroundWindow=lambda:state()[0] if background is None else 99,IsIconic=lambda h:False)
-            stub('Capture').return_value.grab.return_value=np.full((720,1280,3),56,np.uint8)
+            capture=stub('Capture').return_value
+            if grab_error is not None:capture.grab.side_effect=grab_error
+            else:capture.grab.return_value=np.full((720,1280,3),56,np.uint8)
+            if diagnosis is not None:stub('window_diagnosis',return_value=diagnosis)
             stub('Vision')
             stub('recognize',side_effect=detect)
             stub('click',side_effect=dispatch)
@@ -318,6 +328,91 @@ class TestEntry(unittest.TestCase):
             result=task.loop('Launcher.exe',folder)
             if background:focus.assert_not_called()
         return result,events,len(launches)
+
+    def test_capture_wait_phases_keep_hub_marker_and_fields(self):
+        for launcher,bound,expected in ((True,False,'启动器窗口'),(False,False,'游戏主窗口'),
+                                        (False,True,'已绑定窗口无有效帧')):
+            text=entry.capture_wait_text(launcher,bound)
+            self.assertIn('等待有效窗口画面',text)
+            self.assertIn(expected,text)
+        diag={'launcher':False,'bound':True,
+              'window':{'hwnd_valid':True,'width':1280,'height':720,'dpi':96,
+                        'foreground':False,'visible':True,'minimized':False,'cloaked':False,
+                        'pid_matches_window':True,'process_exists':True,'process_exiting':False,
+                        'session_ok':True,'class_ok':True,'title_ok':True,'issue':''},
+              'attempts':{'WGC':3,'WGC HDR':2},'failures':{'WGC':3},
+              'last_errors':{'WGC':'未返回有效帧'},'preferred':'WGC','method':''}
+        text=entry.capture_wait_text(False,True,diag)
+        for field in ('已绑定窗口无有效帧','等待有效窗口画面','hwnd有效=是','尺寸=1280×720',
+                      '前台=否','可见=是','最小化=否','进程=存在','后端尝试=WGC×3、WGC HDR×2'):
+            self.assertIn(field,text)
+        self.assertNotIn('private',text)
+
+    def test_persistent_capture_failure_emits_phase_diagnostic(self):
+        diag={'launcher':True,'bound':False,
+              'window':{'hwnd_valid':True,'width':1280,'height':720,'dpi':96,
+                        'foreground':False,'visible':True,'minimized':False,'cloaked':False,
+                        'pid_matches_window':False,'process_exists':True,'process_exiting':False,
+                        'session_ok':True,'class_ok':None,'title_ok':None,'issue':''},
+              'attempts':{'WGC':3,'WGC HDR':2},'failures':{'WGC':3},
+              'last_errors':{'WGC':'未返回有效帧'},'preferred':'WGC','method':''}
+        lines=[]
+        with self.assertLogs(level='WARNING') as logs:
+            result,events,count=self.replay(
+                [(1,classify(LAUNCH,True))]*7,grab_error=RuntimeError('采集不可用'),
+                progress=lines,diagnosis=diag)
+        detailed=[line for line in lines if line.startswith('等待有效窗口画面 · 启动器窗口 · ')]
+        self.assertTrue(detailed)
+        for field in ('类型=启动器窗口','hwnd有效=是','尺寸=1280×720','前台=否','可见=是',
+                      '最小化=否','进程=存在','后端尝试=WGC×3、WGC HDR×2'):
+            self.assertIn(field,detailed[0])
+        self.assertTrue(any('采集持续无有效帧[launcher]' in line for line in logs.output))
+        self.assertEqual((events,count),([],0))
+        for bound,label in ((False,'等待有效窗口画面 · 游戏主窗口'),
+                            (True,'已绑定窗口无有效帧 · 等待有效窗口画面')):
+            lines=[]
+            diag_copy=dict(diag,launcher=False,bound=bound)
+            self.replay([(10,Cue('world'))]*6,bound=bound,
+                        grab_error=RuntimeError('采集不可用'),progress=lines,
+                        diagnosis=diag_copy)
+            self.assertIn(label,lines)
+            self.assertTrue(any(line.startswith(label+' · ') for line in lines))
+
+    def test_bound_session_fails_closed_immediately_after_old_client_exits(self):
+        # Real process exit: the bound old client disappears after the update
+        # confirmation, so the loop must fail closed on the next frame instead
+        # of waiting out RESTART_GRACE on the binding pid.
+        trace=[(10,classify(UPDATE))]*3+[(0,None)]*20
+        progress=[];stamps=[];clicks=[]
+        step=5
+        result,events,count=self.replay(trace,bound=True,starting=0,step=step,progress=progress,
+                                        clock_log=stamps,click_ticks=clicks)
+        self.assertEqual(result,'当前会话的游戏窗口不可用，已停止')
+        self.assertEqual(events,[(10,(642,474))])
+        self.assertEqual(count,0)
+        self.assertEqual(len(clicks),1)
+        self.assertIn('已确认更新 · 等待游戏重启',progress)
+        self.assertNotIn('已点击更新确认，但旧客户端没有退出',progress)
+        self.assertNotIn('已确认更新 · 等待旧客户端退出',progress)
+        self.assertEqual(max(stamps),clicks[0]+1)
+        elapsed=(max(stamps)-clicks[0])*step
+        self.assertLess(elapsed,entry.RESTART_GRACE/10)
+
+    def test_bound_session_waits_while_bound_window_is_rebuilt_without_exit(self):
+        # The bound window closes and reappears while the old process is still
+        # alive: keep waiting for the update exit and never misreport it as
+        # closed, unavailable or exited.
+        trace=([(10,classify(UPDATE))]*3+[(0,None)]*2+[(10,classify(UPDATE))]*2+
+               [(0,None)]*3)
+        progress=[]
+        result,events,count=self.replay(trace,bound=True,starting=100,step=5,progress=progress)
+        self.assertEqual(result,entry.STOP)
+        self.assertEqual(events,[(10,(642,474))])
+        self.assertEqual(count,0)
+        self.assertIn('已确认更新 · 等待旧客户端退出',progress)
+        self.assertNotIn('绑定窗口已关闭',result)
+        self.assertNotIn('当前会话的游戏窗口不可用',result)
+        self.assertNotIn('旧客户端没有退出',result)
 
     def test_cold_start_update_to_world(self):
         trace=[(0,None)]+[(1,classify(LAUNCH,True))]*4+[(10,classify(UPDATE))]*4+[(0,None)]*9
