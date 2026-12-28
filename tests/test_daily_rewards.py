@@ -201,7 +201,9 @@ class PassRouteRecovery(unittest.TestCase):
         r.page.side_effect=['pass_track','pass_tasks','pass_tasks']
         r.stable.return_value=(936,659)
         self.assertEqual(r.pass_page('pass_tasks'),(936,659))
-        self.assertEqual(r.click.call_args_list,[call(593,43)])
+        self.assertEqual(len(r.click.call_args_list),1)
+        self.assertEqual(r.click.call_args.args,(593,43))
+        self.assertEqual(r.click.call_args.kwargs['nav_label'],'侦探行令 · 切换页签')
         self.assertEqual(r.wait.call_args_list,[call(.40)])
         self.assertEqual(r.page.call_args_list,[
             call('pass_tasks','pass_track',timeout=8),
@@ -399,7 +401,7 @@ class RewardSummary(unittest.TestCase):
         book.reward('阶段计划','failed','页面未识别')
         book.reward('小月卡','no_red_dot','未检测到小月卡提示')
         text=book.summary()
-        self.assertIn('未勾选清体力',text)
+        self.assertIn('本次未分配历练预算',text)
         for expected in ('领奖明细[','城中漫游=已领(活跃 20 点；任务 登录游戏)',
                          '侦探行令·纪事=无红点','侦探行令·行录=无红点',
                          '阶段计划=失败(页面未识别)','小月卡=无红点(未检测到小月卡提示)'):
@@ -498,6 +500,7 @@ class EntryMonthlyStatus(unittest.TestCase):
             stub('game_pids',return_value={10})
             stub('multiple_game_windows',return_value=False)
             stub('locate',side_effect=lambda:10)
+            stub('game_identity',side_effect=lambda h:(h,h,100.))
             stub('is_game',return_value=True)
             stub('owner',side_effect=lambda h:(h,h))
             stub('read_only',return_value=False)

@@ -1,9 +1,10 @@
 """Section navigation for preferences shared by the desktop editions."""
 import os
+import i18n
 from project_paths import ROOT
 
 from PySide6.QtCore import Qt,Signal
-from PySide6.QtWidgets import QApplication,QButtonGroup,QFrame,QHBoxLayout,QVBoxLayout
+from PySide6.QtWidgets import QApplication,QButtonGroup,QFrame,QHBoxLayout,QSizePolicy,QVBoxLayout
 from qfluentwidgets import FluentIcon as Icon
 from panel_kit import Button,layout,label,surface,scroll,toggle
 
@@ -16,16 +17,58 @@ class ThemeSelect(QFrame):
     def __init__(self,key):
         super().__init__()
         self.setObjectName('panel')
+        self.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
         row=layout(self,True,(4,4,4,4),3)
         self.group=QButtonGroup(self)
         for index,title in ((2,'跟随系统'),(1,'浅色'),(0,'深色')):
             btn=Button('filter',title,height=30)
-            btn.setFixedWidth(90 if index==2 else 59)
+            btn.setStyleSheet('QPushButton {padding: 0px 12px}')
+            btn.setSizePolicy(QSizePolicy.Minimum,QSizePolicy.Fixed)
+            btn.setMinimumWidth(59)
             btn.setCheckable(True)
             self.group.addButton(btn,index)
             row.addWidget(btn)
-        self.setFixedSize(self.sizeHint())
+        self._i18n_cb=self._refit
+        i18n.on_change(self._i18n_cb)
         self.setCurrentIndex(self.keys.index(key))
+        self.group.idToggled.connect(self.changed)
+
+    def _refit(self):
+        for btn in self.group.buttons():
+            btn.updateGeometry()
+        self.updateGeometry()
+        self.adjustSize()
+
+    def changed(self,index,checked):
+        if checked:self.currentIndexChanged.emit(index)
+
+    def currentData(self):
+        return self.keys[self.group.checkedId()]
+
+    def setCurrentIndex(self,index):
+        self.group.button(index).setChecked(True)
+
+
+class LanguageSelect(QFrame):
+    currentIndexChanged=Signal(int)
+    keys=('zh_CN','en_US')
+
+    def __init__(self,key):
+        super().__init__()
+        self.setObjectName('panel')
+        self.setSizePolicy(QSizePolicy.Maximum,QSizePolicy.Fixed)
+        row=layout(self,True,(4,4,4,4),3)
+        self.group=QButtonGroup(self)
+        for index,title in ((0,'简体中文'),(1,'English')):
+            btn=Button('filter',title,height=30,tr=False)
+            btn.setStyleSheet('QPushButton {padding: 0px 12px}')
+            btn.setSizePolicy(QSizePolicy.Minimum,QSizePolicy.Fixed)
+            btn.setMinimumWidth(72)
+            btn.setCheckable(True)
+            self.group.addButton(btn,index)
+            row.addWidget(btn)
+        normalized=i18n.normalize_language(key)
+        self.setCurrentIndex(self.keys.index(normalized))
         self.group.idToggled.connect(self.changed)
 
     def changed(self,index,checked):
@@ -65,9 +108,10 @@ def build_settings(p,cfg):
         heads.append(heading)
         content.addWidget(heading)
         btn=Button('filter',title,height=38)
-        btn.setStyleSheet('QPushButton {text-align:left;padding-left:14px}')
+        btn.setStyleSheet('QPushButton {text-align:left;padding:0px 14px}')
         btn.setCheckable(True)
-        btn.setFixedWidth(144)
+        btn.setMinimumWidth(144)
+        btn.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Fixed)
         nav.addButton(btn,len(heads)-1)
         rail.addWidget(btn)
         box=surface('inset')
@@ -99,6 +143,9 @@ def build_settings(p,cfg):
     p.theme_selector.currentIndexChanged.connect(p.change_theme)
     QApplication.styleHints().colorSchemeChanged.connect(p.system_theme)
     field(box,'应用主题','更改助手外观。',p.theme_selector)
+    p.language_selector=LanguageSelect(cfg.get('language',i18n.DEFAULT_LANGUAGE))
+    p.language_selector.currentIndexChanged.connect(p.change_language)
+    field(box,'界面语言','立即切换界面文字，不影响游戏内识别。',p.language_selector)
     box=section('应用启动器')
     p.auto_update=toggle(cfg['check_updates'],'启动时检查更新')
     p.auto_update.checkedChanged.connect(p.save_config)
@@ -120,16 +167,35 @@ def build_settings(p,cfg):
     from launcher_ui import choose_launcher,show_path
     box=section('游戏启动器')
     p.entry_browse=control(Icon.FOLDER,'设置位置',lambda:choose_launcher(p))
-    field(box,'白银之城官方启动器','每日任务使用此路径启动游戏。',p.entry_browse)
+    field(box,'白银之城官方启动器','选择与当前区服匹配的官方启动器。',p.entry_browse)
     p.entry_path=label('',13,ink='dim',wrap=True)
     p.entry_path.setContentsMargins(16,0,16,12)
     p.entry_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
     p.entry_path.setAttribute(Qt.WA_TransparentForMouseEvents,False)
     box.addWidget(p.entry_path)
+    field(box,'随助手启动游戏','打开助手时启动游戏，停在游戏窗口，不代点登录或奖励。子会话随任务启动。',
+          saved('launch_on_open','随助手启动游戏'))
+    field(box,'任务开始时自动启动游戏','适用于咖啡、红藤、旅馆和触发任务。每日任务沿用自己的启动选项。',
+          saved('auto_start_game','任务开始时自动启动游戏'))
+    field(box,'自动调整游戏窗口为 16:9','只调整窗口模式的游戏客户区。管家指定的 16:9 尺寸优先，不改变桌面分辨率。',
+          saved('auto_resize_game','自动调整游戏窗口为 16:9'))
     show_path(p)
+    p.entry_path.setText(i18n.translate_event(p.entry_path.text()))
     from server_ui import edit_profile,summary
     p.server_settings=control(Icon.SETTING,'区服设置',lambda:edit_profile(p))
-    field(box,'游戏区服与刷新时间',summary(p.server_profile),p.server_settings)
+    field(box,'游戏区服与刷新时间','',p.server_settings)
+    p.server_summary_label=label(i18n.translate_event(summary(p.server_profile)),13,ink='dim',wrap=True,tr=False)
+    p.server_summary_label.setContentsMargins(16,0,16,12)
+    box.addWidget(p.server_summary_label)
+    def refresh_settings_locale():
+        from shiboken6 import isValid
+        if not isValid(p) or not isValid(p.entry_path) or not isValid(p.server_summary_label):
+            return
+        show_path(p)
+        p.entry_path.setText(i18n.translate_event(p.entry_path.text()))
+        p.server_summary_label.setText(i18n.translate_event(summary(p.server_profile)))
+    p._i18n_settings_cb=refresh_settings_locale
+    i18n.on_change(p._i18n_settings_cb)
     field(box,'保存加载样本','只在本地保存已识别的更新提示和加载画面。',saved('entry_record','保存加载样本'))
     box=section('游戏窗口')
     field(box,'截图与交互','设置截图方式、前台或后台输入及预览标记。',control(Icon.SETTING,'窗口设置',p.open_window_panel))

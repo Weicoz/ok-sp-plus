@@ -8,6 +8,8 @@ from vision import Seen
 with np.load(ASSETS / 'simple_hud.npz',allow_pickle=False) as src:
     T={k:src[k] for k in src}
 NAMES=('操作模式','辅助化解','进攻辅助','自动释放处决','自动释放大招','自动释放切人')
+EXPANSIONS={'展开'+name:('选择简化模式' if i==0 else '开启'+name) for i,name in enumerate(NAMES)}
+ARROW_X=1221
 VERIFIED='简化模式及五项辅助已确认 · 按 Esc 退出战斗设置'
 LEAVE_MENU='按 Esc 关闭游戏菜单，返回大世界'
 
@@ -168,6 +170,11 @@ def inspect_settings(g,*,verified=False):
     return Step(VERIFIED,'menu')
 
 
+class SettingsUnchanged(RuntimeError):
+    """Restarting the entry loop would otherwise reset the same click limit."""
+    final=True
+
+
 class Setup:
     """One transition per confirmed page. Never toggle a second time on a stale image."""
     def __init__(self):
@@ -210,6 +217,17 @@ class Setup:
             if not state and self.history and self.history[-1].label==LEAVE_MENU:
                 return Step('自动战斗就绪')
             return None
+        if self.history and self.history[-1].label in EXPANSIONS:
+            # A posted click is not proof the dropdown opened. Only a matching
+            # option with its selection mark, or the same still-closed row,
+            # can authorize another click. Never follow a shifted row.
+            previous=self.history[-1]
+            if state!='combat':return None
+            current=inspect_settings(g)
+            if current and current.label==EXPANSIONS[previous.label]:return current
+            if current and current.label==previous.label and abs(current.y-previous.y)<=3:
+                return Step(current.label,'click',ARROW_X,current.y)
+            return None
         if state=='world':return Step('打开游戏菜单','menu')
         if state=='menu':return Step('打开游戏设置','click',1039,menu_gear(g))
         if state=='settings':
@@ -242,7 +260,7 @@ class Setup:
         if not step.action:
             self.ready=True
             return step
-        if self.history and self.history[-1]==step and now<self.next_at+1.2:return None
+        if self.history and self.history[-1].label==step.label and now<self.next_at+1.2:return None
         if step.action.startswith('scroll'):
             if sum(p.action.startswith('scroll') for p in self.history)>=5:
                 raise RuntimeError('无法完整显示五项战斗设置，已暂停')
@@ -258,6 +276,9 @@ class Setup:
             if self.history.count(step)>=2 or (step in self.history and self.history[-1]!=step):
                 raise RuntimeError('Q/E 未能切到战斗设置，请检查游戏窗口 · '+step.label)
             if step in self.history and now<self.next_at+1.7:return None
+        elif step.label in EXPANSIONS and any(x.label==step.label for x in self.history):
+            if self.history[-1].label!=step.label or self.history[-1].x==ARROW_X:
+                raise SettingsUnchanged('战斗设置 · '+step.label+'未生效，已暂停，请检查该下拉框')
         elif any(x.label==step.label for x in self.history):
             raise RuntimeError('操作后画面未按预期变化，已暂停 · '+step.label)
         return step

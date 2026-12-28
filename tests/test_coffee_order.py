@@ -54,6 +54,73 @@ class CoffeeTallPanel(TestCase):
                     img[y:y+h,x:x+w]=35
                     self.assertNotIn(service_screen(gray720(self.bridge.grab())),('score','failed_score'))
 
+    def test_tall_reward_restores_centre_without_moving_payment(self):
+        from affairs import T,gray720,service_screen,visible
+        for w,h in ((1280,800),(1500,937),(1920,1200),(2560,1600)):
+            with self.subTest(size=(w,h)):
+                base=round(w*9/16)
+                extra=h-base
+                a=np.full((h,w,3),32,dtype=np.uint8)
+                for key,delta in [('chest',extra//2),('complete',0),('claim',extra),('fee',extra)]:
+                    t=T[key]
+                    tx,ty=T['xy_'+key]
+                    x,y=round(tx*w/1280),round(ty*base/720)+delta
+                    glyph=cv2.resize(t,(round(t.shape[1]*w/1280),round(t.shape[0]*base/720)))
+                    a[y:y+glyph.shape[0],x:x+glyph.shape[1]]=glyph[:,:,None]
+                a[round(483*base/720)+extra//2:round(503*base/720)+extra//2,
+                  round(610*w/1280):round(650*w/1280)]=200
+                self.bridge.cam.grab.return_value=a
+                self.bridge.dims=None
+                g=gray720(self.bridge.grab())
+                self.assertEqual(service_screen(g),'claim')
+                self.assertTrue(visible(g,'fee',.76,(803,607,885,640)))
+                self.assertGreater(g[493,630],180)
+                self.assertEqual(self.bridge.dims.point(1728,1320),(int(864*w/1280+.5),int(660*base/720+.5)+extra))
+                self.bridge._input.assert_not_called()
+                a[round(276*base/720)+extra//2:round(397*base/720)+extra//2]=32
+                self.assertNotEqual(service_screen(gray720(self.bridge.grab())),'claim')
+
+    def test_wait_and_recheck_bill_use_same_pixels_as_final_click(self):
+        from affairs import Affairs,Bill,Plan,LeisureLedgerError
+        from tests.test_coffee_takeover import reward
+        b=self.bridge
+        native=cv2.cvtColor(reward(),cv2.COLOR_GRAY2BGR)
+        # A one-pixel stroke on the HUD must survive every prepayment check.
+        native[32:48,1183]=249
+        b.cam.grab.return_value=native
+        task=Affairs(b,Mock(),Mock(),Plan('daily',1,20),Mock(),capture_hud=b.raw)
+        task.check_account=Mock()
+        task.pause=Mock()
+        expected=Bill(81,1,1,20,20000,False)
+        with patch('affairs.bill',return_value=expected) as read, \
+             patch.object(b,'grab',side_effect=AssertionError('bill resampled as recipe')):
+            state,frame=task.wait({'claim'},2,'missing bill',allow_session=True)
+            self.assertEqual(state,'claim')
+            np.testing.assert_array_equal(frame,native)
+            self.assertEqual(task.read_bill(),expected)
+            self.assertTrue(task.same_bill(expected))
+            self.assertEqual(read.call_count,3)
+            for operation in read.call_args_list:
+                np.testing.assert_array_equal(operation.args[1],native)
+            read.return_value=replace(expected,balance=8)
+            with self.assertRaises(LeisureLedgerError):task.same_bill(expected)
+        self.assertEqual(b.cam.grab.call_count,6)
+        b._input.assert_not_called()
+
+    def test_order_analysis_keeps_recipe_scale_without_a_second_capture(self):
+        from affairs import Affairs,Plan
+        b=self.bridge
+        b.cam.grab.return_value=np.zeros((720,1280,3),np.uint8)
+        bot=Mock()
+        bot.analyzer.analyze.return_value.step='step1'
+        task=Affairs(b,bot,Mock(),Plan('daily',1,0),Mock(),capture_hud=b.raw)
+        task.pause=Mock()
+        self.assertEqual(task.wait({'playing'},2,'no recipe',allow_session=True)[0],'playing')
+        self.assertEqual(b.cam.grab.call_count,2)
+        for obs in bot.analyzer.analyze.call_args_list:
+            self.assertEqual(obs.args[0].shape[:2],tuple(reversed(b.config.baseline)))
+        b._input.assert_not_called()
+
     def light(self,index):
         r=self.rects[index]
         centre=(round((r.x+r.w/2)*1280/2730),round((r.y+r.h/2)*720/1536))

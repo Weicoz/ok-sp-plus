@@ -487,6 +487,21 @@ class RecognitionRecovery(TestCase):
         self.assertNotIn('quill',plan.call_args.args[-1])
         self.assertFalse(b.clicks)
 
+    def test_slow_highscore_reports_progress_without_shortening_search(self):
+        from itertools import count
+        from vine_rules import plan
+        b=self.table()
+        b.opt=VinePlan(strategy='highscore',advice=True)
+        with patch('vine.time') as clock, patch('vine.stamps',return_value={}), \
+             patch('vine.plan',wraps=plan) as planner:
+            clock.monotonic.side_effect=count(0,10)
+            b.play(self.a)
+        self.assertEqual(planner.call_args.kwargs['round_target'],1500)
+        self.assertEqual(planner.call_args.args[2],1116)
+        self.assertTrue(any('正在模拟补牌 12/192' in line for line in b.log))
+        self.assertIn('/192',b.log[-1])
+        self.assertFalse(b.clicks)
+
     def test_lauren_excludes_faces_from_forecast_but_keeps_real_observations(self):
         from vine_rules import FACE_CARDS
         self.hand.return_value=tuple('AY 9Y 6Y 2Y 8R 3G 7G TB'.split())
@@ -1181,7 +1196,7 @@ class Takeover(TestCase):
         return a
 
     def reward_page(self):
-        """The current three-button 竞秘成功 page: shifted buttons and up to 15 shares."""
+        """The three-button 竞秘成功 page with shifted buttons."""
         a=screen('success','chest')
         for key,(x,y) in {
             'claim':(825,642),'skip':(371,645),'leave':(413,645),'retry':(605,646),
@@ -1210,6 +1225,8 @@ class Takeover(TestCase):
         v=Mock()
         v.words.side_effect=lambda img,x,y,*args:[(values[x],x,y)] if x in values else []
         self.assertEqual(bill(v,a),(8,8,247))
+        values[1150]='347/350'
+        self.assertEqual(bill(v,a),(8,8,347))
         values[828]='45'
         self.assertIsNone(bill(v,a))
         values[828]='40'
@@ -1231,6 +1248,41 @@ class Takeover(TestCase):
             return rows.get((x,y),[])
         reader.words.side_effect=words
         self.assertEqual(bill(reader,a),(15,15,196))
+
+    def test_twenty_share_offer_checks_exact_cost_coins_balance_and_limit(self):
+        from vine import bill
+        a=self.reward_page()
+        for shares,coins,cost,money,want in [
+                ('11/20','55000','55','59/300',(11,20,59)),
+                ('20/20','100000','100','345/350',(20,20,345)),
+                ('11/20','55000','50','59/300',None),
+                ('11/20','50000','55','59/300',None),
+                ('11/20','55000','55','351/350',(11,20,351)),
+                ('21/20','105000','105','351/350',None),
+                ('11/200','55000','55','59/300',None)]:
+            with self.subTest(shares=shares,coins=coins,cost=cost,money=money):
+                v=Mock()
+                values={585:shares,590:coins,865:cost,1128:money+'+',1150:money}
+                v.words.side_effect=lambda img,x,y,*args:[(values[x],x,y)] if x in values else []
+                self.assertEqual(bill(v,a),want)
+
+    def test_twenty_share_offer_does_not_raise_authorized_amount(self):
+        page=self.reward_page()
+        for budget,target in ((0,15),(40,8)):
+            with self.subTest(budget=budget):
+                b=Run(*([page]*(21-target)),self.paid,claim=True,budget=budget)
+                def words(img,x,y,*args,**kwargs):
+                    paid=img is self.paid
+                    n=target if paid else 20-len(b.clicks)
+                    money=f'{345-5*n if paid else 345}/350'
+                    value={585:f'{n}/20',590:str(n*5000),865:str(n*5),
+                           1128:money+'+',1150:money,340:str(n*5000)}.get(x)
+                    return [(value,x,y)] if value else []
+                b.v.words.side_effect=words
+                self.assertEqual(b.settlement(),345-target*5)
+                self.assertEqual(b.spent,target*5)
+                self.assertEqual(b.clicks[:-1],[(530,350)]*(20-target))
+                self.assertGreater(b.clicks[-1][0],840)
 
     def test_reward_adjusts_all_the_way_between_one_and_fifteen(self):
         page=self.reward_page()

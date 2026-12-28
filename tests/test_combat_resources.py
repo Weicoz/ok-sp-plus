@@ -3,7 +3,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from combat_resources import gauge
+from combat_resources import gauge, lance
 from rotation_driver import Director
 from rotation_trial import CINDERELLA, CinderellaRotation
 from team_workshop import preset, validate
@@ -36,6 +36,21 @@ class MeterTests(unittest.TestCase):
         frame[659,559:736]=(140,145,148)
         frame[654:658,554:646]=(168,157,102)
         self.assertEqual(gauge(frame,'1502'), (50,False))
+
+    def test_lance_cartridges(self):
+        """汀思黎's three cartridges: a charged one has a pale cyan core."""
+        def frame(charged):
+            image = np.zeros((720, 1280, 3), np.uint8)
+            image[639:654, 520:662] = (140, 95, 50)   # dark-blue empty track
+            for index in charged:
+                x0, x1 = ((520, 572), (574, 616), (618, 662))[index]
+                image[641:652, x0 + 4:x1 - 4] = (230, 215, 190)  # pale core
+            return image
+        self.assertIsNone(lance(np.zeros((720, 1280, 3), np.uint8), '1509'))
+        self.assertIsNone(lance(frame((0, 1, 2)), '1502'))
+        self.assertEqual(lance(frame(()), '1509'), 0)
+        self.assertEqual(lance(frame((0,)), '1509'), 33)
+        self.assertEqual(lance(frame((0, 1, 2)), '1509'), 100)
 
     def test_meter_change_needs_confirmation_on_same_slot(self):
         d=Director(preset('cinderella'), Journal(), Mock())

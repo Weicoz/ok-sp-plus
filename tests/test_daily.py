@@ -242,6 +242,68 @@ class DailyTakeover(unittest.TestCase):
                 Route.send(r,action,point)
                 fg.assert_called_once()
 
+    def test_background_observation_cannot_become_a_foreground_click(self):
+        r=Route.__new__(Route)
+        r.h,r.plan,r.stamp,r.last_background=1,Plan(budget=30),1.,True
+        with patch('daily.w') as win,patch('daily.background_input') as bg,patch('daily.perform') as fg:
+            win.GetForegroundWindow.return_value=1
+            with self.assertRaisesRegex(RuntimeError,'识别后前后台切换'):
+                r.send('click',(556,558))
+            fg.assert_not_called()
+            bg.assert_not_called()
+            win.SetForegroundWindow.assert_not_called()
+
+    def test_daily_click_traces_coverage_focus_and_explicit_sync_without_handles(self):
+        from viewport import Viewport
+        for sync in (True,False):
+            r=Route.__new__(Route)
+            r.h,r.plan,r.stamp,r.last_background=12345,Plan(budget=30,cursor_sync=sync),1.,True
+            r.cam=Mock(method='WGC')
+            r.run_identity=(12345,999,200.)
+            r.shape=Viewport(1080,1920)
+            r.wait=Mock()
+            with self.subTest(sync=sync),patch('daily.w') as win,patch('daily.trace_ui') as trace, \
+                 patch('daily.read_only',return_value=False),patch('daily.perform') as physical, \
+                 patch('daily.background_input',return_value=True) as bg,patch('daily.clock',return_value=1.1):
+                win.GetForegroundWindow.side_effect=[43,43,12345]
+                win.WindowFromPoint.return_value=43
+                r.send('click',(556,558))
+                self.assertIs(bg.call_args.args[3]['cursor_sync'],sync)
+                label='wgc_bg_covered_'+('sync' if sync else 'direct')
+                self.assertEqual(trace.call_args_list,[call('daily',label,'sent'),call('daily',label,'game_foreground')])
+                physical.assert_not_called()
+                win.SetForegroundWindow.assert_not_called()
+                win.SetCursorPos.assert_not_called()
+
+    def test_background_settings_only_choose_a_verified_matching_option(self):
+        from contextlib import nullcontext
+        from simple_combat import Setup
+        from tests.test_defense import settings
+        for result in ('opened','closed','changed','other_row'):
+            r=self.route(budget=60)
+            r.h=10
+            r.epoch=1
+            r.last_background=True
+            setup=Setup()
+            closed=settings(795,'off')
+            opened=settings(795,'off',opened=True,selected='off')
+            step=setup.propose(closed)
+            r.wait=Mock()
+            def frame():
+                if result=='changed':r.epoch+=1
+                if result=='closed':return closed
+                if result=='other_row':return settings(795,'on')
+                return opened
+            r.frame=frame
+            with (self.subTest(result=result),patch('daily.clock',side_effect=lambda:.11*r.wait.call_count),
+                  patch('daily.background_dropdown',return_value=nullcontext((22,33)))):
+                r._background_setting('历练',setup,step)
+                expected=[(1087,319)]
+                if result=='opened':expected.append((1087,377))
+                self.assertEqual([c.args[1] for c in r.send.call_args_list],expected)
+                self.assertTrue(all(c.kwargs['dropdown_owner']==(22,33) for c in r.send.call_args_list))
+                self.assertLessEqual(r.wait.call_count,16)
+
     def test_setup_esc_returns_directly_or_through_menu(self):
         from tests.test_defense import settings,exit_frame
         for via_menu in (True,False):
@@ -426,6 +488,66 @@ class DailyTakeover(unittest.TestCase):
                 self.assertEqual(bg.call_count,2 if success else 1)
                 self.assertEqual(check.call_count,0 if pressed else 1)
 
+    def test_estate_overview_retries_only_a_confirmed_refusal_before_down(self):
+        from actions import InputAttempt
+        point=(1225,110)
+        for event in ('refused','pressed','switched','cursor_wait_timeout','different_page','twice'):
+            with self.subTest(event=event):
+                r=self.route()
+                r.h=1
+                r.epoch=r.stamp=0
+                r.shape=(720,1280)
+                r.valid=Mock(return_value=True)
+                r.wait=Mock()
+                r.frame=Mock(return_value='city')
+                attempt=InputAttempt()
+                check=Mock(return_value=point)
+                def dispatch(h,move,seen,cfg,*args):
+                    self.assertIs(cfg['attempt'],attempt)
+                    self.assertTrue(attempt.before_press())
+                    if event=='different_page':check.return_value=None
+                    if event in ('pressed','switched','cursor_wait_timeout'):setattr(attempt,event,True)
+                    return event=='refused' and bg.call_count==2
+                with (patch('daily.w.GetForegroundWindow',return_value=2),patch('daily.clock',return_value=.05),
+                      patch('daily.background_input',side_effect=dispatch) as bg):
+                    def send():
+                        Route.send(r,'click',point,nav_check=check,nav_label='一键派遣 · 打开右侧协助总览',
+                                   page_check=check,click_attempt=attempt)
+                    if event=='refused':send()
+                    else:
+                        with self.assertRaises(RuntimeError):send()
+                    self.assertEqual(bg.call_count,2 if event in ('refused','twice') else 1)
+
+    def test_claim_never_retries_locally_and_reports_whether_down_was_sent(self):
+        for event,reason in (('stale','画面过期'),('pressed','已按下'),('cursor_moved','鼠标已移动'),
+                             ('cursor_wait_timeout','等待超时'),('switched','前后台切换'),('none','未按下')):
+            r=self.route()
+            r.h=1
+            r.epoch=r.stamp=0
+            r.shape=(720,1280)
+            r.valid=Mock(return_value=True)
+            r.wait=Mock()
+            def refused(h,move,seen,cfg,*args):
+                if event!='none':setattr(cfg['attempt'],event,True)
+                return False
+            with (self.subTest(event=event),patch('daily.w.GetForegroundWindow',return_value=2),
+                  patch('daily.clock',return_value=1.2 if event=='stale' else .15),
+                  patch('daily.background_input',side_effect=refused) as bg):
+                with self.assertRaisesRegex(RuntimeError,reason+'.*输入前帧龄'):
+                    Route.send(r,'click',(754,510))
+                self.assertEqual(bg.call_count,0 if event=='stale' else 1)
+
+    def test_pass_tab_recheck_rejects_a_different_page(self):
+        r=self.route()
+        r.page.side_effect=['pass_track','pass_tasks','pass_tasks']
+        r.wait=Mock()
+        Route.pass_page(r,'pass_tasks')
+        self.assertEqual(r.click.call_count,1)
+        check=r.click.call_args.kwargs['nav_check']
+        with patch.object(dv,'navigation',side_effect=['pass_track','pass_tasks','world',None]):
+            self.assertEqual(check(None),(593,43))
+            for _ in range(3):self.assertIsNone(check(None))
+
     def test_resumed_detail_checks_name_before_entering(self):
         r=self.route(budget=60)
         r.page.side_effect=['detail','world']
@@ -494,6 +616,113 @@ class BattlePass(unittest.TestCase):
         self.assertFalse(r.book.pass_capped)
 
 
+    def test_receipt_requires_complete_header_and_one_free_confirmation(self):
+        def read(title,buttons,body=()):
+            reader=Mock()
+            reader.words.side_effect=[title,body,buttons]
+            return dv.pass_reward_dialog(None,reader)
+        header=[('获 得',617,156),('道具',663,155)]
+        good=[('确认',751,651)]
+        self.assertEqual(read(header,good),(751,651))
+        self.assertEqual(read(header,[('解锁「真理的信标',524,650),('确定',751,651)]),(751,651))
+        for other in [('解锁',524,650),('确认领取',524,650),('解锁「真理的信标',750,650)]:
+            self.assertEqual(read(header,good+[other]),())
+        for bad in ('购买后获得道具','选择后获得道具','获得道具并领取','自选道具','获得道具消耗50'):
+            self.assertFalse(read([(bad,640,156)],good),bad)
+        for bad in ('消 耗50','购买','确认购买','选 择','是否继续','兑换','取消','充值','支付'):
+            self.assertFalse(read(header,good+[(bad,550,650)]),bad)
+            self.assertFalse(read(header,good,[(bad,648,340)]),bad)
+        for left,right in [('消','耗50'),('购','买'),('选','择'),('Pur','chase'),('Ex','change')]:
+            # A different row can split a warning in OCR order and in x order.
+            body=[(left,535,410),('奖励',545,318),(right,552,408)]
+            self.assertEqual(read(header,good,body),())
+        for buttons in ([],good*2,[('确认',480,641)],[('确定',751,590)]):
+            self.assertFalse(read(header,buttons))
+        self.assertFalse(read([('获得',610,136),('道具',670,166)],good))
+        self.assertFalse(read(header,good,[('确认',800,646)]))
+        reader=Mock()
+        reader.words.side_effect=RuntimeError('unavailable')
+        self.assertFalse(dv.pass_reward_dialog(None,reader))
+
+    def test_receipt_distinguishes_reward_names_from_costs_in_both_languages(self):
+        for title,button in (('获得道具','确认'),('Items Obtained','Confirm')):
+            def read(body):
+                reader=Mock()
+                reader.words.side_effect=[[(title,640,156)],body,[(button,751,651)]]
+                return dv.pass_reward_dialog(None,reader)
+            for item in ('体力 ×30','精力 +10','Stamina x30','Energy +10','Crystals ×50'):
+                self.assertEqual(read([(item,640,395),(button,751,651)]),(751,651),item)
+            for warning in ('付款10','扣费30','消費50','消费20','付費','金额30','購買','續費','使用体力',
+                            '扣除精力','摧毁','Top-up','Use Stamina','Use your Energy','Charge',
+                            'Billing','USD 10','30 EUR','20元','Redeem','Unlock','消 耗 30',
+                            'Energy − 30','体力 -10','Use','Consumption'):
+                self.assertEqual(read([(warning,640,395)]),(),(title,warning))
+            for left,right in (('扣','費20'),('付','款10'),('Top-','up'),('Use','Stamina')):
+                body=[(right,670,398),('Energy',625,290),(left,594,394)]
+                self.assertEqual(read(body),(),(title,left,right))
+            self.assertEqual(read([('Other',524,650)]),())
+            self.assertEqual(read([('解锁「真理的信标',530,371)]),())
+        reader=Mock()
+        banner=('解锁「真理的信标」',524,650)
+        reader.words.side_effect=[[('获得道具',640,156)],[banner,('体力',640,395)],[banner,('确认',751,651)]]
+        self.assertEqual(dv.pass_reward_dialog(None,reader),(751,651))
+
+    def test_receipt_late_cost_warning_disarms_click_and_reward_count(self):
+        for warning in ('付款30','消費','Top-up','Use Stamina'):
+            r=self.route()
+            r.frame=Mock(return_value=object())
+            r.shape=(1280,720)
+            r.epoch=1
+            r.page.return_value=('pass_receipt',(751,651))
+            r.reader.words.side_effect=[[('获得道具',640,156)],[(warning,640,395)],[('确认',751,651)]]
+            with self.assertRaisesRegex(RuntimeError,'行令回执已变化'):
+                r.pass_finish('pass_track')
+            r.click.assert_not_called()
+            self.assertEqual(r.free,0)
+
+    def test_pass_receipt_is_only_eligible_after_claim_and_requires_two_matching_points(self):
+        r=self.route()
+        values=[]
+        def stable(read,*args,**kwargs):
+            values.extend(read(None) for _ in range(5))
+            return values[-1]
+        r.stable=stable
+        with patch('daily.dv.navigation',return_value='pass_track'), \
+             patch('daily.dv.pass_reward_dialog',side_effect=[(751,651),(789,651),(),(751,651),(752,650)]) as dialog:
+            self.assertEqual(Route.page(r,'pass_track'),'pass_track')
+            dialog.assert_not_called()
+            values.clear()
+            result=Route.page(r,'pass_track','pass_receipt')
+            self.assertNotEqual(values[0],values[1])
+            self.assertIsNone(values[2])
+            self.assertEqual(values[3],values[4])
+            self.assertEqual(result,('pass_receipt',(751,651)))
+
+    def test_pass_receipt_background_recheck_refuses_changed_or_repeated_dialog(self):
+        receipt=('pass_receipt',(751,651))
+        for fresh in ((),(799,651),(752,651)):
+            r=self.route()
+            r.frame=Mock(return_value=object())
+            r.shape=(1280,720)
+            r.epoch=1
+            r.page.side_effect=[receipt,receipt]
+            with patch('daily.dv.pass_reward_dialog',return_value=fresh),self.assertRaises(RuntimeError):
+                r.pass_finish('pass_track')
+            self.assertEqual(r.click.call_count,int(fresh==(752,651)))
+            self.assertEqual(r.free,0)
+        r.page.side_effect=[receipt,'pass_track']
+        r.click.reset_mock()
+        with patch('daily.dv.pass_reward_dialog',return_value=(751,651)), \
+             patch('daily.dv.pass_reward',return_value=()):
+            r.pass_finish('pass_track')
+            self.assertEqual(r.free,1)
+            self.assertEqual(r.click.call_args.args,(751,651))
+            refresh=r.click.call_args.kwargs['nav_check']
+            self.assertEqual(refresh(None),(751,651))
+            r.epoch+=1
+            self.assertFalse(refresh(None))
+
+
 class Budgets(unittest.TestCase):
     def test_group_validation(self):
         self.assertEqual([len(t) for t in GROUPS.values()],[3,7,8,6,2])
@@ -556,7 +785,7 @@ class Budgets(unittest.TestCase):
         button=[('快速移动',1088,660)]
         def read(head=title,fee=30,buttons=button,page='map'):
             v=Mock()
-            v.words.side_effect=[head,[(f'消耗体力：{fee}',1080,614)],buttons]
+            v.words.side_effect=[head,[(f'消耗体力：{fee}',1080,614)],[],buttons]
             evidence={}
             with patch.object(dv,'scene',return_value=page),patch.object(dv,'has',return_value=False):
                 result=dv.travel(v,frame,Plan(budget=120),evidence)
@@ -586,7 +815,7 @@ class Budgets(unittest.TestCase):
         v=Mock()
         v.words.side_effect=[[],[('实战锻炼',998,49)],[],[('消耗精力：',1053,621),('30',1129,621)]]
         self.assertEqual(dv.travel(v,frame,plan),(1087,658))
-        v.words.side_effect=[[(plan.name,998,49)],[('消耗体力：60',1087,621)]]
+        v.words.side_effect=[[(plan.name,998,49)],[('消耗体力：60',1087,621)],[]]
         self.assertIsNone(dv.travel(v,frame,plan))
         frame[:]=frame//3
         self.assertNotEqual(dv.scene(frame),'map')
@@ -648,7 +877,7 @@ class Budgets(unittest.TestCase):
         buttons=[('前往',994,660),('追踪',1169,660)]
         def read(title=titles,cost=amounts,actions=buttons,single=False):
             v=Mock()
-            v.words.side_effect=[title,cost,actions]
+            v.words.side_effect=[title,cost,cost,actions]
             with patch.object(dv,'scene',return_value='map'),patch.object(dv,'gray'),patch.object(dv,'has',return_value=single):
                 return dv.travel(v,None,plan)
         self.assertEqual(read(),(994,659))
@@ -767,7 +996,12 @@ class Budgets(unittest.TestCase):
         r.todo.assert_not_called()
         Route.enter(r)
         r.open_gate.assert_not_called()
-        r.click.assert_called_once_with(1110,660)
+        self.assertEqual(r.click.call_count,1)
+        self.assertEqual(r.click.call_args.args,(1110,660))
+        check=r.click.call_args.kwargs['nav_check']
+        with patch.object(dv,'detail',side_effect=[detail,(plan.name,3,30,127),(plan.name,2,30,97),None]):
+            self.assertEqual(check(None),(1110,660))
+            for _ in range(3):self.assertIsNone(check(None))
         r=Mock(plan=plan,book=Ledger(plan))
         r.stable.side_effect=['open',(plan.name,2,30,13)]
         self.assertFalse(Route.select(r))
@@ -1318,6 +1552,30 @@ class Budgets(unittest.TestCase):
         with self.assertRaises(RuntimeError):Route.execute(r)
         self.assertEqual(r.attack.release.call_count,2)
 
+    def test_free_receipts_survive_capture_restart_but_not_another_run(self):
+        job=Daily()
+        job.plan=Plan(budget=0,rewards=True,coffee=False,consumable=False)
+        job.book=Ledger(job.plan)
+        with patch('daily.owner',return_value=(3,4)),patch('daily.Vision'),patch('daily.Capture'):
+            first=Route(job,17)
+            first.page=Mock(return_value='world')
+            first.click=Mock()
+            first.gifts=lambda:first.received('world')
+            first.battle_pass=Mock(side_effect=RuntimeError('capture unavailable'))
+            with self.assertRaisesRegex(RuntimeError,'capture unavailable'):
+                first.execute()
+            self.assertEqual(first.free,1)
+            self.assertIn('gifts',job.book.completed_steps)
+            resumed=Route(job,17)
+            resumed.page=Mock(return_value='world')
+            resumed.gifts=Mock(side_effect=AssertionError('already claimed'))
+            resumed.battle_pass=Mock()
+            resumed.stages=Mock()
+            self.assertIn('共领奖 1 次',resumed.execute())
+            resumed.gifts.assert_not_called()
+            job.book=Ledger(job.plan)
+            self.assertEqual(Route(job,17).free,0)
+
     def test_launch_only(self):
         d=Daily()
         d.plan=Plan(rewards=False)
@@ -1326,6 +1584,91 @@ class Budgets(unittest.TestCase):
             self.assertIn('已进入大世界',d.loop('',None))
             run.assert_called_once()
             locate.assert_not_called()
+
+    def test_pending_debit_blocks_even_entry_or_relaunch(self):
+        from daily_roam import ReviewRequired
+        job=Daily()
+        with patch('entry.Entry.loop') as enter:
+            job.book.pending=30
+            with self.assertRaises(ReviewRequired):job.loop('',None)
+            job.book.pending=0
+            job.ledger=Mock(pending=('leisure',10))
+            with self.assertRaises(ReviewRequired):job.loop('',None)
+            enter.assert_not_called()
+
+    def test_outer_task_retry_retains_window_and_account_until_job_finishes(self):
+        from contextlib import ExitStack
+        from entry import Cue
+        import numpy as np
+        for change in ('window','account','same'):
+            with self.subTest(change=change),ExitStack() as stubs:
+                job=Daily()
+                job.plan=Plan(background=True,rewards=True,monthly_prompt=False)
+                job.detect=Mock(return_value=Cue('resume',stage='menu'))
+                job.stop.wait=Mock(side_effect=[False]*6+[True])
+                finished=[]
+                job.finished.connect(finished.append)
+                live=[10,55,100.]
+                def stub(name,**kwargs):
+                    return stubs.enter_context(patch(name,**kwargs))
+                for package in ('entry','daily'):
+                    stub(package+'.locate',side_effect=lambda:live[0])
+                    stub(package+'.game_identity',side_effect=lambda h:tuple(live))
+                    stub(package+'.owner',side_effect=lambda h:tuple(live[:2]))
+                    stub(package+'.read_only',return_value=False)
+                stub('entry.game_channel',return_value='')
+                stub('entry.binding',return_value=None)
+                stub('entry.game_pids',return_value={55})
+                stub('entry.is_game',return_value=True)
+                stub('entry.w',IsIconic=lambda h:False,GetForegroundWindow=lambda:99)
+                stub('entry.down',return_value=False)
+                stub('entry.Vision')
+                stub('entry.pythoncom.CoInitialize')
+                stub('entry.pythoncom.CoUninitialize')
+                stub('entry.Capture').return_value.grab.return_value=np.full((720,1280,3),56,np.uint8)
+                uid=stub('entry.read_uid',return_value='1000000001')
+                launch=stub('entry.subprocess.Popen')
+                click=stub('entry.click')
+                route=stub('daily.Route').return_value
+                route.identity=tuple(live[:2])
+                route.execute.side_effect=[RuntimeError('短暂采集失败'),'已恢复']
+                def wake(stop,delay):
+                    if change=='window':live[2]+=1
+                    if change=='account':uid.return_value='1000000002'
+                    return True
+                retry=stub('entry.resilience.wait_for_retry',side_effect=wake)
+                job.run('',None)
+                retry.assert_called_once_with(job.stop,3.)
+                self.assertEqual(route.execute.call_count,2 if change=='same' else 1)
+                self.assertIn({'same':'已恢复','window':'窗口已变化','account':'账号已变化'}[change],finished[0])
+                self.assertEqual(job.run_uid,'')
+                click.assert_not_called()
+                launch.assert_not_called()
+
+    def test_same_handle_and_pid_reused_after_verified_entry(self):
+        import entry
+        job=Daily()
+        job.plan=Plan(background=True,rewards=True)
+        job.run_identity=(10,77,100.)
+        job.ready_owner=job.run_identity[:2]
+        with (patch('entry.Entry.loop',return_value=entry.READY),
+              patch('daily.locate',return_value=10),patch('daily.owner',return_value=(10,77)),
+              patch('daily.game_identity',return_value=(10,77,101.)),patch('daily.Route') as route):
+            self.assertIn('窗口已变化',job.loop('',None))
+            route.assert_not_called()
+
+    def test_paid_navigation_rejects_window_reuse_and_latches_short_f8(self):
+        from threading import Event
+        r=Mock(plan=Plan(background=True),h=10,identity=(10,77),stop=Event())
+        r.run_identity=(10,77,100.)
+        with (patch('daily.binding',return_value=None),patch('daily.w.IsIconic',return_value=False),
+              patch('daily.game_identity',return_value=(10,77,101.)) as identity,
+              patch('daily.down',side_effect=[False,True,False])):
+            self.assertFalse(Route.valid(r))
+            identity.return_value=r.run_identity
+            self.assertFalse(Route.valid(r))
+            self.assertTrue(r.stop.is_set())
+            self.assertFalse(Route.valid(r))
 
     def test_rewards_only_and_spend_only(self):
         for claim in (True,False):
@@ -1541,6 +1884,34 @@ class RewardSearchFeedback(unittest.TestCase):
         self.finder.step(self.route,self.img,9)
         self.assertEqual(len(self.moves()),4)
         self.assertEqual(self.finder.still_scans,0)
+
+
+class ClaimMultiplier(unittest.TestCase):
+    def read(self,first,second,selected=1):
+        import numpy as np
+        img=np.zeros((720,1280,3),np.uint8)
+        reader=Mock()
+        reader.words.return_value=[(first,536,319),(second,546,409)]
+        def radio(g,key,box,q):
+            if key=='radio' and (box[1]<350)==(selected==1):return (876,box[1]+18)
+        with patch.object(dv,'scene',return_value='claim'),patch.object(dv,'energy',return_value=240), \
+             patch.object(dv,'has',return_value=True),patch.object(dv,'locate',side_effect=radio):
+            return dv.bill(reader,img)
+
+    def test_live_1440p_bill_recognizes_both_checked_rows(self):
+        for selected in (1,2):
+            for prefix in ('×','X','x','：x',''):
+                with self.subTest(selected=selected,prefix=prefix):
+                    bill=self.read(f'消耗{prefix}30获取奖励','消耗×60获取2倍奖励',selected)
+                    self.assertEqual(bill,Bill(240,30,selected,2))
+
+    def test_multiplier_does_not_hide_conflicting_or_missing_fees(self):
+        for amount in ('xx30','X030','￥X30','-x30','支付x30','Z30','30x','x3','x60','x'):
+            with self.subTest(amount=amount):
+                self.assertIsNone(self.read(f'消耗{amount}获取奖励','消耗×60获取2倍奖励'))
+        for amount in ('x30','X90','X+60','USDx60','×'):
+            with self.subTest(amount=amount):
+                self.assertIsNone(self.read('消耗X30获取奖励',f'消耗{amount}获取2倍奖励'))
 
 
 class WeeklyClaim(unittest.TestCase):

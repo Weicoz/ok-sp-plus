@@ -130,6 +130,66 @@ class LauncherPreferences(unittest.TestCase):
         picker.invalid()
         self.assertIn('文件名不是 Launcher.exe',picker.error.text())
 
+    def test_dialog_translates_known_errors_without_translating_paths_or_other_text(self):
+        from entry import PERMISSION,MONTHLY_DISABLED,MONTHLY_RECORDED,STAGE_NAMES
+        self.addCleanup(ui.i18n.set_language,ui.i18n.get_language())
+        ui.i18n.set_language('en_US')
+        picker=ui.LauncherDialog(None,str(self.exe),False)
+        self.addCleanup(picker.close)
+        self.assertEqual(picker.location.text(),str(self.exe))
+        self.assertEqual(picker.location.toolTip(),str(self.exe))
+        other=self.root/'另一个安装位置'
+        other.mkdir()
+        bad=other/'Launcher.exe'
+        bad.touch()
+        for path in (self.exe.with_name('Other.exe'),other/'SilverPalaceLauncherCN.exe',bad,None):
+            picker.set_candidate(str(path) if path else '','已选择启动器')
+            picker.invalid()
+            self.assertFalse(picker.confirm.isEnabled())
+            self.assertIn('Could not verify official launcher',picker.error.text())
+            self.assertNotRegex(picker.error.text()+picker.location.text(),r'[\u3400-\u9fff]')
+        note=r'D:\我自己的游戏\{任意文本} · 30 米 · 前进'
+        with patch.object(ui,'official_error',return_value=note):
+            picker.set_candidate(str(bad),'已选择启动器')
+            picker.invalid()
+            self.assertEqual(picker.location.text(),note)
+            self.assertTrue(picker.error.text().endswith(note))
+        for text in (PERMISSION,MONTHLY_DISABLED,MONTHLY_RECORDED,*STAGE_NAMES.values()):
+            self.assertNotRegex(ui.i18n.translate_event(text),r'[\u3400-\u9fff]')
+        ui.i18n.set_language('zh_CN')
+        picker.invalid(str(bad))
+        self.assertIn('版本子目录',picker.error.text())
+
+    def test_launch_and_server_help_follow_language_without_changing_user_values(self):
+        from PySide6.QtWidgets import QLabel
+        import server_ui
+        from server_profile import ServerProfile
+        self.addCleanup(ui.i18n.set_language,ui.i18n.get_language())
+        p=self.panel()
+        profile=ServerProfile('global','我的区服',uid='1000000001')
+        launcher=ui.LauncherDialog(p,str(self.exe),False)
+        region=server_ui.ServerDialog(p,profile)
+        self.addCleanup(launcher.close)
+        self.addCleanup(region.close)
+        def labels(parent):
+            return '\n'.join(w.text() for w in parent.findChildren(QLabel))
+        for language in ('en_US','zh_CN'):
+            ui.i18n.set_language(language)
+            english=language=='en_US'
+            self.assertIn('CN' if english else '国服',p.daily_launch.toolTip())
+            self.assertIn('no linked UID' if english else '未绑定 UID',p.daily_launch.toolTip())
+            self.assertIn('once' if english else '一次',p.daily_launch.toolTip())
+            self.assertIn('Follow Tracked Quest' if english else '跟随追踪任务',labels(p))
+            self.assertIn('Skip Story' if english else '跳过剧情',labels(p))
+            self.assertIn('English' if english else '英文',labels(launcher))
+            self.assertIn('Simplified Chinese' if english else '简体中文',labels(launcher))
+            self.assertIn('English' if english else '英文',labels(region))
+            self.assertIn('One-Click Login' if english else '一键登录',labels(region))
+            self.assertEqual(launcher.location.text(),str(self.exe))
+            self.assertEqual(region.server.text(),profile.server)
+            self.assertEqual(region.uid.text(),profile.uid)
+        self.daily.assert_not_called()
+
     def test_skip_then_select_from_settings(self):
         p=self.panel()
         self.respond(p,accept=False)

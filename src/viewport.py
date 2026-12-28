@@ -54,6 +54,32 @@ class Viewport:
                    (0, a, b+offset, c+offset, d+extra, length))
 
     @property
+    def tall_hud(self):
+        """Only a vertically extended HUD needs its centred bands restored."""
+        return self.vertical and len(self.logical)==6
+
+    def centered_regions(self,native,hud,regions):
+        """Restore centre-anchored 720p read regions without moving HUD controls."""
+        if not self.tall_hud:return hud
+        h,w=hud.shape[:2]
+        if native.shape[:2]!=(self.height,self.width) or (h,w)!=(self.logical[-1],self.width):
+            raise ValueError('采集尺寸已变化，请重新识别')
+        offset=(self.height-h)//2
+        result=hud.copy()
+        for x,y,r,b in regions:
+            x,r=round(x*w/1280),round(r*w/1280)
+            y,b=round(y*h/720),round(b*h/720)
+            result[y:b,x:r]=native[y+offset:b+offset,x:r]
+        return result
+
+    def centered_y(self,y):
+        """Map a centred 720p anchor to the sampled HUD, inverse to point()."""
+        if not self.tall_hud:return y
+        base=self.logical[-1]
+        native=y*base/720+(self.height-base)//2
+        return round(np.interp(native,self.physical,self.logical)*720/base)
+
+    @property
     def label(self):
         mode = {0: '', 2: ' · 已去黑边', 6: ' · 上下适配' if self.vertical else ' · 左右适配'}
         return f'{self.width} × {self.height}' + mode[len(self.logical)]

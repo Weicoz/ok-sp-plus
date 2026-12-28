@@ -264,6 +264,30 @@ def predict(f,model):
     z=(x-model['mean'])/model['std']
     return float(1/(1+np.exp(-np.clip(z@w[:-1]+w[-1],-35,35))))
 
+class _BackgroundRetries:
+    """Two late chances for one continuously visible, already sent key prompt."""
+    LIMIT=2
+    INTERVAL=.9
+
+    def __init__(self,stamp):
+        self.due=stamp+self.INTERVAL
+        self.expires=stamp+3.
+        self.count=0
+        self.previous=None
+
+    def check(self,img,now):
+        # Compare the action above the key, excluding the animated prompt.
+        # A small moving character during slow motion is sufficient.
+        sample=img[196:418:8,448:832:8]
+        previous=self.previous
+        self.previous=sample.copy()
+        if now<self.due or previous is None:return 0
+        if np.mean(cv2.absdiff(previous,sample)>12)<.01:return 0
+        self.count+=1
+        self.due=now+self.INTERVAL
+        return self.count
+
+
 class Guard:
     def __init__(self):
         self.model=json.loads((ASSETS / 'combat_model.json').read_text())
@@ -282,6 +306,7 @@ class Guard:
         self.handoff_until=0
         self.repeat_until=0
         self.motion_sample=None
+        self.bg_retries=None
         self.details={}
         self.last_trace=('',0.)
         self.audio_hint=None
@@ -293,8 +318,8 @@ class Guard:
             if reason==self.last_trace[0] and stamp-self.last_trace[1]<1:return
             if reason=='pair_rejected' and self.details.get('caption',0)<.35:return
         self.last_trace=(reason,stamp)
-        journal.add('defense',**dict(self.details,decision=reason),background=bool(bg),
-                    capture_ms=capture_ms,processing_ms=round((now-stamp)*1000))
+        return journal.add('defense',**dict(self.details,decision=reason),background=bool(bg),
+                           capture_ms=capture_ms,processing_ms=round((now-stamp)*1000))
 
     def switch_focus(self):
         """Discard timed actions across Alt+Tab, retaining only a recent QTE latch."""
@@ -306,8 +331,23 @@ class Guard:
 
     def unsent_prompt(self,move):
         """A stale frame was dropped before dispatch. Require a fresh QTE."""
+        self.bg_retries=None
         if move and self.prompt==move and self.details.get('decision')!='repeat':
             self.prompt=''
+
+    def prompt_result(self,move,background,sent):
+        # Only a confirmed initial delivery arms the late retries. A repeat
+        # must never start a new budget, including after a refused dispatch.
+        if not background or not sent:
+            self.bg_retries=None
+            if background:self.repeat_until=0
+        elif self.details.get('decision')=='first' and move==self.prompt:
+            self.bg_retries=_BackgroundRetries(self.prompt_seen)
+
+    def retry_label(self):
+        n=self.details.get('persistent_retry')
+        if n:return f' · 提示持续，后台补按 {n}/{_BackgroundRetries.LIMIT}'
+        return ' · 补按' if self.details.get('decision')=='repeat' else ''
 
     def is_red(self,f):
         return bool(f[3]>.21 and f[4]>.52 and predict(f,self.red_model)>=.53)
@@ -360,31 +400,45 @@ class Guard:
         self.repeat_until=0
         return True
 
-    def observe(self,img,now,delay_ms=200,*,prompts_only=False,allow_hotel=False,strip_override=None):
+    def observe(self,img,now,delay_ms=200,*,prompts_only=False,allow_hotel=False,strip_override=None,background=False):
         """Return status, point and a one-shot action. Never sleep on a pending dodge."""
         self.details={}
         move,xy=defense_prompt(img,strip_override=strip_override,stats=self.details)
         if not active(img,allow_hotel=allow_hotel,confirmed_prompt=bool(move)):
             self.repeat_until=0
+            self.bg_retries=None
             if move:self.details['decision']='hud_missing'
             self.prompt_gaps=0
             # Keep tracking an already handled key+caption even if a flare
             # hides the side HUD. Never arm or fire a new action here.
             if move and move==self.prompt and (now-self.prompt_seen<=.30 or now<=self.handoff_until):
                 self.prompt_seen=now
+            elif background and not move and now-self.prompt_seen>.50 and now>self.handoff_until:
+                self.prompt=''
             self.pending=None
             self.previous=None
             self.latched=''
             return None
         if move:
             # Two clear combat frames between prompts can separate rapid hits.
-            # A single missing frame needs a longer gap. A stall or a focus
-            # change alone is not evidence of a second attack.
+            # A single missing frame needs a longer gap.
             gap=now-self.prompt_seen
-            rearmed=(gap>.30 or (self.prompt_gaps>=2 and gap>=.12)
+            # Slow background capture alone is not evidence of a new prompt.
+            # Require an observed absence before reopening the retry budget.
+            rearmed=((gap>.50 and not background) or (self.prompt_gaps>=2 and gap>=.12)
                      or (self.prompt_gaps>=1 and gap>=.20))
             fire=move!=self.prompt or (rearmed and now>self.handoff_until)
             repeat=(prompts_only or getattr(self,'repeat_prompts',False)) and self._repeat(img,now,move,fire)
+            if self.bg_retries:
+                if (not background or fire or self.prompt_gaps or not 0<gap<=.45
+                        or now>self.bg_retries.expires):
+                    self.bg_retries=None
+                else:
+                    number=self.bg_retries.check(img,now)
+                    if number:
+                        self.details['persistent_retry']=number
+                        repeat=True
+                        if number>=self.bg_retries.LIMIT:self.bg_retries=None
             self.details['decision']='first' if fire else 'repeat' if repeat else 'latched'
             self.prompt_gaps=0
             self.handoff_until=0
@@ -395,6 +449,7 @@ class Guard:
             title='按键提示 · 右键化解' if move=='guard' else '按键提示 · Shift 闪避'
             return title,tuple(i*2 for i in xy),move if fire or repeat else ''
         self.repeat_until=0
+        self.bg_retries=None
         if self.prompt:
             self.prompt_gaps=min(2,self.prompt_gaps+1)
         if prompts_only:

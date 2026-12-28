@@ -320,14 +320,19 @@ class Positions(Base):
         frame[:150]=np.roll(frame[:150],(2*vertical,2*shift),axis=(0,1))
         return position.signature(frame)
 
-    def play(self,*samples,segment=0,blocked=False):
+    def play(self,*samples,segment=0,blocked=False,gap=False):
         job=Mock()
-        job.latest.side_effect=[(float('inf'),s) for s in samples]
+        job.latest.side_effect=[s if isinstance(s,Exception) else (float('inf'),s) for s in samples]
         self.actions=[]
+        self.delays=[]
+        def pause(job,check,pauses,end,reason):
+            self.delays.append(pauses.next(end))
         def record(*args):
             self.actions.extend(args[-2]['steps'])
             if blocked and len(self.actions)==1:raise patrol._Blocked('wall')
-        with patch.object(self.p,'_play_ok'),patch.object(self.p,'_play_steps',side_effect=record):
+            if gap and len(self.actions)==1:raise patrol._FrameGap('lost')
+        with (patch.object(self.p,'_play_ok'),patch.object(self.p,'_play_steps',side_effect=record),
+              patch.object(self.p,'_pause_playback',side_effect=pause)):
             return self.p._play_loop(job,10,2,(1280,720),dict(self.route,segment=segment),True)
 
     def test_landmarks_recorded_by_time_not_by_step(self):
@@ -384,9 +389,29 @@ class Positions(Base):
         symbol[:-256]=0
         symbol[:-256].reshape(48,48)[10:17,10:17]=12
         self.assertIsNone(position.offset(symbol,symbol))
-        for bad in (self.sample(3),wrong,np.zeros_like(wrong)):
+        for bad in (self.sample(3),wrong):
             with self.assertRaises(patrol._Stop):self.play(bad)
             self.assertEqual(self.actions,[])
+            self.assertEqual(self.delays,[])
+        with self.assertRaisesRegex(patrol._Stop,'F8'):
+            self.play(*([np.zeros_like(wrong)]*9),patrol._Stop('F8'))
+        self.assertEqual(self.actions,[])
+        self.assertEqual(self.delays,[3,5,8,8,8])
+
+    def test_missing_map_at_start_waits_without_accepting_a_different_place(self):
+        s=self.sample
+        blank=np.zeros_like(s(0))
+        self.play(*([blank]*9),s(5),s(5),s(10),segment=1)
+        self.assertEqual(self.delays,[3,5,8,8,8])
+        self.assertEqual(self.actions,[dict(keys=('W',),ms=2500)])
+        with self.assertRaisesRegex(patrol._Stop,'起点不匹配'):
+            self.play(blank,s(8),s(8),segment=1)
+        self.assertEqual(self.actions,[])
+        self.assertEqual(self.delays,[3])
+        with self.assertRaisesRegex(patrol._Stop,'定位不符'):
+            self.play(blank,s(19),s(19),segment=1)
+        self.assertEqual(self.actions,[])
+        self.assertEqual(self.delays,[3])
 
     def test_resume_from_verified_landmark_only_runs_remaining_time(self):
         self.assertEqual(self.play(self.sample(5),self.sample(10),segment=1),2500)
@@ -396,8 +421,8 @@ class Positions(Base):
         for shift,key in ((8,'W'),(12,'S')):
             self.play(self.sample(5),self.sample(shift),self.sample(10),segment=1)
             self.assertEqual(self.actions[-1],dict(keys=(key,),ms=250))
-        with self.assertRaises(patrol._Stop):
-            self.play(self.sample(5),self.sample(8),self.sample(8),segment=1)
+        self.play(self.sample(5),*([self.sample(8)]*8),self.sample(10),self.sample(10),segment=1)
+        self.assertEqual(self.delays,[3,5,8,8])
         self.assertEqual(len(self.actions),2)
         self.assertIsNone(position.correction(self.sample(5),self.sample(10),(0,3),self.steps))
 
@@ -424,7 +449,9 @@ class Positions(Base):
         with patch.object(self.p,'_yaw') as turn:
             self.play(tilted,s(0),s(5),s(10))
             self.assertEqual(turn.call_args.args[-1],2)
-            with self.assertRaisesRegex(patrol._Stop,'视角未恢复'):self.play(tilted,tilted)
+            with self.assertRaisesRegex(patrol._Stop,'F8'):
+                self.play(*([tilted]*8),patrol._Stop('F8'))
+            self.assertEqual(self.delays,[3,5,8,8])
             self.assertEqual(self.actions,[])
             with self.assertRaisesRegex(patrol._Stop,'转向后位置不符'):self.play(tilted,s(4))
             self.assertEqual(turn.call_count,3)
@@ -434,16 +461,59 @@ class Positions(Base):
 
     def test_escape_requires_side_then_forward_progress(self):
         s=self.sample
-        self.play(s(5),s(6),s(6,2),s(8,2),s(10,2),s(10),segment=1,blocked=True)
+        self.play(s(5),s(6),s(6),s(6),s(6,2),s(8,2),s(10,2),s(10),segment=1,blocked=True)
+        self.assertEqual(self.delays,[3])
         self.assertEqual([(d['keys'][0],d['ms']) for d in self.actions],
                          [('W',2500),('D',200),('W',250),('W',250),('A',250)])
-        for side in [s(6),s(6,-2)]:
+        for frames in [0,7]:
             with self.assertRaisesRegex(patrol._Stop,'侧移无效'):
-                self.play(s(5),s(6),side,segment=1,blocked=True)
+                self.play(s(5),s(6),s(6),s(6),*([s(6)]*frames),s(6,-2),s(6,-2),segment=1,blocked=True)
             self.assertEqual(len(self.actions),2)
+            self.assertEqual(self.delays,[3,5,8,8,8] if frames else [3])
         with self.assertRaisesRegex(patrol._Stop,'仍受阻'):
-            self.play(s(5),s(6),s(6,2),s(6,2),segment=1,blocked=True)
+            self.play(s(5),s(6),s(6),s(6),*([s(6,2)]*8),s(5,2),s(5,2),segment=1,blocked=True)
         self.assertEqual(len(self.actions),3)
+
+    def test_delayed_arrival_does_not_replay_interrupted_section_or_pulse(self):
+        s=self.sample
+        self.play(s(5),s(6),s(10),s(10),segment=1,blocked=True)
+        self.assertEqual(self.actions,[dict(keys=('W',),ms=2500)])
+        self.assertEqual(self.delays,[3])
+        self.play(s(5),s(8),s(8),s(8),s(8),s(10),s(10),segment=1)
+        self.assertEqual(self.delays,[3,5])
+        self.assertEqual([a['ms'] for a in self.actions],[2500,250])
+
+    def test_pause_needs_two_matching_fresh_locations_and_views(self):
+        s=self.sample
+        wrong=s(10)
+        wrong[-256:]*=-1
+        for a,b in [(s(9),s(10)),(wrong,s(10)),(s(4),s(4))]:
+            with self.assertRaises(patrol._Stop):
+                self.play(s(5),s(6),a,b,segment=1,blocked=True)
+            self.assertEqual(len(self.actions),1)
+        self.play(s(5),np.zeros_like(s(5)),s(10),s(10),segment=1)
+        self.assertEqual(self.delays,[3])
+        self.assertEqual(len(self.actions),1)
+
+    def test_delayed_yaw_confirmation_does_not_send_a_second_turn(self):
+        s=self.sample
+        tilted=s(0)
+        sides=tilted[-256:].reshape(2,8,16)
+        sides[:]=np.roll(sides,2,axis=2)
+        with patch.object(self.p,'_yaw') as turn:
+            self.play(*([tilted]*10),s(0),s(0),s(5),s(10))
+            self.assertEqual(self.delays,[3,5,8,8,8])
+            turn.assert_called_once()
+
+    def test_frame_gap_resumes_after_verified_landmark_without_replaying_section(self):
+        s=self.sample
+        gaps=[patrol._FrameGap('frozen') for _ in range(4)]
+        self.play(s(0),*gaps,s(5),s(5),s(10),gap=True)
+        self.assertEqual(self.delays,[3,5,8,8,8])
+        self.assertEqual(self.actions,[dict(keys=('W',),ms=2500)]*2)
+        with self.assertRaisesRegex(patrol._Stop,'恢复后位置不符'):
+            self.play(s(0),*gaps,s(1),s(1),gap=True)
+        self.assertEqual(len(self.actions),1)
 
     def test_rejoin_only_adjacent_verified_straight(self):
         self.route['landmarks'][2]['signature']=position.encode(self.sample(18))
@@ -455,14 +525,17 @@ class Positions(Base):
         self.assertEqual(len(self.actions),1)
 
     def test_stale_render_is_never_treated_as_wall(self):
-        for moving_actor in [True,False]:
+        for moving_actor,landmark,blank in [(True,False,False),(False,False,False),
+                                            (False,True,False),(True,True,True)]:
             win,process,user=self.target_mocks(foreground=99)
             job=patrol._Job('play')
+            job.landmark_play=landmark
             job.arm(1)
             job.stop.wait=Mock(side_effect=[False,True])
             cam=Mock()
             after=self.img.copy()
             if moving_actor:after[250:570,492:788]=255
+            if blank:after[:150]=0
             cam.grab.side_effect=[self.img,after]
             with (patch('patrol.Capture',return_value=cam),patch('patrol.locate',return_value=10),
                   patch('patrol.is_game',return_value=True),patch('patrol.w',win),
@@ -473,9 +546,53 @@ class Positions(Base):
                 self.p._input={'keys':['W']}
                 try:self.p._capture(job)
                 finally:self.p._input=None
-            self.assertEqual(job.blocked.is_set(),moving_actor)
-            self.assertNotEqual(job.abort.is_set(),moving_actor)
+            self.assertEqual(job.blocked.is_set(),moving_actor and not blank)
+            self.assertEqual(job.frame_gap.is_set(),landmark and (blank or not moving_actor))
+            self.assertEqual(job.abort.is_set(),not landmark and not moving_actor)
             cam.close.assert_called_once()
+
+    def test_capture_gap_requires_new_world_frame_from_same_source(self):
+        for outcome in ('fresh','combat','changed','window','legacy'):
+            with self.subTest(outcome=outcome):
+                job=patrol._Job('play')
+                job.landmark_play=outcome!='legacy'
+                job.stop.wait=Mock(side_effect=[False,False,False,True])
+                cam=Mock(method='WGC')
+                changed=self.img.copy()
+                changed[260:360,510:620]=255
+                def last(h):
+                    if outcome=='changed':cam.method='other'
+                    return changed
+                gap=patrol.StaleFrame('窗口已改变' if outcome=='window' else '等待游戏画面变化')
+                frames=iter([self.img,gap,self.img,changed])
+                def grab(h):
+                    frame=next(frames)
+                    if isinstance(frame,Exception):raise frame
+                    return last(h) if frame is changed else frame
+                cam.grab.side_effect=grab
+                win,process,user=self.target_mocks(foreground=99)
+                actual=job.mark_frame
+                job.mark_frame=Mock(side_effect=actual)
+                with (patch('patrol.Capture',return_value=cam),patch('patrol.locate',return_value=10),
+                      patch('patrol.is_game',return_value=True),patch('patrol.w',win),
+                      patch('patrol.win32process',process),patch('patrol.win32api',user),
+                      patch('patrol.navigation',return_value='world'),
+                      patch('patrol.active',side_effect=[False,outcome=='combat'])):
+                    self.p._capture(job)
+                self.assertEqual(job.abort.is_set(),outcome!='fresh')
+                self.assertEqual(job.frame_gap.is_set(),outcome not in ('legacy','window'))
+                self.assertEqual(job.mark_frame.call_count,2 if outcome=='fresh' else 1)
+                self.assertFalse(win.PostMessage.called)
+                cam.close.assert_called_once()
+
+    def test_dead_monitor_aborts_even_during_read_only_wait(self):
+        job=patrol._Job('play')
+        job.landmark_play=True
+        job.frame_gap.set()
+        with patch.object(self.p,'_capture',side_effect=RuntimeError('lost')):
+            self.p._monitor(job)
+        self.assertTrue(job.abort.is_set())
+        self.assertIn('监控中断',job.failure())
 
 
 class Monitor(Base):

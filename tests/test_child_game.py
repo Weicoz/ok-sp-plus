@@ -7,6 +7,15 @@ from PySide6.QtWidgets import QApplication
 
 import child_game as game
 import entry
+import i18n
+from app import Panel
+
+
+class ChildPanel(SimpleNamespace):
+    """Use the real translation and raw event forwarding without starting a panel."""
+    set_status=Panel.set_status
+    _note_prefixed=Panel._note_prefixed
+    note=Panel.note
 
 
 class ChildGameTests(unittest.TestCase):
@@ -15,9 +24,11 @@ class ChildGameTests(unittest.TestCase):
         cls.app=QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.panel=SimpleNamespace(server_profile=entry.DEFAULT_SERVER,mouse_guard=True,
-            cursor_sync=True,launcher_path='test-launcher',note=Mock(),status=Mock(),
+        self.panel=ChildPanel(server_profile=entry.DEFAULT_SERVER,mouse_guard=True,
+            cursor_sync=True,launcher_path='test-launcher',forward_note=Mock(),status=Mock(),
+            summary=Mock(),events=Mock(),
             buttons={'background':Mock()})
+        self.panel.events.count.return_value=0
         self.panel.buttons['background'].isChecked.return_value=True
         self.ready=Mock()
         self.failed=Mock()
@@ -102,9 +113,45 @@ class ChildGameTests(unittest.TestCase):
                 cue=self.job.detect(None,False,None)
             self.assertEqual(cue.kind,'auth')
             self.assertFalse(cue.point)
-        self.assertIn('手动处理',self.panel.note.call_args.args[0])
+        self.assertIn('手动处理',self.panel.forward_note.call_args.args[0])
         with patch.object(entry.Entry,'detect',return_value=entry.Cue('world')):
             self.assertEqual(self.job.detect(None,False,None).kind,'world')
+
+    def test_child_status_translates_only_display_and_forwards_the_original_event(self):
+        self.addCleanup(i18n.set_language,i18n.get_language())
+        i18n.set_language('en_US')
+        for text in (entry.AUTH,entry.CHARACTER,entry.PERMISSION,entry.TITLE_WAIT,
+                     '国际服 · 请手动完成登录和验证，随后自动继续',
+                     'Global · Europe · '+entry.LOGIN_HINTS['server']):
+            self.job.progress.emit(text)
+            shown=self.panel.status.setText.call_args.args[0]
+            self.assertTrue(shown.startswith('Isolated Desktop · '))
+            self.assertNotRegex(shown,r'[\u3400-\u9fff]')
+            self.assertEqual(self.panel.summary.setText.call_args.args[0],shown)
+            self.assertTrue(self.panel.events.insertItem.call_args.args[1].endswith(shown))
+            self.assertEqual(self.panel.forward_note.call_args.args,('独立桌面 · '+text,))
+            self.assertEqual(self.panel._status_raw,text)
+        path=r'D:\中文 游戏\白银之城\Launcher.exe'
+        self.job.progress.emit(path)
+        self.assertEqual(self.panel.status.setText.call_args.args[0],'Isolated Desktop · '+path)
+        self.assertEqual(self.panel.forward_note.call_args.args,('独立桌面 · '+path,))
+        i18n.set_language('zh_CN')
+        self.job.progress.emit(entry.AUTH)
+        self.assertEqual(self.panel.status.setText.call_args.args[0],'独立桌面 · '+entry.AUTH)
+
+    def test_translated_child_reward_wait_keeps_login_filter_and_completion_raw(self):
+        self.addCleanup(i18n.set_language,i18n.get_language())
+        i18n.set_language('en_US')
+        with patch.object(entry.Entry,'detect',return_value=entry.Cue('monthly',(640,560))):
+            self.assertEqual(self.job.detect(None,False,None),entry.Cue('auth'))
+        for text in (entry.AUTH,'国际服 · 请手动完成登录和验证，随后自动继续'):
+            self.job.progress.emit(text)
+        self.panel.status.setText.assert_called_once()
+        self.assertNotRegex(self.panel.status.setText.call_args.args[0],r'[\u3400-\u9fff]')
+        self.panel.forward_note.assert_called_once_with('独立桌面 · 请在独立桌面手动处理月卡或奖励提示，随后自动继续')
+        self.job.finished.emit(entry.PERMISSION)
+        self.failed.assert_called_once_with(entry.PERMISSION)
+        self.ready.assert_not_called()
 
     def test_cancel_invalidates_late_signals(self):
         game.cancel(self.panel)
@@ -114,7 +161,7 @@ class ChildGameTests(unittest.TestCase):
         replacement=self.panel._child_game
         self.job.progress.emit('stale')
         self.job.finished.emit(entry.READY)
-        self.panel.note.assert_not_called()
+        self.panel.forward_note.assert_not_called()
         self.ready.assert_not_called()
         self.assertIs(self.panel._child_game,replacement)
         replacement.finished.emit(entry.PERMISSION)

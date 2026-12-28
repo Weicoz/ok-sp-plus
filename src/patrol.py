@@ -12,6 +12,8 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import QLineEdit
 
 from qfluentwidgets import ComboBox, FluentIcon as Icon
+from shiboken6 import isValid as _qt_is_valid
+import i18n
 from panel_kit import Button, RunIcon, caption, label, layout, scroll, surface
 
 import win32api
@@ -20,6 +22,8 @@ from screen import Capture, StaleFrame, is_game, locate, w, win32process
 from actions import down, send, VIRTUAL, extended_key
 from mouse_guard import gesture as mouse_gesture
 import patrol_position as position
+from resilience import PauseBackoff
+from ui_guard import UiOperation
 from viewport import Viewport, task_frame
 from daily_vision import navigation
 from combat import active
@@ -54,6 +58,10 @@ class _Stop(Exception):
 
 class _Blocked(_Stop):
     """Rendering continues, but both scenery and minimap have stopped moving."""
+
+
+class _FrameGap(_Stop):
+    """A verified landmark playback lost its live visual feedback."""
 
 
 def clean_name(name):
@@ -243,12 +251,39 @@ def panel_busy(panel):
     return ''
 
 
+class _PlaybackTrace:
+    """One operation per route section, short correction or camera turn."""
+    def __init__(self,background):
+        self.background=background
+        self.op=None
+
+    def begin(self,step,reason):
+        self.finish('no_measurement')
+        self.op=UiOperation('patrol',step,reason,self.background)
+        if step=='start':self.op.dispatch('read_only')
+
+    def gap(self):
+        if self.op:self.op.gap='unavailable'
+
+    def sent(self):
+        if self.op:self.op.dispatch('sent')
+
+    def finish(self,reason):
+        if self.op:
+            self.op.finish(reason)
+            self.op=None
+
+
 class _Job:
     def __init__(self,kind):
         self.kind=kind
         self.stop=threading.Event()
         self.abort=threading.Event()
         self.blocked=threading.Event()
+        self.landmark_play=False
+        self.trace=None
+        self.frame_gap=threading.Event()
+        self.pause_message=None
         self.lock=threading.Lock()
         self.reason=''
         self.ready=False
@@ -354,10 +389,30 @@ class Patrol(QObject):
         self._landmarks=None
         self._routes={}
         self._input=None
+        self._status_raw='等待操作'
         self.page=self._build()
-        self.noted.connect(self.status.setText)
+        self.noted.connect(self._set_status)
         self.updated.connect(self._refresh)
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
         self._reload_routes()
+
+    def _set_status(self,text):
+        self._status_raw=text
+        if _qt_is_valid(self.status):
+            self.status.setText(i18n.translate_event(text))
+
+    def _retranslate(self):
+        if not _qt_is_valid(self.page):return
+        self.status.setText(i18n.translate_event(self._status_raw))
+        for idx in range(self.route_combo.count()):
+            data=self.route_combo.itemData(idx)
+            if not data:
+                self.route_combo.setItemText(idx,i18n.t('暂无已保存路线'))
+            elif data in self._routes:
+                seconds=self._routes[data]['duration_ms']/1000
+                self.route_combo.setItemText(idx,i18n.translate_event(f'{data}  ·  {seconds:.1f} 秒'))
+        self._segments()
 
     @property
     def active(self):
@@ -379,9 +434,9 @@ class Patrol(QObject):
             '1. 点击「开始录制」后切回游戏，用设定的移动键行走，停止后命名保存。\n'
             '2. 回放只对开始时的同一个游戏窗口。开启「后台运行」时只向该窗口投递按键消息；'
             '关闭时仅在游戏前台发送。\n'
-            '3. 离开大世界、进入战斗、画面冻结、前台模式失焦或按 F8 时停止并松键。\n'
+            '3. 离开大世界、进入战斗、前台模式失焦或按 F8 时停止并松键。\n'
             '4. 新路线可从定位点继续。请回到原位置和视角。直行偏离时尝试短步纠偏，确认碰墙时尝试侧移。'
-            '视角小幅偏移时只向游戏窗口发送转向消息，无法复核就停。\n'
+            '画面停滞或定位暂时丢失会先松键，再按 3 秒、5 秒、每 8 秒复核。位置或视角冲突时停止。\n'
             '5. 旧版和分享路线只按时长回放，无定位纠偏。巡游不点击、不交互。'))
         body.addWidget(guide)
 
@@ -391,9 +446,9 @@ class Patrol(QObject):
         row=layout(None,horizontal=True,gap=10)
         box.addLayout(row)
         self.name_edit=QLineEdit()
-        self.name_edit.setPlaceholderText('路线名称（必填）')
+        i18n.bind_attr(self.name_edit,'setPlaceholderText','路线名称（必填）')
         self.name_edit.setMaxLength(32)
-        self.name_edit.setFixedWidth(230)
+        self.name_edit.setMinimumWidth(230)
         self.name_edit.returnPressed.connect(self.save_recorded)
         row.addWidget(self.name_edit)
         self.record_button=Button('go','开始录制',Icon.CAMERA,self.start_record,36)
@@ -411,18 +466,18 @@ class Patrol(QObject):
         row=layout(None,horizontal=True,gap=10)
         box.addLayout(row)
         self.route_combo=ComboBox()
-        self.route_combo.setFixedWidth(260)
+        self.route_combo.setMinimumWidth(260)
         self.route_combo.currentIndexChanged.connect(self._segments)
         row.addWidget(self.route_combo)
         self.segment_combo=ComboBox()
-        self.segment_combo.setFixedWidth(195)
+        self.segment_combo.setMinimumWidth(195)
         row.addWidget(self.segment_combo)
         self.play_button=Button('go','回放路线',RunIcon.PLAY,self.start_playback,36)
         row.addWidget(self.play_button)
         row.addStretch()
         body.addWidget(playback)
 
-        self.status=label('等待操作',13,True,wrap=True)
+        self.status=label(i18n.t(self._status_raw),13,True,wrap=True,tr=False)
         body.addWidget(self.status)
         return area
 
@@ -440,11 +495,11 @@ class Patrol(QObject):
         self.route_combo.clear()
         names=list(self._routes)
         if not names:
-            self.route_combo.addItem('暂无已保存路线',userData='')
+            self.route_combo.addItem(i18n.t('暂无已保存路线'),userData='')
         else:
             for name in names:
                 seconds=self._routes[name]['duration_ms']/1000
-                self.route_combo.addItem(f'{name}  ·  {seconds:.1f} 秒',userData=name)
+                self.route_combo.addItem(i18n.translate_event(f'{name}  ·  {seconds:.1f} 秒'),userData=name)
             index=self.route_combo.findData(current) if current in self._routes else 0
             self.route_combo.setCurrentIndex(max(0,index))
         self.route_combo.blockSignals(False)
@@ -456,9 +511,9 @@ class Patrol(QObject):
         self.segment_combo.clear()
         for i,point in enumerate(route.get('landmarks',())):
             if point['ms']<route['duration_ms']:
-                self.segment_combo.addItem(f'第 {i+1} 段 · {point["ms"]/1000:.1f} 秒',userData=i)
+                self.segment_combo.addItem(i18n.translate_event(f'第 {i+1} 段 · {point["ms"]/1000:.1f} 秒'),userData=i)
         if not self.segment_combo.count():
-            self.segment_combo.addItem('从头回放 · 无定位',userData=0)
+            self.segment_combo.addItem(i18n.t('从头回放 · 无定位'),userData=0)
         self.segment_combo.setCurrentIndex(0)
 
     def _refresh(self):
@@ -530,6 +585,7 @@ class Patrol(QObject):
                 self._notify('上次移动键未能松开，请检查游戏窗口')
                 return False
             job=_Job(kind)
+            job.landmark_play=bool(kind=='play' and route and route.get('landmarks'))
             self._job=job
             self._active=True
             if kind=='record':
@@ -644,6 +700,10 @@ class Patrol(QObject):
         import pythoncom
         pythoncom.CoInitialize()
         try:self._capture(job)
+        except Exception as exc:
+            if not job.landmark_play:raise
+            # A live, recovering capture and a dead monitor are different.
+            job.fail('巡游画面监控中断 · '+str(exc)[:60])
         finally:pythoncom.CoUninitialize()
 
     def _capture(self,job):
@@ -653,6 +713,7 @@ class Patrol(QObject):
         size=None
         previous=None
         terrain=actor=held=None
+        source=last_thumb=frozen=None
         changed_at=0.
         try:
             while not job.stop.is_set():
@@ -674,9 +735,16 @@ class Patrol(QObject):
                 try:
                     raw=cam.grab(h)
                     captured_at=time.monotonic()
-                except StaleFrame:
+                except StaleFrame as exc:
                     if job.stop.is_set():
                         return
+                    if (job.landmark_play and job.ready and source and cam.method==source
+                            and str(exc) in ('等待窗口返回新帧','等待游戏画面变化')
+                            and self._target_ok(h,owner,size) and is_game(h)):
+                        job.frame_gap.set()
+                        frozen=last_thumb
+                        if job.stop.wait(.35):return
+                        continue
                     job.fail('画面停滞，已松开按键')
                     return
                 except Exception as exc:
@@ -687,6 +755,19 @@ class Patrol(QObject):
                 if raw is None:
                     job.fail('未获取到游戏画面')
                     return
+                if job.landmark_play:
+                    if source is None:source=cam.method
+                    if cam.method!=source:
+                        job.fail('画面采集来源已改变')
+                        return
+                    # A reconnect may return the same frozen frame as new.
+                    # Keep it out of the motion and landmark checks.
+                    current=raw[::13,::13,:3]
+                    if frozen is not None and np.array_equal(current,frozen):
+                        if job.stop.wait(.35):return
+                        continue
+                    frozen=None
+                    last_thumb=current.copy()
                 try:
                     layout=Viewport.detect(raw)
                     small=task_frame(layout.frame(raw))
@@ -700,6 +781,10 @@ class Patrol(QObject):
                     job.fail('检测到战斗')
                     return
                 if time.monotonic()-captured_at>FRAME_MAX_AGE:
+                    if job.landmark_play and job.ready:
+                        job.frame_gap.set()
+                        if job.stop.wait(FRAME_INTERVAL):return
+                        continue
                     job.fail('画面识别超时，已停止巡游')
                     return
                 sample=position.signature(small)
@@ -714,10 +799,19 @@ class Patrol(QObject):
                     terrain,actor,held=sample,pose.copy(),keys
                 armed_at=job.armed_since()
                 if keys and armed_at is not None and captured_at-max(changed_at,armed_at)>STALE_LIMIT:
-                    if (len(keys)!=1 or not scenery_moved(actor,pose)
-                            or position.offset(terrain,sample)!=(0,0)):
+                    delta=position.offset(terrain,sample)
+                    missing=job.landmark_play and delta is None and position.offset(sample,sample) is None
+                    if len(keys)!=1 or (delta!=(0,0) and not missing):
                         job.fail('持续移动时场景无进展，已停止回放')
                         return
+                    if missing or not scenery_moved(actor,pose):
+                        if not job.landmark_play:
+                            job.fail('持续移动时场景无进展，已停止回放')
+                            return
+                        job.frame_gap.set()
+                        frozen=last_thumb
+                        if job.stop.wait(.35):return
+                        continue
                     with self._input_lock:
                         if self._input is moving and tuple(moving['keys'])==keys:
                             job.blocked.set()
@@ -830,6 +924,8 @@ class Patrol(QObject):
         with self._input_lock:
             if job is not None and (job.stop.is_set() or job.abort.is_set()):
                 raise _Stop('已停止回放')
+            if job is not None and job.frame_gap.is_set():
+                raise _FrameGap('等待游戏画面恢复')
             info=self._input
             if info is not None and (info['h'],info['owner'],info['bg'])!=(h,owner,bool(background)):
                 raise RuntimeError('输入目标已改变')
@@ -888,7 +984,7 @@ class Patrol(QObject):
                 self._release_key_locked(key)
             return self._input is None
 
-    def _play_ok(self,job,h,owner,size,background,now=None):
+    def _play_ok(self,job,h,owner,size,background,now=None,*,read_only=False):
         now=time.monotonic() if now is None else now
         if job.stop.is_set():
             raise _Stop('已停止回放')
@@ -902,6 +998,10 @@ class Patrol(QObject):
             raise _Stop('回放已停止 · 游戏失去前台焦点')
         if not background and any(down(k) for k in (wc.VK_CONTROL,wc.VK_MENU,wc.VK_LWIN,wc.VK_RWIN)):
             raise _Stop('回放已停止 · 检测到系统组合键')
+        if job.landmark_play and (job.frame_gap.is_set() or not job.healthy(now)):
+            if read_only:return
+            if not self._release_all():raise _Stop('画面停滞时无法松开移动键')
+            raise _FrameGap('等待游戏画面恢复')
         if not job.healthy(now):
             raise _Stop('回放已停止：'+(job.failure() or '画面检查超时'))
         if job.blocked.is_set():
@@ -923,14 +1023,51 @@ class Patrol(QObject):
                 if sent is not None and not sent:raise _Stop('游戏窗口拒绝转向消息')
                 if job.stop.wait(.035):raise _Stop('已停止回放')
 
+    def _pause_playback(self,job,check,pauses,end,reason):
+        """Stay disarmed while the capture thread continues its normal checks."""
+        if not self._release_all():raise _Stop('暂停回放时无法松开移动键')
+        check()
+        delay=pauses.next(end,task='patrol')
+        message=(pauses.describe('巡游',delay,end+' · '+reason) if pauses.count<3 else
+                 f'巡游 · {end} · {reason}，已松键，每 8 秒原地复核，F8 停止')
+        if job.pause_message!=message:
+            self._notify(message)
+            job.pause_message=message
+        due=time.monotonic()+delay
+        with pauses.waiting():
+            while True:
+                check()
+                remaining=due-time.monotonic()
+                if remaining<=0:return
+                if job.stop.wait(min(.04,remaining)):raise _Stop('已停止回放')
+
     def _play_loop(self,job,h,owner,size,route,background):
+        trace=job.trace=_PlaybackTrace(background)
+        try:
+            return self._play_route(job,h,owner,size,route,background,trace)
+        except _Stop:
+            trace.finish('stopped')
+            raise
+        except Exception:
+            trace.finish('error')
+            raise
+        finally:
+            trace.finish('no_measurement')
+            job.trace=None
+
+    def _play_route(self,job,h,owner,size,route,background,trace):
         if not route.get('landmarks'):
+            trace.begin('timed','route_selected')
             return self._play_steps(job,h,owner,size,route,background)
+        job.landmark_play=True
         points=route['landmarks']
         start=route.get('segment',0)
         total=route['duration_ms']
+        pauses=PauseBackoff()
         def check():
             self._play_ok(job,h,owner,size,background)
+        def idle_check():
+            self._play_ok(job,h,owner,size,background,read_only=True)
         def observe():
             # Do not judge the result of a key press from an earlier frame.
             after=time.monotonic()
@@ -938,26 +1075,96 @@ class Patrol(QObject):
                 check()
                 stamp,sample=job.latest()
                 if stamp>after and sample is not None:return sample
-                if time.monotonic()-after>=FRAME_MAX_AGE:raise _Stop('定位超时，已停止回放')
+                if time.monotonic()-after>=FRAME_MAX_AGE:raise _FrameGap('等待定位画面')
                 job.stop.wait(TICK)
-        def play(steps,correction=False):
-            if steps:self._play_steps(job,h,owner,size,dict(route,steps=steps,correction=correction),background)
-        def pulse(key,ms):
-            play([dict(keys=(key,),ms=ms)],True)
-            return observe()
+        def play(steps,correction=False,step='section'):
+            if not steps:return
+            if any(s['keys'] for s in steps):
+                trace.begin(step,'obstacle' if step in ('sidestep','bypass') else
+                            'offset_measured' if correction else 'landmark_verified')
+            self._play_steps(job,h,owner,size,dict(route,steps=steps,correction=correction),background)
+        def verify(reason,*,turn=None):
+            # Never repeat the interrupted section. A delayed response must
+            # settle at a consistent position in two new, guarded captures.
+            while True:
+                self._pause_playback(job,idle_check,pauses,end,reason)
+                job.frame_gap.clear()
+                try:
+                    first,second=observe(),observe()
+                    a,b=position.offset(first,target),position.offset(second,target)
+                    check()
+                except _FrameGap:
+                    trace.gap()
+                    reason='等待游戏画面恢复'
+                    continue
+                if a is not None and b is not None:break
+                # A readable but unrelated map is a hard stop. A blank
+                # capture cannot authorize a move, even after many retries.
+                for s,delta in ((first,a),(second,b)):
+                    if delta is None and position.offset(s,s) is not None:
+                        raise _Stop(f'{end} · 暂停后定位不符，已停止')
+                    if delta is not None and (previous is None or turn) and max(map(abs,delta))>1:
+                        raise _Stop(f'{end} · 暂停后定位不符，已停止')
+                reason='等待小地图恢复'
+            if a!=b:raise _Stop(f'{end} · 暂停后定位不符，已停止')
+            if turn:
+                if max(map(abs,b))>1:raise _Stop(f'{end} · 转向后位置不符')
+                if not all(position.camera_match(target,s) or position.yaw_error(target,s)==turn
+                           for s in (first,second)):
+                    raise _Stop(f'{end} · 暂停后转向不明，已停止')
+                if position.camera_match(target,first)!=position.camera_match(target,second):
+                    raise _Stop(f'{end} · 暂停后视角不稳定，已停止')
+            elif not all(position.camera_match(target,s) for s in (first,second)):
+                raise _Stop(f'{end} · 暂停后视角不符，已停止')
+            return second,b
+
+        def pulse(key,ms,before,reason,step):
+            try:
+                play([dict(keys=(key,),ms=ms)],True,step)
+                sample=observe()
+            except _FrameGap:
+                trace.gap()
+                sample,_=verify('等待游戏画面恢复')
+            if position.offset(sample,target) is None and position.offset(sample,sample) is None:
+                sample,_=verify('等待小地图恢复')
+            # Wait for a delayed effect only while the old location and
+            # camera are still identifiable. Never repeat a failed pulse.
+            while (position.offset(before,sample)==(0,0) and position.camera_match(target,sample)
+                   and position.offset(sample,target) is not None):
+                sample,_=verify(reason)
+            return sample
         def align(sample,target,end):
             for _ in range(2):
                 if position.camera_match(target,sample):return
                 shift=position.yaw_error(target,sample)
                 if not shift:raise _Stop(f'{end} · 未核实录制视角，请手动对准')
                 self._notify(f'{end} · 校正视角')
-                self._yaw(job,h,owner,size,background,shift)
-                sample=observe()
+                trace.begin('yaw','camera_offset')
+                try:
+                    self._yaw(job,h,owner,size,background,shift)
+                    trace.sent()
+                    sample=observe()
+                except _FrameGap:
+                    trace.gap()
+                    sample,_=verify('等待游戏画面恢复',turn=shift)
                 error=position.offset(sample,target)
+                if error is None and position.offset(sample,sample) is None:
+                    sample,error=verify('等待小地图恢复',turn=shift)
                 if error is None or max(map(abs,error))>1:raise _Stop(f'{end} · 转向后位置不符')
-                if position.camera_match(target,sample):return
+                if position.camera_match(target,sample):
+                    trace.finish('camera_aligned')
+                    return
                 after=position.yaw_error(target,sample)
-                if not after or abs(after)>=abs(shift) or after*shift<0:break
+                if after==shift:
+                    while True:
+                        sample,_=verify('等待转向反馈',turn=shift)
+                        if position.camera_match(target,sample):
+                            trace.finish('camera_aligned')
+                            return
+                if not after or abs(after)>=abs(shift) or after*shift<0:
+                    trace.finish('camera_mismatch')
+                    break
+                trace.finish('camera_improving')
             raise _Stop(f'{end} · 视角未恢复，已停止转向')
 
         escapes=0
@@ -967,13 +1174,21 @@ class Patrol(QObject):
             point=points[index]
             target=position.decode(point['signature'])
             blocked=False
-            if previous is not None:
-                steps=position.section(route['steps'],points[index-1]['ms'],point['ms'])
-                try:play(steps)
-                except _Blocked:blocked=True
-            sample=observe()
-            error=position.offset(sample,target)
             end=f'第 {index+1} 个定位点'
+            if previous is None:trace.begin('start','route_selected')
+            try:
+                if previous is not None:
+                    steps=position.section(route['steps'],points[index-1]['ms'],point['ms'])
+                    try:play(steps)
+                    except _Blocked:blocked=True
+                sample=observe()
+                error=position.offset(sample,target)
+            except _FrameGap:
+                trace.gap()
+                sample,error=verify('等待游戏画面恢复')
+                # An interrupted timed section has no trusted remaining
+                # duration. Only resume *after* its verified endpoint.
+                if max(map(abs,error))>1:raise _Stop(f'{end} · 画面恢复后位置不符，已停止')
             if error is None and previous is not None and not blocked and index+1<len(points):
                 # Advance only one adjacent landmark on an uninterrupted
                 # straight. Never skip a turn or a recorded pause.
@@ -983,30 +1198,52 @@ class Patrol(QObject):
                     next_target=position.decode(ahead['signature'])
                     delta=position.offset(sample,next_target)
                     if delta is not None and max(map(abs,delta))<=1 and position.camera_match(next_target,sample):
+                        trace.finish('landmark_verified')
                         previous=next_target
                         index+=2
                         self._notify(f'已定位到第 {index} 个定位点，继续后续路线')
                         continue
-            if error is None:raise _Stop(f'{end} · 小地图不匹配，请回到录制位置')
+            if error is None and position.offset(sample,sample) is None:
+                # A temporarily obscured map is distinct from a valid map
+                # showing a different location. Never skip a landmark here.
+                sample,error=verify('等待小地图恢复')
+            if error is None:
+                trace.finish('landmark_mismatch')
+                raise _Stop(f'{end} · 小地图不匹配，请回到录制位置')
             if previous is None and max(map(abs,error))>1:
+                trace.finish('landmark_mismatch')
                 raise _Stop(f'{end} · 起点不匹配，未发送移动按键')
             if blocked and max(map(abs,error))>1:
                 measured=position.basis(previous,target,steps,point.get('velocity'))
                 if (escapes>=2 or not measured or not position.camera_match(target,sample)
                         or not position.along(measured,error)):
                     raise _Stop(f'{end} · 无法核实绕行方向，已停止')
+                before=error
+                sample,error=verify('持续移动无进展，等待定位')
+                if error!=before:
+                    if (max(map(abs,error))>1 and (not position.along(measured,error)
+                            or sum(n*n for n in error)>=sum(n*n for n in before))):
+                        raise _Stop(f'{end} · 暂停后偏离路线，已停止')
+                    blocked=False
+            trace.finish('landmark_verified' if max(map(abs,error))<=1 else
+                         'no_progress' if blocked else 'offset_measured')
+            if blocked and max(map(abs,error))>1:
                 escapes+=1
                 self._notify(f'{end} · 确认遇阻，尝试侧移绕行')
                 key=measured[0]
-                side=pulse(position.CLOCKWISE[key],200)
+                side=pulse(position.CLOCKWISE[key],200,sample,'等待侧移反馈','sidestep')
                 drift=position.offset(sample,side)
                 if (not position.along(measured,drift,sideways=True) or position.offset(side,target) is None
                         or not position.camera_match(target,side)):
+                    trace.finish('landmark_mismatch')
                     raise _Stop(f'{end} · 侧移无效或偏离路线，已停止')
-                sample=pulse(key,250)
+                trace.finish('position_changed')
+                sample=pulse(key,250,side,'等待绕行反馈','bypass')
                 if not position.along(measured,position.offset(side,sample)):
+                    trace.finish('no_progress')
                     raise _Stop(f'{end} · 绕行仍受阻，已停止')
                 error=position.offset(sample,target)
+                trace.finish('position_changed' if error is not None else 'landmark_mismatch')
                 if error is None:raise _Stop(f'{end} · 绕行后未定位')
             for _ in range(3):
                 if max(map(abs,error))<=1:break
@@ -1016,17 +1253,20 @@ class Patrol(QObject):
                 if not fix:raise _Stop(f'{end} · 路线偏离，无法确认纠偏方向')
                 key,ms=fix
                 self._notify(f'{end} · 短步纠偏')
-                sample=pulse(key,ms)
+                sample=pulse(key,ms,sample,'等待纠偏反馈','correct')
                 after=position.offset(sample,target)
                 if after is None or sum(n*n for n in after)>=sum(n*n for n in error):
+                    trace.finish('no_progress' if after is not None else 'landmark_mismatch')
                     raise _Stop(f'{end} · 纠偏后未靠近目标，已停止')
+                trace.finish('landmark_verified' if max(map(abs,after))<=1 else 'approaching')
                 error=after
             if max(map(abs,error))>1:raise _Stop(f'{end} · 纠偏后位置仍不符，已停止')
             align(sample,target,end)
             previous=target
             self._notify(f'{end} · 位置已核实')
             index+=1
-        play(position.section(route['steps'],points[-1]['ms'],total))
+        try:play(position.section(route['steps'],points[-1]['ms'],total))
+        except _FrameGap:raise _Stop('路线尾段缺少下一定位点，已松键并停止回放')
         return total-points[start]['ms']
 
     def _play_steps(self,job,h,owner,size,route,background):
@@ -1043,6 +1283,7 @@ class Patrol(QObject):
                 if key in target and key not in held:
                     self._play_ok(job,h,owner,size,background)
                     self._press(key,h,owner,background or route.get('correction',False),job)
+                    if job.trace:job.trace.sent()
                     held.add(key)
             deadline=time.monotonic()+step['ms']/1000
             while True:

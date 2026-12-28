@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
 import time
+import i18n
 
 
 @dataclass(frozen=True)
@@ -16,15 +17,15 @@ class ServerProfile:
 
     def __post_init__(self):
         if self.channel not in ('cn','global'):
-            raise ValueError('请选择国服或国际服')
+            raise ValueError(i18n.t('请选择国服或国际服'))
         if not isinstance(self.server,str) or not re.fullmatch('[a-zA-Z0-9一-鿿_-]{0,24}',self.server):
-            raise ValueError('区服名限 24 个字，可用中文、英文字母、数字、横线和下划线')
+            raise ValueError(i18n.t('区服名限 24 个字，可用中文、英文字母、数字、横线和下划线'))
         if self.offset is not None and (type(self.offset)!=int or self.offset not in range(-720,841,15)):
-            raise ValueError('时区偏移无效')
+            raise ValueError(i18n.t('时区偏移无效'))
         if type(self.reset)!=int or not 0<=self.reset<1440 or type(self.weekday)!=int or not 0<=self.weekday<7:
-            raise ValueError('刷新时间无效')
+            raise ValueError(i18n.t('刷新时间无效'))
         if not isinstance(self.uid,str) or not re.fullmatch('[0-9]{8,12}|',self.uid):
-            raise ValueError('请填写完整的 8 到 12 位数字 UID，或留空')
+            raise ValueError(i18n.t('请填写完整的 8 到 12 位数字 UID，或留空'))
 
     @property
     def international(self):
@@ -36,7 +37,7 @@ class ServerProfile:
 
     @property
     def label(self):
-        name='国际服' if self.international else '国服'
+        name=i18n.t('国际服' if self.international else '国服')
         if self.server:name+=' · '+self.server
         if self.uid:name+=' · UID …'+self.uid[-4:]
         return name
@@ -70,10 +71,10 @@ DEFAULT=ServerProfile()
 def from_settings(data):
     """Before profiles existed, a saved Global launcher was the only explicit signal."""
     config=data.get('server_profile',{})
-    if not isinstance(config,dict):raise ValueError('区服配置格式错误')
+    if not isinstance(config,dict):raise ValueError(i18n.t('区服配置格式错误'))
     if config:
         try:return ServerProfile(**config)
-        except TypeError as exc:raise ValueError('区服配置字段错误') from exc
+        except TypeError as exc:raise ValueError(i18n.t('区服配置字段错误')) from exc
     path=data.get('launcher_path')
     if path and isinstance(path,str):
         from entry import GLOBAL_LAUNCHER,launcher_channel

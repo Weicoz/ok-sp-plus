@@ -1,11 +1,12 @@
-"""Close only the Silver Palace processes identified before the daily WM_CLOSE."""
+"""Exit only the verified Silver Palace client and its matching launchers."""
 from pathlib import Path
+import threading
 
 import psutil
 import win32ts
 
 from entry import GAME, LAUNCHER, GLOBAL_LAUNCHER, launcher_channel, launcher_entry, official, owner
-from screen import w
+from screen import w, game_identity, is_game, read_only
 
 # Task Manager shows the UE bootstrap's FileDescription, not its file name.
 BOOT='silverpalaceclient.exe'
@@ -112,3 +113,44 @@ def cleanup(snapshot,cancel):
     if _wait(helpers,10,cancel):return '已取消后续清理'
     if any(p.is_running() for p in helpers):return '部分关联进程仍在运行'
     return ''
+
+
+def close_client(h,identity,expected,path,cancel,progress):
+    """Return an empty string only after the client and its helpers have exited."""
+    def same_window():
+        return (is_game(h) and owner(h)==identity and not read_only(h)
+                and (not expected or game_identity(h)==expected))
+    try:
+        for _ in range(30):
+            if cancel(.1):return '已取消退出'
+        if not same_window():return '游戏窗口变化或权限不足，未退出'
+        targets=snapshot(identity[1],path)
+        if not targets[0].is_running() or not same_window():return '游戏窗口变化，未退出'
+        if cancel(0):return '已取消退出'
+        w.PostMessage(h,0x0010,0,0)  # WM_CLOSE, never take focus
+        for _ in range(120):
+            if cancel(.1):return '已取消后续清理'
+            if not w.IsWindow(h) or owner(h)!=identity:
+                progress('游戏窗口已关闭 · 正在清理游戏与官方启动器进程')
+                return cleanup(targets,cancel)
+    except Exception as exc:
+        # The task already finished. A shutdown error cannot authorize replay.
+        return '退出未完成（'+type(exc).__name__+'）'
+    return '需要手动确认退出游戏'
+
+
+class ManagedExit(threading.Thread):
+    """Keep the Qt loop and child-session heartbeats alive during shutdown."""
+    def __init__(self,identity,launcher):
+        super().__init__(name='SP-managed-exit',daemon=True)
+        self.identity=identity
+        self.launcher=launcher
+        self.stop=threading.Event()
+        self.result='退出未完成'
+
+    def run(self):
+        from actions import down
+        def cancel(delay):
+            return self.stop.wait(delay) or down(0x77)
+        self.result=close_client(self.identity[0],self.identity[:2],self.identity,
+                                 self.launcher,cancel,lambda _:None)

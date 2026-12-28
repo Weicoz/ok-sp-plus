@@ -1,4 +1,5 @@
 """Offline tests of manual Mirror selection. No personal config or network."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -10,6 +11,89 @@ from urllib.parse import urlsplit,parse_qs
 
 import update_sources as sources
 from update_sources import pu
+
+
+class ProgressTest(unittest.TestCase):
+    def test_speed_stalls_and_starts_fresh_on_retry(self):
+        now = 0
+        meter = sources.DownloadProgress(lambda: now)
+        self.assertEqual(meter.snapshot(), ('connecting', 0, 0, None))
+        meter.begin(3_000_000_000)
+        meter.received(500_000)
+        now = .25
+        self.assertEqual(meter.snapshot(), ('downloading', 500_000, 3_000_000_000, 2_000_000))
+        now = 2.25
+        self.assertEqual(meter.snapshot()[-1], 0)
+        meter.begin()
+        self.assertEqual(meter.snapshot(), ('downloading', 0, 0, None))
+        meter.received(128)
+        now += .5
+        self.assertEqual(meter.snapshot()[-1], 256)
+        meter.verifying()
+        self.assertEqual(meter.snapshot(), ('verifying', 128, 0, None))
+
+    def test_real_pyappify_download_only_counts_payload_and_keeps_hash_check(self):
+        data = b'a' * (pu.CHUNK + 23)
+        digest = hashlib.sha256(data).hexdigest()
+        for length, valid in ((len(data), True), (0, True), (len(data), False)):
+            with self.subTest(length=length, valid=valid), tempfile.TemporaryDirectory() as tmp:
+                meter = sources.DownloadProgress()
+                meta, body = io.BytesIO(b'{}'), io.BytesIO(data)
+                body.headers = {'Content-Length': str(length)} if length else {}
+                target = Path(tmp, 'update.zip')
+                cancel = threading.Event()
+                def fetch(*args):
+                    self.assertEqual(pu._get_json('metadata', 1), {})
+                    self.assertEqual(meter.snapshot()[0], 'connecting')
+                    return pu._download('payload', str(target), digest if valid else '0'*64,
+                                        1, cancel, pu.get_logger())
+                with patch.object(pu, '_open', side_effect=[meta, body]) as original, \
+                     patch.object(sources, '_download', fetch), \
+                     patch.object(sources.update_proxy, 'load', side_effect=AssertionError):
+                    if valid:
+                        sources.download('v1', 1, cancel, 'mirrorchyan', progress=meter)
+                        self.assertEqual(target.read_bytes(), data)
+                    else:
+                        with self.assertRaises(pu.PackageUpdateError):
+                            sources.download('v1', 1, cancel, 'mirrorchyan', progress=meter)
+                        self.assertFalse(target.exists())
+                        self.assertFalse(target.with_suffix('.zip.part').exists())
+                    self.assertIs(pu._open, original)
+                    self.assertEqual(original.call_count, 2)
+                self.assertTrue(meta.closed and body.closed)
+                self.assertEqual(meter.snapshot(), ('verifying', len(data), length, None))
+
+    def test_parallel_ranges_count_only_missing_bytes_and_restore_on_failure(self):
+        meter = sources.DownloadProgress()
+        cancel = threading.Event()
+        ranges = pu.package_range
+        original = ranges.RemoteFile
+        def stream(remote, start, end):
+            response = io.BytesIO(b'x'*(end-start))
+            response.headers = {'Content-Range': f'bytes {start}-{end-1}/1000'}
+            response.status = 206
+            return response
+        def plan(*args, **kwargs):
+            remote = ranges.RemoteFile('unused', 1000, 1, 'test', cancel)
+            other = ranges.RemoteFile('unused', 1000, 1, 'test', threading.Event())
+            try:
+                other.prefetch([(0, 30)])
+                self.assertEqual(meter.snapshot()[1:3], (0, 0))
+                remote.prefetch([(960, 1000)])
+                self.assertEqual(meter.snapshot()[1:3], (40, 0))
+                remote.prefetch([(0, 20), (60, 70), (200, 220), (965, 990)], ranges.WORKERS)
+                self.assertEqual(meter.snapshot(), ('verifying', 90, 90, None))
+                raise InterruptedError
+            finally:
+                remote.close()
+                other.close()
+        with patch.object(original, '_open', stream), patch.object(pu, 'update_to_version', plan), \
+             patch.object(sources, 'selected', return_value=''), \
+             patch.object(sources.update_proxy, 'load', return_value=('default', '')), \
+             self.assertRaises(InterruptedError):
+            sources.download('v1', 1, cancel, progress=meter)
+        self.assertIs(ranges.RemoteFile, original)
+        self.assertFalse(sources._download_lock.locked())
 
 
 class Sources(unittest.TestCase):

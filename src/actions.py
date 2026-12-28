@@ -1,7 +1,8 @@
 """Cooldowns, foreground gestures and window-specific background input."""
 import ctypes as c
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from typing import Callable
 from mouse_guard import gesture as mouse_gesture
 from viewport import client_point, physical_shape
 import logging
@@ -12,11 +13,12 @@ import win32con as wc
 import win32process
 from screen import u, w, is_game
 
-DEFAULTS=dict(background=True, talk=True, skip=False,
+DEFAULTS=dict(background=True, talk=True, skip=False, combat_replay=False,
               auto_combat=False, assume_combat=False, combat_background=True, guard=True, dodge=True, dodge_ms=200, hold=1150,
-              quest=False, navigate=True, quest_fight=False,
+              quest=False, navigate=True, quest_fight=False, onboarding=False,
               hotel=False, hotel_start=False, hotel_route=False, hotel_grapple=False, hotel_return=True, hotel_click_ms=100,
               hotel_level='', hotel_difficulty=0, hotel_team=0,
+              hotel_mode='full', hotel_runs=90, hotel_free='manual',
               hotel_claim=False, hotel_budget=60, hotel_double=False, hotel_drops='',
               cursor_sync=True)
 
@@ -33,6 +35,7 @@ def normalize_story_settings(cfg):
     return cfg
 class Gate:
     def __init__(self):
+        from resilience import PauseBackoff
         self.last=None
         self.hits=0
         self.until=0
@@ -40,9 +43,53 @@ class Gate:
         self.clicked=None
         self.retry_at=0
         self.repeats=0
+        self.scope=None
+        self.confirmed=self.candidate=None
+        self.confirm_stamp=None
+        self.confirm_pauses=PauseBackoff()
+
+    def cancel_confirmation(self):
+        self.pending=0
+        self.hits=0
+        self.confirmed=self.candidate=self.confirm_stamp=None
+        self.confirm_pauses.reset()
+
+    def story_pending(self,stamp,scope):
+        if self.scope is not None and scope!=self.scope:
+            self.cancel_confirmation()
+        self.scope=scope
+        if self.confirm_stamp is not None and not 0<=stamp-self.confirm_stamp<=1.35:
+            self.cancel_confirmation()
+        return self.pending>stamp or self.confirmed is not None
 
     def choose(self, seen, cfg, now, *, cursor_visible=False):
         key=(seen.action,seen.label)
+        if (not cursor_visible and self.confirmed is None
+                and (seen.action=='confirm' or seen.label=='剧情 · 等待游戏光标出现')):
+            self.candidate=self.confirm_stamp=None
+            self.hits=0
+            return
+        if self.confirmed is not None or self.candidate is not None:
+            original=self.confirmed or self.candidate
+            if (not cursor_visible or not original.same_dialog(seen)
+                    or not 0<now-self.confirm_stamp<=1.35):
+                self.cancel_confirmation()
+                return
+        if seen.action=='confirm':
+            from vision import StoryConfirmation
+            if (not cursor_visible or not isinstance(seen,StoryConfirmation) or not seen.rows
+                    or (self.confirmed is None and self.pending<=now)
+                    or not (cfg.get('skip') or cfg.get('talk'))):
+                self.cancel_confirmation()
+                return
+            self.confirm_stamp=now
+            self.candidate=self.candidate or seen
+            if self.confirmed is not None and now<self.retry_at:
+                # No observation during cooldown counts toward the new pair.
+                self.hits=0
+                return
+        elif self.pending and seen.action!='skip' and seen.label!='等待跳过提示':
+            self.cancel_confirmation()
         if not seen.action or not cursor_visible:
             self.hits=0
             return
@@ -58,6 +105,15 @@ class Gate:
         if seen.action in ('skip','next','confirm'):
             return 'click'
 
+    def wait_confirmation(self,seen,now):
+        self.hits=0
+        self.pending=0
+        if self.candidate is not None and self.candidate.same_dialog(seen):
+            self.confirmed=self.candidate
+            self.confirm_stamp=now
+            self.retry_at=now+self.confirm_pauses.next('confirm',now)
+        else:self.cancel_confirmation()
+
     def record(self, seen, move, now):
         # A verified new page can proceed promptly. Re-clicking the same
         # control is slower to avoid double input during fade animations.
@@ -69,9 +125,10 @@ class Gate:
         self.retry_at=now+delay
         self.hits=0
         if seen.action=='skip':
+            self.cancel_confirmation()
             self.pending=now+4
         elif seen.action=='confirm':
-            self.pending=0
+            self.wait_confirmation(seen,now)
 
 class Mouse(c.Structure):
     _fields_=[('x',c.c_long),('y',c.c_long),('data',c.c_ulong),('flags',c.c_ulong),('time',c.c_ulong),('extra',c.c_size_t)]
@@ -95,6 +152,105 @@ for _key,_scan in zip('1234EQ',(2,3,4,5,0x12,0x10)):
 SCANS['trial_holdE']=SCANS['trial_E']
 VIRTUAL['trial_holdE']=VIRTUAL['trial_E']
 DURATION['trial_holdE']=.52
+
+# Script key names refer to the live game bindings. Resolve a binding only
+# once at key-down, as a later profile switch must release the original key.
+COMBO_KEYS={'W':'walk','A':'left','S':'back','D':'right','SPACE':'Space',
+            'SHIFT':'dodge','F':'F',**{k:'trial_'+k for k in 'EQ1234'}}
+COMBO_EDGES={'trial_down','trial_up','trial_mdown','trial_mup','trial_rdown','trial_rup'}
+
+
+class ComboHolds:
+    """Only the director which pressed an edge may release it.
+
+    Keep the recipient and the key-up message from the instant of the press.
+    A watchdog also lifts the edge if frame delivery stops during a hold.
+    """
+    def __init__(self):
+        self._lock=threading.RLock()
+        self._pending={}
+
+    def release(self,label=None,expected=None):
+        with self._lock:
+            for key in tuple(self._pending) if label is None else (label,):
+                item=self._pending.get(key)
+                if item is None or expected is not None and expected is not item:continue
+                h,owner,up,stop=item
+                if same_target(h,owner):
+                    try:w.PostMessage(h,*up)
+                    except Exception:
+                        log.exception('出招表松键失败')
+                        continue
+                self._pending.pop(key)
+                stop.set()
+
+    def press(self,label,h,owner,press,up,valid,span,attempt):
+        stop=threading.Event()
+        item=(h,owner,up,stop)
+        def watch():
+            try:
+                while True:
+                    remaining=deadline-time.monotonic()
+                    if remaining<=0 or stop.wait(min(.04,remaining)) or not valid():break
+            finally:self.release(label,item)
+        with self._lock:
+            if label in self._pending or not valid():return False
+            w.PostMessage(h,*press)
+            self._pending[label]=item
+            if attempt is not None:attempt.pressed=True
+            deadline=time.monotonic()+span
+            try:threading.Thread(target=watch,daemon=True,name='combo-release').start()
+            except Exception:
+                self.release(label,item)
+                raise
+            return True
+
+
+def _combo_edge(h,move,seen,cfg,allowed,shape,*,background):
+    plan=cfg.get('team_rotation')
+    holds=cfg.get('combo_holds')
+    if (not isinstance(holds,ComboHolds) or seen.action!=move
+            or not isinstance(plan,dict) or plan.get('roster') is not True
+            or background and not background_combat(cfg)):
+        return False
+    edge,sep,key=move.partition(':')
+    mouse=edge in ('trial_mdown','trial_mup','trial_rdown','trial_rup')
+    if mouse and sep or not mouse and key not in COMBO_KEYS:return False
+    label=('R' if edge.startswith('trial_r') else 'L') if mouse else key
+    if edge.endswith('up'):
+        # No matching down means no edge. Never release a player's own key.
+        holds.release(label)
+        return True
+    span=cfg.get('combo_seconds',10.)
+    if type(span) not in (float,int) or not 0<=span<=10:return False
+    height,width=physical_shape(shape)
+    attempt=cfg.get('attempt')
+    if not allowed() or not is_game(h):return False
+    owner=win32process.GetWindowThreadProcessId(h)
+    def safe():
+        return (allowed() and same_target(h,owner) and not w.IsIconic(h)
+                and mode_matches(h,background,attempt) and not down(wc.VK_F8)
+                and w.GetClientRect(h)==(0,0,width,height)
+                and (background or not any(down(k) for k in (17,18,91,92))))
+    if mouse:
+        pos=((height//2)<<16)|(width//2)
+        if label=='L':
+            vk=wc.VK_LBUTTON
+            press=(wc.WM_LBUTTONDOWN,wc.MK_LBUTTON,pos)
+            release=(wc.WM_LBUTTONUP,0,pos)
+        else:
+            vk=wc.VK_RBUTTON
+            press=(wc.WM_RBUTTONDOWN,wc.MK_RBUTTON,pos)
+            release=(wc.WM_RBUTTONUP,0,pos)
+    else:
+        binding=COMBO_KEYS[key]
+        vk=VIRTUAL[binding]
+        flags=(SCANS[binding]<<16)|1|(int(extended_key(vk))<<24)
+        press=(wc.WM_KEYDOWN,vk,flags)
+        release=(wc.WM_KEYUP,vk,flags|0xC0000000)
+    if down(vk):return False
+    return holds.press(label,h,owner,press,release,safe,max(.01,span),attempt)
+
 
 def rotation_allowed(move,cfg):
     return (not str(move).startswith('trial_') or
@@ -120,6 +276,8 @@ def stay_delay(cfg):
 
 
 def duration(move,cfg,default):
+    # A normal approach pulse stops short of the transition plane.
+    if move=='walk' and cfg.get('hotel') and cfg.get('hotel_route') and cfg.get('hotel_cross'):return 1.08
     if move=='click' and cfg.get('stay_click'):return STAY_PRESS
     if move=='hotel_card':return .12
     if move=='click' and cfg.get('coffee_click'):return COFFEE_PRESS
@@ -179,6 +337,20 @@ def _attack_app_state(h,owner,active):
     if w.GetForegroundWindow()!=fg or not same_target(h,owner):return False
     w.PostMessage(h,wc.WM_ACTIVATEAPP,int(active),tid)
     return True
+
+
+@contextmanager
+def background_dropdown(h,valid):
+    """Keep one UMG menu open across two separately guarded gestures."""
+    if not valid() or not is_game(h) or w.GetForegroundWindow()==h:
+        raise RuntimeError('战斗设置 · 后台窗口状态变化，已取消展开')
+    owner=win32process.GetWindowThreadProcessId(h)
+    if not valid() or not _attack_app_state(h,owner,True):
+        raise RuntimeError('战斗设置 · 无法确认后台窗口')
+    try:
+        yield owner
+    finally:
+        _attack_app_state(h,owner,False)
 
 class BasicAttack:
     """One held attack, released on HUD loss, intervention or focus change."""
@@ -297,6 +469,10 @@ class BasicAttack:
                     w.PostMessage(target,wc.WM_LBUTTONUP,0,pos)
                 self.defend_until=now+.12
                 return False
+            if bg and cfg and cfg.get('wait_repeat'):
+                # Keep the button up while Guard checks whether to follow up.
+                # Do not bypass the watchdog, or start a hold on this frame.
+                return False
             if self.defend_until and now<self.defend_until:return False
             if not self.posted:self.defend_until=0.
             if retry and bg and self.posted and not self.posted_covered:
@@ -328,6 +504,8 @@ class BasicAttack:
                     self.release()
                     return False
                 ok=self._background(h,allowed,shape,covered=covered,fresh=True)
+                if ok and retry and cfg and cfg.get('recover_hold'):
+                    self.refreshes=BACKGROUND_REFRESH_LIMIT
             elif self.posted:
                 self.release()
                 return False
@@ -449,6 +627,28 @@ class InputAttempt:
     cursor_moved:bool=False
     cursor_restored:bool=False
     cursor_wait_timeout:bool=False
+    # A conservative timing sample, recorded only for a complete, single-axis
+    # key pulse. Loading time and the subsequent WGC wait are not movement.
+    move_ms:float=0.
+    before_press:Callable[[],bool]|None=None
+
+
+def _check_before_press(attempt,h,ready,protection=None,active=None,*,foreground=False):
+    """Recheck the hovered control without holding the physical mouse hook."""
+    if not isinstance(attempt,InputAttempt) or attempt.before_press is None:return True
+    guarded=active is not None and active()
+    if protection is not None:protection.close()
+    if not attempt.before_press() or not ready():return False
+    if guarded:
+        resumed=protection.enter_context(mouse_gesture(h,True,foreground=foreground))
+        if not resumed() or not ready():return False
+    return True
+
+
+def _complete_move(attempt,started):
+    if attempt is None or started is None:return
+    elapsed=(time.perf_counter_ns()-started)/1e6
+    if 10<=elapsed<=1500:attempt.move_ms=elapsed
 
 
 def mode_matches(h,background,attempt):
@@ -505,11 +705,12 @@ def post_turn(h,move,seen,shape,cfg,safe,*,owner=None):
         if scoped:_attack_app_state(h,owner,False)
 
 def post_reframe(h,owner,press,release,pos,safe,attempt,*,mouse_guard=False):
-    # Reset the camera while the avatar still faces the strafe direction.
-    # A separate observation between these inputs lets the heading decay.
+    # Ask for a recenter while facing the direction of motion. This is
+    # only an input attempt; later optical feedback must establish yaw.
     if not safe() or not _attack_app_state(h,owner,True):return False
     try:
         if not safe():return False
+        started=time.perf_counter_ns()
         w.PostMessage(h,*press)
         try:
             if attempt is not None:attempt.pressed=True
@@ -527,7 +728,10 @@ def post_reframe(h,owner,press,release,pos,safe,attempt,*,mouse_guard=False):
                     if same_target(h,owner):w.PostMessage(h,wc.WM_MBUTTONUP,0,pos)
         finally:
             if same_target(h,owner):w.PostMessage(h,*release)
-        return safe()
+            else:started=None
+        if started is None or not safe():return False
+        _complete_move(attempt,started)
+        return True
     finally:
         _attack_app_state(h,owner,False)
 
@@ -543,7 +747,11 @@ def confined_camera(h,width,height):
 def hotel_pause(move,seen,cfg):
     if move!='menu' or not all(cfg.get(k) for k in ('hotel','hotel_start','hotel_route')):return False
     from hotel_resume import PAUSE_LABEL
-    return seen.action==move and seen.label==PAUSE_LABEL
+    if seen.action!=move:return False
+    if seen.label==PAUSE_LABEL:return True
+    from hotel_sprint import MODES,PAUSE_SPRINT
+    return (seen.label==PAUSE_SPRINT and cfg.get('hotel_mode') in MODES
+            and cfg.get('sprint_verified') is True and not cfg.get('hotel_claim'))
 
 def captured_center(h,width,height):
     return (confined_camera(h,width,height) and
@@ -601,6 +809,8 @@ def story_click(h,x,y,cfg,safe,*,background,target_exists=None):
 
 def perform(h, move, seen, cfg, allowed, shape):
     if not rotation_allowed(move,cfg):return False
+    if move.partition(':')[0] in COMBO_EDGES:
+        return _combo_edge(h,move,seen,cfg,allowed,shape,background=False)
     if move not in SCANS and move not in WHEEL and move not in ('click','hold','guard','attack','turn_left','turn_right'):
         return False
     if move=='todo' and not cfg.get('daily_nav'):return False
@@ -619,7 +829,7 @@ def perform(h, move, seen, cfg, allowed, shape):
     if move=='hotel_card':
         if seen.action!=move or not all(cfg.get(k) for k in ('hotel','hotel_start','hotel_route')):return False
         blocked+=(49,50,51,52,16,VIRTUAL['hotel_card'])
-    if cfg.get('hotel') and move=='attack':
+    if cfg.get('hotel') and (move=='attack' or (cfg.get('verified_battle') and move in ('left','right'))):
         blocked+=(16,49,50,51,52,69,81)
     if move in DURATION or move in ('turn_left','turn_right','attack'):
         blocked+=tuple(VIRTUAL[k] for k in ('walk','left','back','right'))+(16,)
@@ -698,6 +908,10 @@ def perform(h, move, seen, cfg, allowed, shape):
                 time.sleep(.020 if hotel_click else .034)
             if not safe() or w.GetCursorPos()!=pos or w.WindowFromPoint(pos)!=h or down(1) or down(2):
                 return False
+            if move=='click' and not _check_before_press(
+                    attempt,h,lambda:safe() and w.GetCursorPos()==pos and w.WindowFromPoint(pos)==h
+                    and not down(1) and not down(2),protection,active,foreground=True):
+                return False
             if move in WHEEL:
                 inp=Input(0,Event(mouse=Mouse(0,0,wheel_delta(move,cfg)&0xffffffff,0x800,0,0)))
                 return safe() and u.SendInput(1,c.byref(inp),c.sizeof(Input))==1
@@ -727,10 +941,11 @@ def perform(h, move, seen, cfg, allowed, shape):
     return True
 
 
-def protected_click(h,x,y,pos,safe,target_exists,idle,attempt,*,foreground=False):
+def protected_click(h,x,y,pos,safe,target_exists,idle,attempt,*,foreground=False,stay=False):
     """None means protection was unavailable before any cursor change."""
     goal=w.ClientToScreen(h,(x,y))
-    with mouse_gesture(h,True,foreground=foreground) as active:
+    with ExitStack() as protection:
+        active=protection.enter_context(mouse_gesture(h,True,foreground=foreground))
         if not active():return None
         if not safe() or not idle():return False
         old=w.GetCursorPos()
@@ -741,13 +956,17 @@ def protected_click(h,x,y,pos,safe,target_exists,idle,attempt,*,foreground=False
             w.PostMessage(h,wc.WM_MOUSEMOVE,0,pos)
             time.sleep(.035)
             if not (active() and safe() and idle() and w.GetCursorPos()==goal):return False
+            if not _check_before_press(attempt,h,lambda:safe() and idle() and w.GetCursorPos()==goal,
+                                      protection,active,foreground=foreground):return False
             w.PostMessage(h,wc.WM_LBUTTONDOWN,wc.MK_LBUTTON,pos)
             try:
                 if attempt is not None:attempt.pressed=True
-                time.sleep(.040)
+                time.sleep(STAY_PRESS if stay else .040)
             finally:
                 if target_exists():w.PostMessage(h,wc.WM_LBUTTONUP,0,pos)
-            time.sleep(.035)
+            # Background menu presses need time at the target *after* UP.
+            # 35 + 96 + 50 ms leaves headroom under the 200 ms mouse guard.
+            time.sleep(.050 if stay else .035)
             return safe()
         finally:
             if (w.GetForegroundWindow()==h)==foreground and w.GetCursorPos()==goal and idle():
@@ -799,9 +1018,10 @@ def cursor_message(h,x,y,pos,safe,target_exists,refresh,card_retry=False,attempt
             if refresh and not refresh():return False
             if not safe():return False
             if not idle():continue
-            sent=protected_click(h,x,y,pos,safe,target_exists,idle,attempt,foreground=foreground)
+            stay=bool(stay_wait and not foreground)
+            sent=protected_click(h,x,y,pos,safe,target_exists,idle,attempt,foreground=foreground,stay=stay)
             if sent is not None:
-                if sent and stay_wait:time.sleep(stay_wait)
+                if sent and stay_wait:time.sleep(max(0.,stay_wait-(.050 if stay else 0.)))
                 return sent
             mouse_guard=False
         if waiting:
@@ -841,6 +1061,7 @@ def cursor_message(h,x,y,pos,safe,target_exists,refresh,card_retry=False,attempt
                 waiting=True
                 continue
             if not safe():return False
+            if not _check_before_press(attempt,h,lambda:safe() and idle_at(goal)):return False
             w.PostMessage(h,wc.WM_LBUTTONDOWN,wc.MK_LBUTTON,pos)
             try:
                 if attempt is not None:attempt.pressed=True
@@ -900,6 +1121,9 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
     if not rotation_allowed(move,cfg):return False
     if covered_guard and (move!='guard' or seen.action!=move or not background_combat(cfg)):
         return False
+    if move.partition(':')[0] in COMBO_EDGES:
+        if covered_guard:return False
+        return _combo_edge(h,move,seen,cfg,allowed,shape,background=True)
     daily=cfg.get('daily_nav') and cfg.get('prepare_combat')
     setup=cfg.get('prepare_combat') and background_combat(cfg)
     hotel=cfg.get('hotel') and not setup
@@ -925,6 +1149,7 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
         return False
     owner=win32process.GetWindowThreadProcessId(h)
     attempt=cfg.get('attempt')
+    if attempt is not None and hotel:attempt.move_ms=0.
     def target_exists():
         return same_target(h,owner)
     def safe():
@@ -976,7 +1201,10 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                        not seen.label.startswith('希尔伯特旅馆 · 住宿激励 · 领取'))))):
                 # The same client that filters mouse attacks also drops the
                 # daily and hotel menu presses while its app state is inactive.
-                if not _attack_app_state(h,owner,True):return False
+                paired=daily and cfg.get('dropdown_owner') is not None
+                if paired:
+                    if cfg['dropdown_owner']!=owner:return False
+                elif not _attack_app_state(h,owner,True):return False
                 try:
                     time.sleep(.18)
                     if not safe():return False
@@ -984,7 +1212,7 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                                           True,attempt,coffee_retry=bool(cfg.get('coffee_entry') or cfg.get('vine_button')),
                                           stay_wait=stay_delay(cfg),mouse_guard=cfg.get('mouse_guard',False))
                 finally:
-                    _attack_app_state(h,owner,False)
+                    if not paired:_attack_app_state(h,owner,False)
             if (daily and cfg.get('hotel_button') or cfg.get('vine_button')) and not cfg.get('cursor_sync',True):
                 if not cfg.get('refresh') or not cfg['refresh']() or not safe():return False
             if daily and cfg.get('weekly_nav') and cfg.get('weekly_confirm'):
@@ -1021,9 +1249,15 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
         return False
     if not safe():
         return False
-    if move in ('left','right') and (
-            (hotel and cfg.get('hotel_reframe') and seen.label=='希尔伯特旅馆 · 侧移寻找门标')
-            or (daily and cfg.get('weekly_nav') and cfg.get('weekly_reframe') and seen.label=='每日任务')):
+    if hotel and cfg.get('hotel_reframe'):
+        # Recentring is only part of a freshly verified search, never a
+        # normal retreat from a threshold or a combat sidestep.
+        if not ((move in ('left','right') and seen.label=='希尔伯特旅馆 · 侧移寻找门标')
+                or (move=='back' and seen.label=='希尔伯特旅馆 · 后撤重置视角寻找门标')):
+            return False
+        return post_reframe(h,owner,press,release,((height//2)<<16)|(width//2),safe,attempt,mouse_guard=cfg.get('mouse_guard'))
+    if (move in ('left','right') and daily and cfg.get('weekly_nav')
+            and cfg.get('weekly_reframe') and seen.label=='每日任务'):
         return post_reframe(h,owner,press,release,((height//2)<<16)|(width//2),safe,attempt,mouse_guard=cfg.get('mouse_guard'))
     with ExitStack() as protection:
         if move in ('click','guard','attack','hold'):
@@ -1036,7 +1270,9 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                 else:
                     time.sleep(.065 if cfg.get('card_retry') else .035)
                 if not safe():return False
+                if not _check_before_press(attempt,h,safe,protection,active):return False
         side_release=None
+        started=time.perf_counter_ns() if hotel and move in ('left','right','back','walk') else None
         w.PostMessage(h,*press)
         try:
             if attempt is not None:attempt.pressed=True
@@ -1046,15 +1282,15 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                 delay=min(.24,max(.045,abs(seen.point[0]-1170)/2000))
             if daily and move in ('left','right') and seen.point:
                 delay=min(delay,max(.065,abs(seen.point[0]-1280)/2800))
-            if (hotel and move=='walk' and seen.point
+            if (hotel and move=='walk' and seen.point and not cfg.get('hotel_cross')
                     and seen.label.startswith('希尔伯特旅馆 · 走向') and seen.label.endswith('门')):
                 if seen.point[1]>=410:delay=.92
                 elif seen.point[1]>=300:delay=.68
                 elif seen.point[1]<180 and 880<=seen.point[0]<=1220:delay=1.20
                 elif seen.point[1]<180 and 800<=seen.point[0]<890:delay=.76
-            if hotel and move=='walk' and cfg.get('hotel_route') and cfg.get('hotel_cross'):
-                # A normal approach pulse stops short of the transition plane.
-                delay=1.08
+            if (hotel and move=='walk' and cfg.get('hotel_route') and not cfg.get('hotel_cross')
+                    and seen.label=='希尔伯特旅馆 · 短步绕过立柱复核门标'):
+                delay=.27
             shop_left=hotel and move=='walk' and seen.label=='希尔伯特旅馆 · 向左斜穿补给商店门槛'
             diagonal=(hotel and move=='walk' and cfg.get('hotel_route') and cfg.get('hotel_diagonal')
                       and seen.point and 190<seen.point[0]<(890 if shop_left else 782))
@@ -1062,6 +1298,7 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                          and seen.label=='希尔伯特旅馆 · 向右斜穿金色门槛'
                          and 1110<seen.point[0]<=1520 and seen.point[1]==160)
             if diagonal or right_entry:
+                started=None
                 if not safe():return False
                 vk=VIRTUAL['right' if right_entry else 'left']
                 flags=(win32api.MapVirtualKey(vk,0)<<16)|1|(int(extended_key(vk))<<24)
@@ -1103,5 +1340,7 @@ def background_input(h, move, seen, cfg, allowed, shape, *, covered_guard=False)
                     if side_release:w.PostMessage(h,*side_release)
                 finally:
                     w.PostMessage(h,*release)
+            else:started=None
+        _complete_move(attempt,started)
     if cfg.get('stay_click'):time.sleep(stay_delay(cfg))
     return True

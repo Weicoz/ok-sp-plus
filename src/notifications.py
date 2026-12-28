@@ -10,9 +10,11 @@ import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget
+import shiboken6
 
 from config_store import atomic_write_text
 from panel_kit import caption, label, layout, rule, scroll, surface, toggle
+import i18n
 
 FILE='notifications.json'
 KINDS=('success','failure','manual')
@@ -104,6 +106,7 @@ class Notifications:
         self.records_box=None
         self._last_alert={}
         self._page=None
+        self._i18n_cb=self._on_language_change
         self.load()
 
     @property
@@ -247,11 +250,18 @@ class Notifications:
             widget.blockSignals(False)
 
     def _message(self,text):
-        if self.status_label is not None:
-            self.status_label.setText(text)
+        if self.status_label is not None and shiboken6.isValid(self.status_label):
+            i18n.bind_attr(self.status_label,'setText',text)
+
+    def _on_language_change(self):
+        if self._page is None or not shiboken6.isValid(self._page):
+            return
+        if self.records_box is None or not shiboken6.isValid(self.records_box):
+            return
+        self._refresh()
 
     def _refresh(self):
-        if self.records_box is None:
+        if self.records_box is None or not shiboken6.isValid(self.records_box):
             return
         while self.records_box.count():
             item=self.records_box.takeAt(0)
@@ -269,13 +279,13 @@ class Notifications:
             box=layout(holder,gap=3)
             line=layout(None,True,gap=8)
             line.addWidget(label(LABELS.get(record['kind'],record['kind']),12,ink='chip'))
-            line.addWidget(label(record.get('title',''),14,True,elide=True),1)
+            line.addWidget(label(i18n.translate_event(record.get('title','')),14,True,elide=True,tr=False),1)
             if record.get('count',1)>1:
-                line.addWidget(label(f"×{record['count']}",12,ink='count'))
-            line.addWidget(label(record.get('time',''),12,ink='dim'))
+                line.addWidget(label(f"×{record['count']}",12,ink='count',tr=False))
+            line.addWidget(label(record.get('time',''),12,ink='dim',tr=False))
             box.addLayout(line)
             if record.get('text'):
-                box.addWidget(label(record['text'],13,ink='dim',wrap=True))
+                box.addWidget(label(i18n.translate_event(record['text']),13,ink='dim',wrap=True,tr=False))
             self.records_box.addWidget(holder)
 
     def _build(self):
@@ -314,4 +324,5 @@ class Notifications:
         self.records_box=layout(records_panel,margins=(12,6,12,6),gap=0)
         self.status_label=caption('通知仅保存在本机。')
         body.addWidget(self.status_label)
+        i18n.on_change(self._i18n_cb)
         self._refresh()

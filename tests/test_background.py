@@ -6,6 +6,22 @@ from actions import background_input, DEFAULTS, perform, BasicAttack, InputAttem
 from vision import Seen
 
 class Background(unittest.TestCase):
+    def test_foreground_shop_crossing_releases_w_on_focus_loss(self):
+        from actions import duration
+        cfg=dict(DEFAULTS,hotel=True,hotel_start=True,hotel_route=True,hotel_cross=True)
+        self.assertEqual(duration('walk',cfg,0),1.08)
+        for option in ('hotel','hotel_route','hotel_cross'):
+            self.assertEqual(duration('walk',dict(cfg,**{option:False}),0),.46)
+        with (patch('actions.w') as win,patch('actions.down',return_value=False),
+              patch('actions.is_game',return_value=True),patch('actions.send') as send,
+              patch('actions.time.sleep') as wait):
+            win.GetForegroundWindow.return_value=10
+            win.GetClientRect.return_value=(0,0,1280,720)
+            wait.side_effect=lambda _:setattr(win.GetForegroundWindow,'return_value',12)
+            seen=Seen('希尔伯特旅馆 · 直穿补给商店门槛','walk',(1038,160))
+            self.assertFalse(perform(10,'walk',seen,cfg,lambda:True,(720,1280)))
+            self.assertEqual([c.args for c in send.call_args_list],[('walk',False),('walk',True)])
+
     def test_foreground_hotel_card_uses_the_selected_number_without_mouse_motion(self):
         import actions
         cfg=dict(DEFAULTS,hotel=True,hotel_start=True,hotel_route=True)
@@ -509,6 +525,68 @@ class Background(unittest.TestCase):
             self.assertFalse(cursor_message(10,780,180,123,lambda:allowed,lambda:True,changed))
             move.assert_not_called()
             win.PostMessage.assert_not_called()
+
+    def test_dropdown_balances_one_app_notification_even_on_abort(self):
+        from actions import background_dropdown
+        with (patch('actions.w') as win,patch('actions.down',return_value=False),
+              patch('actions.is_game',return_value=True),
+              patch('actions.win32process.GetWindowThreadProcessId',return_value=(22,33)),
+              patch('actions._attack_app_state',return_value=True) as state,
+              patch('actions.cursor_message',return_value=True) as gesture,patch('actions.time.sleep')):
+            win.GetForegroundWindow.return_value=20
+            win.IsIconic.return_value=False
+            win.GetClientRect.return_value=(0,0,1280,720)
+            with self.assertRaisesRegex(RuntimeError,'stop'):
+                with background_dropdown(10,lambda:True) as owner:
+                    cfg=dict(background=True,daily_nav=True,prepare_combat=True,cursor_sync=True,
+                             daily_button=True,stay_click=True,dropdown_owner=owner,refresh=lambda:True)
+                    for point in [(2174,728),(2174,942)]:
+                        self.assertTrue(background_input(10,'click',Seen('每日任务','click',point),cfg,
+                                                         lambda:True,(720,1280)))
+                    cfg['dropdown_owner']=(44,55)
+                    self.assertFalse(background_input(10,'click',Seen('每日任务','click',point),cfg,
+                                                      lambda:True,(720,1280)))
+                    state.assert_called_once_with(10,(22,33),True)
+                    raise RuntimeError('stop')
+            self.assertEqual([c.args[2] for c in state.call_args_list],[True,False])
+            self.assertEqual(gesture.call_count,2)
+            win.SetForegroundWindow.assert_not_called()
+
+    def test_background_menu_keeps_pointer_through_button_release(self):
+        from contextlib import nullcontext
+        from actions import cursor_message
+        old,goal=(11,12),(1087,364)
+        for foreground,stay in ((False,.1),(False,0.),(True,.1)):
+            elapsed=0.
+            trace=[]
+            def tick(delay):
+                nonlocal elapsed
+                elapsed+=delay
+            def stamp(action):trace.append((action,round(elapsed,3)))
+            def move(pt):
+                win.GetCursorPos.return_value=pt
+                stamp('restore' if pt==old else 'align')
+            with (self.subTest(foreground=foreground,stay=stay),
+                  patch('actions.w') as win,patch('actions.down',return_value=False),
+                  patch('actions.time.sleep',side_effect=tick),
+                  patch('actions.mouse_gesture',return_value=nullcontext(lambda:True)),
+                  patch('actions.win32api.SetCursorPos',side_effect=move)):
+                win.GetCursorPos.return_value=old
+                win.ClientToScreen.return_value=goal
+                win.GetForegroundWindow.return_value=10 if foreground else 99
+                win.PostMessage.side_effect=lambda h,msg,*args:stamp(msg)
+                self.assertTrue(cursor_message(10,*goal,0,lambda:True,lambda:True,lambda:True,
+                                               mouse_guard=True,stay_wait=stay,foreground=foreground))
+                self.assertEqual([step for step,_ in trace],
+                                 ['align',wc.WM_MOUSEMOVE,wc.WM_LBUTTONDOWN,wc.WM_LBUTTONUP,'restore'])
+                _,_,down,up,restore=[t for _,t in trace]
+                if stay and not foreground:
+                    self.assertGreaterEqual(round(up-down,3),.096)
+                    self.assertGreaterEqual(round(restore-up,3),.050)
+                    self.assertLess(restore,.20)
+                    self.assertAlmostEqual(elapsed-up,stay)
+                else:self.assertAlmostEqual(up-down,.040)
+                win.SetForegroundWindow.assert_not_called()
 
     def test_hotel_stay_delay_and_pointer_recheck(self):
         from actions import InputAttempt

@@ -25,6 +25,10 @@ def pointer_frame():
     return frame
 
 
+def dialog(text='是否跳过当前剧情',x=1500):
+    return vision.story([],[],[(text,1200,600),('取消',1000,900),('确定',x,900)],DEFAULTS,True)
+
+
 class CursorGate(unittest.TestCase):
     def test_background_ignores_desktop_cursor_and_arrow_alone(self):
         visible=pointer_frame()
@@ -66,6 +70,9 @@ class CursorGate(unittest.TestCase):
         for action in ('skip','next','space','confirm'):
             gate=Gate()
             seen=Seen('剧情',action,() if action=='space' else (2400,120))
+            if action=='confirm':
+                gate.record(Seen('跳过剧情','skip',(2450,104)),'click',-.2)
+                seen=dialog()
             for i,visible in enumerate([False,False,True,False,True]):
                 self.assertIsNone(gate.choose(seen,DEFAULTS,i*.05,cursor_visible=visible))
             self.assertEqual(gate.choose(seen,DEFAULTS,.25,cursor_visible=True),
@@ -92,6 +99,129 @@ class CursorGate(unittest.TestCase):
         gate.record(arrow,'click',2.5)
         self.assertIsNone(gate.choose(summary,DEFAULTS,2.56,cursor_visible=True))
         self.assertEqual(gate.choose(summary,DEFAULTS,2.59,cursor_visible=True),'click')
+
+
+class StoryRetry(unittest.TestCase):
+    def setUp(self):
+        self.reset_gate()
+
+    def reset_gate(self):
+        self.g=Gate()
+        self.scope=(1,20,(1280,720),'WGC',2)
+        self.g.story_pending(1.,self.scope)
+        self.g.record(Seen('跳过剧情','skip',(2450,104)),'click',1.)
+
+    def choose(self,now,seen=None,visible=True):
+        self.assertTrue(self.g.story_pending(now,self.scope))
+        return self.g.choose(seen or dialog(),DEFAULTS,now,cursor_visible=visible)
+
+    def sent(self):
+        self.assertIsNone(self.choose(1.1))
+        self.assertEqual(self.choose(1.2),'click')
+        self.g.record(dialog(),'click',1.2)
+
+    def test_swallowed_confirmation_backs_off_and_requires_a_new_pair(self):
+        self.sent()
+        now=1.2
+        for delay in (3,5,8,8):
+            due=now+delay
+            self.assertAlmostEqual(self.g.retry_at,due)
+            for i in range(1,delay):
+                self.assertIsNone(self.choose(now+i))
+            self.assertIsNone(self.choose(due))
+            self.assertEqual(self.choose(due+.1,dialog(x=1504)),'click')
+            now=due+.1
+            self.g.record(dialog(x=1504),'click',now)
+
+    def test_retries_never_transfer_to_a_different_page_button_or_window(self):
+        for changed in (dialog('是否跳过当前动画'),dialog(x=1514),Seen('探索中'),
+                        Seen('普通确认','confirm',(1500,900)),dialog('是否花费金币跳过当前剧情')):
+            self.reset_gate()
+            self.sent()
+            self.assertIsNone(self.choose(1.3,changed))
+            self.assertFalse(self.g.story_pending(1.4,self.scope))
+        for i in range(len(self.scope)):
+            self.reset_gate()
+            self.sent()
+            scope=list(self.scope)
+            scope[i]=None
+            self.assertFalse(self.g.story_pending(1.3,tuple(scope)))
+        self.reset_gate()
+        self.sent()
+        self.assertFalse(self.g.story_pending(5,self.scope))
+
+    def test_hidden_cursor_or_no_own_skip_cannot_authorize_a_confirm(self):
+        self.sent()
+        self.assertIsNone(self.choose(1.3,visible=False))
+        self.assertFalse(self.g.story_pending(1.4,self.scope))
+        for seen in (Seen('确认','confirm',(1500,900)),dialog()):
+            gate=Gate()
+            for i in range(4):
+                self.assertIsNone(gate.choose(seen,DEFAULTS,1.+.1*i,cursor_visible=True))
+
+    def test_ordinary_risky_and_ambiguous_confirmation_are_rejected(self):
+        for text in ('是否继续','是否购买剧情','支付后跳过当前剧情','是否扣除金币跳过剧情'):
+            self.assertFalse(dialog(text).action)
+        base=[('是否跳过当前剧情',1200,600),('确定',1500,900)]
+        for extra in ([],[('取消',1660,900)],[('取消',1000,810)],
+                      [('取消',1000,900),('确认',1480,900)]):
+            self.assertFalse(vision.story([],[],base+extra,DEFAULTS,True).action)
+        v=Vision.__new__(Vision)
+        v.words=Mock(side_effect=[[('花费',1850,480)],base+[('取消',1000,900)]])
+        self.assertFalse(v.scan(story_frame(),DEFAULTS,pending=True).action)
+        valid=base+[('取消',1000,900)]
+        self.assertFalse(vision.story(valid+[('确认',1550,920)],[],valid,DEFAULTS,True).action)
+        old=vision.story([('序章',600,370)],[],valid,DEFAULTS,True)
+        new=vision.story([('终章',600,370)],[],valid,DEFAULTS,True)
+        self.assertFalse(old.same_dialog(new))
+
+    def test_background_dispatch_rechecks_text_and_f8_before_press(self):
+        previous=pointer_frame()
+        cam=Mock()
+        cam.grab.return_value=previous.copy()
+        layout=Viewport.detect(previous)
+        reader=Mock()
+        def ready():
+            return story_recheck(cam,1,True,layout,previous,dialog(),reader=reader,cfg=DEFAULTS)
+        with patch('worker.w.GetForegroundWindow',return_value=2),patch('worker.down',return_value=False) as down:
+            reader.scan.return_value=dialog()
+            self.assertTrue(ready())
+            reader.scan.return_value=dialog('是否支付后跳过动画')
+            self.assertFalse(ready())
+            reader.scan.return_value=dialog()
+            down.return_value=True
+            self.assertFalse(ready())
+
+    def test_worker_background_retries_only_an_unchanged_verified_dialog(self):
+        for delivered in (True,False):
+            w=Worker()
+            w.configure(dict(DEFAULTS,auto_combat=False,skip=True,talk=True,background=True),True)
+            clock=1.
+            sent=[]
+            def wait(delay):
+                nonlocal clock
+                clock+=delay
+                return len(sent)>=3 or clock>7.
+            def observe(frame,cfg,pending=False):
+                if not sent:return Seen('跳过剧情','skip',(2450,104))
+                return dialog() if pending else Seen('等待剧情控件')
+            def dispatch(h,move,seen,cfg,allowed,layout):
+                self.assertTrue(allowed())
+                sent.append((seen.action,clock))
+                return delivered or len(sent)!=2
+            with (patch('worker.Capture') as cam,patch('worker.Vision') as vis,patch('worker.w') as win,
+                  patch('worker.is_game',return_value=True),patch('worker.locate',return_value=1),
+                  patch('worker.read_only',return_value=False),patch('worker.down',return_value=False),
+                  patch('worker.Guard.observe',return_value=None),patch('worker.CLOCK',side_effect=lambda:clock),
+                  patch('worker.background_input',side_effect=dispatch),patch.object(w.exit,'wait',side_effect=wait)):
+                win.GetForegroundWindow.return_value=2
+                win.IsWindow.return_value=True
+                win.IsIconic.return_value=False
+                cam.return_value.grab.return_value=pointer_frame()
+                vis.return_value.scan.side_effect=observe
+                w.loop()
+            self.assertEqual([a for a,_ in sent],['skip','confirm','confirm'])
+            self.assertGreaterEqual(sent[2][1]-sent[1][1],3.)
 
 
 class StoryInput(unittest.TestCase):
@@ -190,6 +320,56 @@ class StoryInput(unittest.TestCase):
 
 
 class StorySkip(unittest.TestCase):
+    def test_summary_recheck_rejects_new_dialog_even_when_button_pixels_match(self):
+        frame=pointer_frame()
+        layout=Viewport.detect(frame)
+        cam=Mock()
+        cam.grab.return_value=frame.copy()
+        reader=Vision.__new__(Vision)
+        cfg=dict(DEFAULTS,auto_combat=True,background=True,quest=True,talk=True,skip=True)
+        rows=[('剧情梗概',1280,600),('继续观看',890,1125),('跳过剧情',1670,1125)]
+        reader.words=Mock(return_value=rows)
+        seen=reader.scan(frame,cfg,pending=True)
+        self.assertEqual(seen.point,(1670,1125))
+        with patch('worker.w.GetForegroundWindow',return_value=2),patch('worker.down',return_value=False):
+            for warning in ('','确认支付','Spend 100','选择角色','验证码','用户协议','删除账号'):
+                with self.subTest(warning=warning):
+                    reader.words.return_value=rows+([(warning,1300,800)] if warning else [])
+                    self.assertEqual(story_recheck(cam,1,True,layout,frame,seen,reader=reader,cfg=cfg),
+                                     not warning)
+            for panel in ([],rows[:-1],rows[:-1]+[('跳过剧情',1750,1125)]):
+                reader.words.return_value=panel
+                self.assertFalse(story_recheck(cam,1,True,layout,frame,seen,reader=reader,cfg=cfg))
+            self.assertFalse(story_recheck(cam,1,True,layout,frame,seen))
+
+    def test_chinese_confirmation_rejects_charge_account_and_extra_choices_in_either_crop(self):
+        panel=[('是否跳过当前剧情？',1200,600),('取消',1000,900),('确定',1500,900)]
+        guide=dict(DEFAULTS,quest=True,onboarding=True)
+        for cfg in (DEFAULTS,guide):
+            self.assertEqual(vision.story(panel,[],panel,cfg,True).action,'confirm')
+            for warning in ('扣款10','使用体力30','使用精力30','消费','领取','兌換','付款','确认订单',
+                            '更换服务器','切换大区','切换角色','账号登录','验证码','Change Server',
+                            'Top-up','Claim','Charge','Use Stamina','Switch Character','Verify now'):
+                extra=[(warning,1240,735)]
+                for wide,mid in ((panel,panel+extra),(panel+extra,panel)):
+                    with self.subTest(warning=warning,guide=cfg['onboarding']):
+                        self.assertFalse(vision.story(wide,[],mid,cfg,True).action)
+            for left,right in (('付','款'),('登','录'),('Use','Energy'),('Top','-up')):
+                extra=[(right,1180,690),('其他',1120,540),(left,1050,695)]
+                self.assertFalse(vision.story(extra,[],panel,cfg,True).action)
+            for extra in ([('其他选项',1235,907)],[('确定',1690,910)]):
+                self.assertFalse(vision.story(extra,[],panel,cfg,True).action)
+                self.assertFalse(vision.story([],[],panel+extra,cfg,True).action)
+
+    def test_summary_rejects_unsafe_context_and_third_button(self):
+        words=[('剧情梗概',1280,620),('继续观看',890,1125),('跳过剧情',1670,1125)]
+        for cfg in (DEFAULTS,dict(DEFAULTS,quest=True,onboarding=True)):
+            self.assertEqual(story_summary(words+[('序章',1280,730)],cfg),(1670,1125))
+            for warning in ('扣款10','付款','使用体力','使用精力','领取','确认','验证码','切换角色',
+                            '更换服务器','Select Server','Claim','Charge','Top-up','Use Energy','Confirm'):
+                self.assertIsNone(story_summary(words+[(warning,1310,795)],cfg),warning)
+            self.assertIsNone(story_summary(words+[('其他选项',1270,1121)],cfg))
+
     def test_arrows_alone_are_enough_for_skip(self):
         frame=story_frame()
         arrow=ANCHORS['arrows']
@@ -392,19 +572,24 @@ class SetupDeferral(unittest.TestCase):
         return w,halted,setup,vis,events
 
     def test_unknown_page_times_out_setup_check(self):
-        w,halted,setup,vis,events=self._setup_wait_worker(Seen('无法识别的页面'),0.,24)
-        # Five consecutive failures now pause the worker with a clear message.
-        self.assertFalse(w.live)
-        self.assertTrue(any('连续重试 5 次仍失败，已暂停' in text for text in halted))
-        self.assertTrue(any('5 秒后自动继续' in text for text in events))
+        reader=Vision.__new__(Vision)
+        reader.words=Mock(return_value=[])
+        seen=reader.scan(pointer_frame(),dict(DEFAULTS,skip=True,talk=True))
+        self.assertEqual(seen,Seen('等待剧情控件'))
+        w,halted,setup,vis,events=self._setup_wait_worker(seen,0.,24)
+        # Setup recognition stalls must keep the existing task alive.
+        self.assertTrue(w.live)
+        self.assertEqual(halted,[])
+        self.assertTrue(any('3 秒后自动继续' in text for text in events))
         self.assertTrue(any('未能识别简化模式设置页' in text for text in events))
         setup.return_value.preempt.assert_called()
         setup.return_value.observe.assert_not_called()
 
     def test_story_preempts_setup_timeout(self):
-        w,halted,setup,vis,events=self._setup_wait_worker(Seen('等待剧情控件'),0.,20)
+        w,halted,setup,vis,events=self._setup_wait_worker(Seen('对话中，等待提示'),0.,20)
         self.assertTrue(w.live)
         self.assertFalse(halted)
+        self.assertFalse(any('未能识别简化模式设置页' in text for text in events))
         self.assertGreaterEqual(vis.return_value.scan.call_count,4)
         setup.return_value.preempt.assert_called()
 

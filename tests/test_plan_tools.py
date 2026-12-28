@@ -83,7 +83,11 @@ class PlanUI(TestCase):
         plan=tools.snapshot()
         for key in ('hotel_grapple','cafe_quick_finish'):
             self.assertTrue(plan['widgets'].pop(key))
+        for key in ('hotel_mode','hotel_free','hotel_runs'):
+            plan['widgets'].pop(key)
         checked=tools.check(plan)
+        self.assertEqual([checked['widgets'][k] for k in ('hotel_mode','hotel_free','hotel_runs')],
+                         ['full','manual',90])
         for key in ('hotel_grapple','cafe_quick_finish'):
             self.assertIs(checked['widgets'][key],False)
 

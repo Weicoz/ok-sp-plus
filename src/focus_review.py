@@ -90,6 +90,19 @@ def _elapsed(record):
 
 
 def _segments(rows):
+    # The worker emits combat_focus on transitions only. An input can also
+    # be the first surviving evidence of a route in the bounded journal.
+    enriched = []
+    route = None
+    for row in rows:
+        if row.get('kind') == 'combat_focus':
+            route = _background(row)
+        elif row.get('kind') == 'input' and _background(row) is not None:
+            if _background(row) != route:
+                route = _background(row)
+                enriched.append(dict(kind='combat_focus', background=route, time=row.get('time')))
+        enriched.append(row)
+    rows = enriched
     marks = [index for index, row in enumerate(rows) if row.get('kind') == 'combat_focus']
     times = [ts for row in rows if (ts := _ts(row.get('time'))) is not None]
     entry = min(times) if times else None
@@ -134,7 +147,11 @@ def _summarize(segment):
     switches = 0
     switch_delays = []
     feedback = {'total': 0, 'dim': 0, 'drops': 0, 'other': 0}
-    defense_sent = 0
+    # Older traces keep sent on defense; current traces separate detection
+    # from dispatch. Do not count both formats for the same segment.
+    inputs = [r for r in segment['rows'] if r.get('kind') == 'input'
+              and r.get('move') in ('guard', 'dodge')]
+    defense_sent = sum(r.get('result') == 'sent' for r in inputs)
     for record in segment['rows']:
         kind = record.get('kind')
         ts = _ts(record.get('time'))
@@ -162,7 +179,7 @@ def _summarize(segment):
                 feedback['drops'] += 1
             else:
                 feedback['other'] += 1
-        elif kind == 'defense' and record.get('sent') is True:
+        elif not inputs and kind == 'defense' and record.get('sent') is True:
             defense_sent += 1
     return {'background': segment['background'], 'start': start, 'end': segment['end'],
             'seconds': segment['seconds'], 'first_skill_delay': first_skill,

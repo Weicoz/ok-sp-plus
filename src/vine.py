@@ -3,27 +3,35 @@ import logging
 import re
 import time
 from collections import Counter
+from game_text import dialog_conflict
 from dataclasses import dataclass
 import cv2
 import numpy as np
 from spcoffee import coffee_bot as core
-from affairs import click720,color720,balance,fraction,digits,leisure_charge,round_checkpoint,ticket_cost
+from affairs import CoffeeInputBusy,click720,color720,balance,fraction,digits,leisure_charge,round_checkpoint,ticket_cost
+from queue_ledger import VINE_LOSS_STEP,VINE_LOSS_REVIEW
 from vision import interaction_label
 from screen import CaptureUnavailable,StaleFrame
-from vine_rules import DEFAULT_STRATEGY,STRATEGIES,FACE_CARDS,Rules,mark_key,plan
+from resilience import PauseBackoff
+from ui_guard import ClickHistory, UiOperation, trace_ui
+from vine_rules import BASE,DEFAULT_STRATEGY,STRATEGIES,FACE_CARDS,Rules,best,mark_key,plan
 from vine_roles import role_policy,apply_role_weights
 from vine_entry import (PATH, Approach, activate_entry, entrance, marker, table_position,
                         reach_table, card_target, travel_target)
 from vine_route import actor,character_page,cleared,locked,start_next
-from vine_vision import (blank_prompt,counters,find,hand_size,informants,levels,lifted,match,positions,preview,
-                         read_hand,quill_marks,shop_funds,shop_slot_empty,shop_refresh,store_offers,stamps,table,
+from vine_vision import (HandSpacing,blank_prompt,counters,find,hand_layout,hand_size,hand_spacing,
+                         informants,levels,lifted,match,preview,
+                         read_hand,quill_marks,shop_funds,shop_slot_empty,shop_refresh,refresh_price,store_offers,stamps,table,
                          stamp_symbol,stamp_caption,stamp_cards,unraised_cards)
 
 
 @dataclass(frozen=True)
 class VinePlan:
     MAX_ROUNDS=99
+    # Separate the user's per-claim ceiling from the number offered by the
+    # game. A 20-share page must be readable even when adjusting down to 15.
     MAX_SHARES=15
+    MAX_OFFER_SHARES=20
     rounds:int=1
     shop:bool=True
     shares:int=0
@@ -54,8 +62,8 @@ class VinePlan:
         if self.strategy not in STRATEGIES:raise ValueError('未知红藤打法')
         if type(self.rounds)!=int or not 0<=self.rounds<=self.MAX_ROUNDS:
             raise ValueError(f'开局次数需为 0 至 {self.MAX_ROUNDS}')
-        if type(self.budget)!=int or not 0<=self.budget<=300 or self.budget%5:
-            raise ValueError('体力预算请填 5 至 300 的 5 的倍数')
+        if type(self.budget)!=int or self.budget<0 or self.budget%5:
+            raise ValueError('体力预算请填非负的 5 的倍数')
         if type(self.shares)!=int or not 0<=self.shares<=self.MAX_SHARES:
             raise ValueError(f'选择 0 至 {self.MAX_SHARES} 份')
         if self.claim!=bool(self.budget or self.shares or self.until_empty) or (self.advice and self.claim):
@@ -115,6 +123,8 @@ ROUND_STAGES={
     'informant_popup':'知情者详情',
     'loss':'失败结算','lost_options':'失败奖励','victory':'通关统计','claim':'通关奖励','skip_pending':'跳过奖励确认',
 }
+RESULT_STAGES={'final_choice','victory','claim','skip_pending','loss','lost_options'}
+START_BUTTON=(1118,660)
 
 
 def stamp_popup(g,name):
@@ -256,6 +266,7 @@ def loss_receipt(g):
 
 
 def skip_dialog(text):
+    if dialog_conflict(text,'skip'):return None
     question=''.join(t for t,_,y in text if y<405)
     if '奖励' not in question or not any(t in question for t in ('放弃','跳过')):
         return None
@@ -299,6 +310,27 @@ def check_table_button(before,after,action):
     return '',False
 
 
+def spacing_warning(evidence):
+    if not evidence.conflict:return ''
+    trace_ui('vine','hand_edges',evidence.state)
+    problem=(f'牌缝显示 {evidence.count} 张，与手牌数量不符' if evidence.state=='count_conflict'
+             else '牌缝与点数位置不符')
+    return '红藤秘弈 · '+problem+'，已取消操作，请核对牌桌'
+
+
+class LayoutConflict(core.AbortRequested):
+    """Discard the old gesture. A fresh hand may be readable after the animation."""
+    def __init__(self,reason):
+        super().__init__(reason,final=False)
+
+
+def check_spacing(g,layout=None):
+    # A negative observation invalidates this gesture. A positive one must
+    # never bypass the existing face, selection and preview checks.
+    reason=spacing_warning(hand_spacing(g,layout))
+    if reason:raise LayoutConflict(reason)
+
+
 def delayed_click_check(a,b,pixel):
     """Return an explanation and whether a fresh frame can resolve uncertainty."""
     ga,gb=gray(a),gray(b)
@@ -311,6 +343,10 @@ def delayed_click_check(a,b,pixel):
         return f'页面变化（{page or "未知"} → {now}）',False
     action=SUBMIT_PIXELS.get(pixel)
     if action and page!='table':return '未核实提交前牌桌',False
+    if page=='rules' and 630<=pixel[0]<=1940 and 1064<=pixel[1]<=1232:
+        return '牌型表遮挡手牌，禁止选牌',False
+    if not page and any(match(g,k) for g in (ga,gb) for k in ('rules','board')):
+        return '牌型表过渡中，未核实牌桌',True
     if not page and guide_frame(ga):
         if not (1256<=pixel[0]<=1304 and 1238<=pixel[1]<=1374):
             return '教学页只能关闭提示',False
@@ -335,25 +371,38 @@ def delayed_click_check(a,b,pixel):
         return ('',False) if same_start_target(ga,gb) else ('角色或关卡未核实',True)
     x,y=pixel[0]//2,pixel[1]//2
     if page=='table':
+        for g in (ga,gb):
+            reason=spacing_warning(hand_spacing(g))
+            if reason:return reason,False
         picked=lifted(ga)
         if picked!=lifted(gb):return '选牌状态变化',False
         original=read_hand(a,allow_selected=True)
         if not original:return '原手牌不完整',False
         cards=read_hand(b,allow_selected=True)
-        if not cards:return '未重新读齐八张手牌',True
+        if not cards:return ('未重新读齐八张手牌' if len(original)==8 else '未重新读齐十张手牌'),True
         if original!=cards:return '手牌变化',False
+        layout=hand_layout(ga,len(original))
+        if not layout.matches(hand_layout(gb,len(cards))):return '手牌布局变化',False
         if action:
             if not picked:return '没有选中的牌',False
             return check_table_button(ga,gb,action)
         # A hover animates the card under the pointer. Match the actual hand
         # and the lift state of the intended slot instead of its artwork.
-        n=len(original)
-        for j,left in enumerate(positions(n)):
-            if (x,y)==(left+(29 if n==10 else 36),557 if j in picked else 588):
+        for j in range(len(original)):
+            if (x,y)==layout.point(j,j in picked):
                 return '',False
+        if 315<=x<=970 and 532<=y<=616:return '未核实原手牌点击位置',False
     crop=(slice(max(0,y-18),y+18),slice(max(0,x-45),x+45))
     if cv2.absdiff(ga[crop],gb[crop]).mean()>=14:return '点击位置画面变化',True
     return '',False
+
+
+def same_shop_tiles(before,after):
+    for x in (295,655):
+        for y in (189,338):
+            tile=np.s_[y:y+128,x:x+97]
+            if np.mean(cv2.absdiff(before[tile],after[tile])>34)>.035:return False
+    return True
 
 
 def same_shop_next(before,after):
@@ -364,11 +413,7 @@ def same_shop_next(before,after):
     for x,y,r,b in ((237,29,271,55),(770,635,838,655)):
         a=before[y:b,x:r]
         if a.std()<8 or corr(after[y:b,x:r],a)<.94:return False
-    for x in (295,655):
-        for y in (189,338):
-            tile=np.s_[y:y+128,x:x+97]
-            if np.mean(cv2.absdiff(before[tile],after[tile])>34)>.035:return False
-    return True
+    return same_shop_tiles(before,after)
 
 
 def same_start_target(before,after):
@@ -401,10 +446,9 @@ def bill(v,img,failed=False):
     money=balance(v,img)
     if not pair or money is None:return None
     n,limit=pair
-    # The updated page allows up to 15 reward shares (old pages capped at 6).
-    if not 1<=n<=limit<=VinePlan.MAX_SHARES:return None
+    if not 1<=n<=limit<=VinePlan.MAX_OFFER_SHARES:return None
     if digits(v,img,(590,481,689,505))!=str(n*5000):return None
-    # The two-button layout also supports 7–15 shares. Its cost is left of
+    # The two-button layout also supports larger offers. Its cost is left of
     # the three-button OCR box and outside the six old templates.
     fee=ticket_cost(v,img,g,790+dx,924+dx)
     if fee:
@@ -414,7 +458,7 @@ def bill(v,img,failed=False):
     scores=sorted(((corr(g[612:638,793+dx:856+dx],BANK['cost'+str(k)]),k) for k in range(1,7)),reverse=True)
     old_ok=(scores[0][1]==n and scores[0][0]>=.86 and scores[0][0]-scores[1][0]>=.018
             and (n<=1 or digits(v,img,(830+dx,612,868+dx,640))==str(n*5)))
-    # New page: 消耗：<cost> at x≈865..940, cost is always n×5 (75 for 15).
+    # New page: 消耗：<cost> at x≈865..940, cost is always n×5.
     new_ok=False
     try:
         fee=digits(v,img,(865,608,940,642))
@@ -463,6 +507,43 @@ GROWTH_PRIORITIES={
 }
 
 
+HIGHSCORE_CARRIES=('加冕','公信之冠','安可','最后一战','同盟','顺与从','同谋','金月之冠')
+HIGHSCORE_TRAPS=frozenset(('二进之冠','穷途之冠','孤行之冠'))
+
+
+def highscore_core_items(owned,order,cap=None):
+    """Carry informants worth rerolling for when informant slots are still open."""
+    held=set(owned or ())
+    carries=list(HIGHSCORE_CARRIES)
+    if '同盟' in held:
+        carries.extend(('同乐之冠','血亲之冠'))
+    if '加冕' in held or '安可' in held:
+        carries.extend(('首秀','上流阶层'))
+    if '顺与从' in held:
+        carries.append('流淌之冠')
+    if '偶数至上' in held:
+        carries.append('偶合之冠')
+    if '偶合之冠' in held:
+        carries.append('偶数至上')
+    carries=[n for n in dict.fromkeys(carries) if n in order]
+    target=1 if (cap is not None and cap<=4) else 2
+    if len(held.intersection(carries))>=target:
+        return ()
+    return tuple(n for n in carries if n not in held)
+
+
+def highscore_reroll_params(hero,round_num,owned,cap=None):
+    """Spend surplus clues on rerolls through late rounds instead of hoarding."""
+    held=set(owned or ())
+    has_carry=bool(held.intersection(('加冕','公信之冠','最后一战','顺与从')))
+    open_slot=cap is None or len(held)<cap
+    reroll_min=12 if (open_slot and not has_carry) else 16
+    if hero==1:
+        reroll_min=max(10,reroll_min-2)
+    max_rerolls=5 if (hero==1 or round_num>=8) else 4
+    return reroll_min,max_rerolls,13
+
+
 def shop_order(strategy,played,owned=(),hero=None,difficulty=None):
     if strategy=='classic':return CLASSIC_SHOP
     if strategy=='growth':
@@ -481,7 +562,71 @@ def shop_order(strategy,played,owned=(),hero=None,difficulty=None):
                         '长风之冠':10,'血蔷之冠':10})
     if '加冕' in held:weights['安可']=13
     if '上流阶层' in held:weights['首秀']=11
+    if strategy=='highscore':
+        # Build around true exponential/multiplicative scalers and protect
+        # informant slots from low-impact fillers that clog late-game scaling.
+        weights={
+            '加冕':50,'公信之冠':46,'安可':42,'最后一战':40,'同盟':38,
+            '顺与从':34,'同谋':34,'金月之冠':33,'同乐之冠':26,'储君之冠':25,
+            '节俭':24,'首秀':24,'上流阶层':24,'血亲之冠':22,'偶合之冠':20,
+            '偶数至上':20,'双射之冠':18,'饱和集':16,'奇数至上':10,
+            '流淌之冠':12,'长风之冠':10,'霜雪之冠':8,'血蔷之冠':8,
+            '双子之冠':8,'孪生之冠':8,'默契之冠':8,'三位之冠':8,
+            '承继之冠':8,'众者之冠':8,'镜中之冠':8,'节律之冠':8,
+        }
+        if '同盟' in held or hero==6:
+            weights['同乐之冠']=42
+            weights['血亲之冠']=34
+            for pair_card in ('双射之冠','双子之冠','孪生之冠','默契之冠','镜中之冠'):
+                weights[pair_card]=min(weights[pair_card],8)
+        if '同乐之冠' in held or '血亲之冠' in held:
+            weights['同盟']=44
+        if '加冕' in held and hero!=3:
+            weights['安可']=60
+            weights['首秀']=38
+            weights['上流阶层']=36
+        if '安可' in held and hero!=3:
+            weights['加冕']=60
+            weights['首秀']=36
+            weights['上流阶层']=34
+        if '首秀' in held or '上流阶层' in held:
+            weights['加冕']=max(weights['加冕'],54)
+            weights['安可']=max(weights['安可'],48)
+        if '顺与从' in held:
+            weights['流淌之冠']=32
+            weights['承继之冠']=26
+            weights['节律之冠']=24
+        if '偶数至上' in held:
+            weights['偶合之冠']=36
+        if '偶合之冠' in held:
+            weights['偶数至上']=34
+        if '公信之冠' in held or '金月之冠' in held or '同谋' in held:
+            weights['节俭']=32
+            weights['储君之冠']=28
+        if hero==3:
+            # 劳伦 has no J/Q/K; focus on true late-game carries instead of weak pair fillers.
+            weights['公信之冠']=52
+            weights['最后一战']=46
+            weights['顺与从']=46
+            weights['同盟']=44
+            weights['同乐之冠']=max(weights['同乐之冠'],32)
+            weights['同谋']=40
+            weights['金月之冠']=38
+            weights['偶数至上']=32
+            weights['偶合之冠']=32
+            for weak_pair in ('双子之冠','孪生之冠','默契之冠'):
+                weights[weak_pair]=6
+        for trap in HIGHSCORE_TRAPS:
+            weights.pop(trap,None)
     weights=apply_role_weights(weights,hero)
+    if strategy=='highscore':
+        for trap in HIGHSCORE_TRAPS:
+            weights.pop(trap,None)
+        if hero==3:
+            # Keep role_policy pair boosts from letting weak fillers clog late slots.
+            for weak_pair in ('双子之冠','孪生之冠','默契之冠','奇数至上'):
+                if weak_pair in weights:
+                    weights[weak_pair]=min(weights[weak_pair],14)
     priority=sorted(weights,key=lambda name:(-weights[name],list(weights).index(name)))
     route=route_lagers(played)
     policy=role_policy(hero)
@@ -490,9 +635,26 @@ def shop_order(strategy,played,owned=(),hero=None,difficulty=None):
     if strategy=='flush':
         primary=tuple(dict.fromkeys(('同心拉格','完美拉格')+primary))
     lagers=primary
-    if strategy=='smart':
+    if strategy in ('smart','highscore'):
         lagers=tuple(dict.fromkeys(primary+('同心拉格','烟熏拉格')))
     extras=[name for name in lagers if name not in primary]
+    if strategy=='highscore':
+        # Slot discipline: early slots accept solid tempo cards; once most slots
+        # are filled, reserve remaining slots for high-impact scalers/synergies.
+        if hero==5:
+            min_w=32 if len(held)>=2 else 28
+        else:
+            min_w=28 if len(held)>=4 else 22 if len(held)>=3 else 16
+        s_tier=[name for name in priority if weights[name]>=32]
+        a_tier=[name for name in priority if min_w<=weights[name]<32]
+        lagers=tuple(n for n in lagers if n!='孤独拉格')
+        if '同盟' in held or '同乐之冠' in held or hero in (5,6):
+            lagers=tuple(dict.fromkeys(('同心拉格','完美拉格')+lagers))
+        if '顺与从' in held or '流淌之冠' in held:
+            lagers=tuple(dict.fromkeys(('五月拉格',)+lagers))
+        # With 公信之冠 (trust), every 3-clue lager permanently adds +2 global mult.
+        trust_lagers=tuple(n for n in LAGERS.values() if n not in lagers) if '公信之冠' in held else ()
+        return tuple(dict.fromkeys(tuple(s_tier)+lagers+tuple(a_tier)+tuple(SUPPORTED_SEALS)+trust_lagers))
     core=[name for name in (policy.core if policy else ()) if name in priority]
     rest=[name for name in priority if name not in core]
     # Score upgrades come before general informants once the hand's route is
@@ -579,6 +741,10 @@ class Vine:
         self.rhythm_runs=0
         self.upgrades=0
         self.seen=set()
+        self.used_cards=Counter()
+        self.pending_draw=None
+        self._paired_ranks=set()
+        self._moon_openers={}
         self.played=Counter()
         self.current_level=None
         self.difficulty=None
@@ -587,6 +753,61 @@ class Vine:
         self.pending_growth=None
         self.marks={}
         self.last_play=None
+        self.levels={}
+        self.pending_levels=set()
+        self.round=0
+        self.read_levels=False
+        self.backoff=PauseBackoff()
+        self.running=False
+        self.shop_entered=False
+        self.deal_stage=''
+        self.completed_result=None
+        self.ui_history=ClickHistory()
+        self.ui_progress=None
+        self.ui_pending=None
+        self.ui_retry=None
+
+    def ui_finish(self,reason):
+        if getattr(self,'ui_pending',None):
+            self.ui_retry=(self.ui_pending.step,self.ui_pending.op_id) if reason=='no_response' else None
+            self.ui_pending.finish(reason)
+            self.ui_pending=None
+
+    def ui_click(self,step,reason,*args,**kwargs):
+        return self.ui_gesture(step,reason,lambda:self.click(*args,**kwargs))
+
+    def ui_gesture(self,step,reason,dispatch):
+        retry=reason in ('button_retry','hand_retry')
+        self.ui_finish('no_response' if retry else 'unconfirmed')
+        previous=getattr(self,'ui_retry',None)
+        parent=previous[1] if retry and previous and previous[0]==step else None
+        self.ui_retry=None
+        op=UiOperation('vine',step,reason,getattr(self.b,'last_background',None),retry_of=parent)
+        self.ui_pending=op
+        # On an exception even the bridge may not know whether the press
+        # arrived. Only a new banner or table can count the next attempt.
+        previous_stage=self.deal_stage
+        if step in ('start','retry'):self.deal_stage='opening'
+        try:
+            with op.gesture():
+                sent=dispatch()
+        except (ResumablePageChange,CoffeeInputBusy,LayoutConflict):
+            # The bridge explicitly rejected the original page before pressing.
+            if not op.possible_press:
+                self.deal_stage=previous_stage
+                if step in ('play','discard'):self.last_play=self.pending_draw=None
+            raise
+        # False can also mean a partial background press. The gesture log
+        # distinguishes that case from a known preflight refusal.
+        if sent is False and not op.dispatched:
+            self.deal_stage=previous_stage
+            if step in ('play','discard') and op.refused_before_press:
+                self.last_play=self.pending_draw=None
+        # A late success on the previous click can skip this gesture entirely.
+        # Only the bridge knows whether a new press actually left the process.
+        if not op.dispatched:op.dispatch('not_sent' if sent is False else 'unknown')
+        if sent is False:self.ui_finish('cancelled')
+        return sent
 
     def pause(self,t):
         if self.b.stop.wait(t):raise core.AbortRequested('已停止红藤秘弈')
@@ -647,13 +868,112 @@ class Vine:
         self.report(RECHECK_NOTE)
         self.pause(RECHECK_DELAY)
         found=self.poll(probe,3,max(2,stable))
-        if not found:raise FrameTimeout(reason)
+        if not found:
+            self.ui_finish('timeout')
+            trace_ui('vine','page','timeout')
+            raise FrameTimeout(reason)
+        trace_ui('vine','page','recovered')
         self.report(RESUME_NOTE)
         return found
 
+    def reread(self,phase,probe,reason,*,table=False):
+        """Retry observation inside a running game. Never redispatch an action."""
+        changed=object()
+        def current(a,g):
+            result=probe(a,g)
+            if result or not table:return result
+            page=stage(g)
+            if page in ROUND_STAGES and page!='table':
+                return changed,page
+        while self.running and not self.opt.advice and not callable(getattr(self.b,'payment_check',None)):
+            delay=self.backoff.next((self.started,self.round,phase),task='vine')
+            self.report(self.backoff.describe('红藤 · '+phase,delay,'保留原局，只核对新画面'))
+            with self.backoff.waiting():self.pause(delay)
+            # A pause never renews the operation count. Exclude only the
+            # explicit sleep from the game's active runtime allowance.
+            self.b.deadline+=delay
+            # Bridge.raw revalidates cancellation, owner and client layout.
+            # Every poll discards previous hits and needs two fresh matches.
+            found=self.poll(current,2,2)
+            if found:
+                self.backoff.reset()
+                trace_ui('vine','page','recovered')
+                self.report(f'红藤 · {phase}已连续核实，继续原局')
+                if isinstance(found[0],tuple) and found[0] and found[0][0] is changed:
+                    raise ResumablePageChange('牌桌已切换，取消之前的操作')
+                return found
+        raise core.AbortRequested(reason)
+
+    def table_wait(self,phase,probe,reason,timeout=5):
+        try:return self.wait(probe,reason,timeout)
+        except FrameTimeout:
+            if not self.running:raise
+            return self.reread(phase,probe,reason,table=True)
+
+    def hand_advanced(self,nums,cards):
+        """Animating scores or a hand being sorted are not a new deal."""
+        previous,original=self.last_play
+        if not nums or not cards or nums[5]!=previous[5]:return False
+        if nums[0]!=previous[0]:return nums[0]==previous[0]+1
+        return (sorted(cards)!=sorted(original) and
+                (nums[3]<previous[3] or nums[4]<previous[4]))
+
+    def confirm_draw(self,nums,cards):
+        """Only a verified replacement can move held cards into the used pile."""
+        pending,self.pending_draw=self.pending_draw,None
+        if pending is None or self.last_play is None:return
+        previous,original=self.last_play
+        discard,picks=pending
+        if (previous[0]!=nums[0] or previous[2]!=nums[2] or len(cards)!=len(original)
+                or not self.hand_advanced(nums,cards)):return
+        if (previous[3]-nums[3],previous[4]-nums[4])!=((1,0) if discard else (0,1)):return
+        # Sorting and duplicates make a slot-by-slot diff unreliable. Every
+        # card we kept must survive, including its multiplicity. A replacement
+        # with the same face as a spent card is still a separate copy.
+        kept=Counter(c for i,c in enumerate(original) if i not in picks)
+        if kept-Counter(cards):return
+        self.used_cards.update(original[i] for i in picks)
+
+    def wait_submitted(self,visible=False):
+        def advanced(a,g):
+            page=stage(g)
+            if page=='table':
+                hand=read_hand(a)
+                if hand:
+                    nums=counters(self.v,a)
+                    if self.hand_advanced(nums,hand):return (nums,hand)
+            elif page in ROUND_STAGES:return page
+        result,_=self.table_wait('出牌反馈',advanced,'提交后未核实新手牌，不重复出牌',1 if visible else 0)
+        self.ui_finish('hand_changed')
+        return result
+
     def click(self,x,y,delay=.19,*,entry_check=None):
+        # Level advancement can also dispatch Start directly via vine_route.
+        if self.opt.advance and (x,y)==START_BUTTON:self.deal_stage='opening'
         sent=click720(self.b,x,y,**({'entry_check':entry_check} if entry_check else {}))
         self.pause(delay)
+        return sent
+
+    def menu_click(self,step,x,y,delay,*,entry_check):
+        """Watch only menu navigation. Never count cards, bets or claim quantities."""
+        reason=self.ui_history.blocked(step)
+        code=step if step in ('open_rules','close_rules','hero','start') else 'menu'
+        if reason:
+            self.ui_finish('no_response')
+            UiOperation('vine',code,'prompt_verified',getattr(self.b,'last_background',None)).finish('blocked')
+            trace_ui('vine',step,'blocked')
+            if self.running and step in ('open_rules','close_rules',*OVERLAYS):
+                # Keep the original click cap. Only an independently observed
+                # destination can release the blocked menu step.
+                expected='rules' if step=='open_rules' else 'table'
+                self.reread('牌桌菜单切换',lambda a,g:stage(g)==expected,reason)
+                return False
+            raise core.AbortRequested('红藤秘弈 · '+reason)
+        started=time.perf_counter()
+        sent=self.ui_click(code,'prompt_verified',x,y,delay,entry_check=entry_check)
+        if sent is not False:self.ui_history.record(step)
+        trace_ui('vine',step,'sent' if sent is not False else 'cancelled',
+                 elapsed_ms=(time.perf_counter()-started)*1000)
         return sent
 
     def continue_round(self,page,img):
@@ -663,7 +983,8 @@ class Vine:
             self.report('识别复核 · 回合画面已变化，取消旧点击并重新识别')
             return False
         if page=='begin':self.report('识别复核 · 回合开始，点击空白处继续')
-        self.click(640,646,.45,entry_check=lambda:same_round_prompt(original,gray(self.sample())))
+        self.ui_click('round_prompt','prompt_verified',640,646,.45,
+                      entry_check=lambda:same_round_prompt(original,gray(self.sample())))
         if page!='begin':return True
         # Only the same opening banner may be tapped twice. Never repeat
         # the shop, a play, a reward or a settlement to recover a missed tap.
@@ -683,12 +1004,14 @@ class Vine:
                 hits=0
                 continue
             page=stage(g)
-            if page and page!='begin':return True
+            if page and page!='begin':
+                self.ui_finish('page_changed')
+                return True
             hits=hits+1 if page=='begin' and banner(g) else 0
             if hits>=2:break
         else:return True
         self.report('识别复核 · 回合开始仍在原位，补点空白处一次')
-        self.click(640,646,.45,entry_check=unchanged)
+        self.ui_click('round_prompt','button_retry',640,646,.45,entry_check=unchanged)
         return True
 
     def approach(self):
@@ -700,24 +1023,30 @@ class Vine:
         while True:
             state,img=self.wait(position,f'未确认红藤秘弈牌桌标记或 {interaction_label()} 提示，请面向牌桌重试',
                                 45 if not walk.steps else 4)
+            if not walk.steps or state in ('entered','close'):self.ui_finish('page_changed')
             if state=='entered':return
             if state=='close':
                 self.report(f'已靠近红藤秘弈牌桌 · 按 {interaction_label()} 进入')
                 activate_entry(f'{interaction_label()} 红藤秘弈',True,lambda:marker(gray(self.sample()),self.v)=='close',
-                               lambda _:self.b.interact('F'),self.pause,self.report)
+                               lambda _:self.ui_gesture('enter_table','prompt_verified',lambda:self.b.interact('F')),
+                               self.pause,self.report,
+                               retry=lambda _:self.ui_gesture('enter_table','button_retry',lambda:self.b.interact('F')))
                 self.wait(lambda a,g:stage(g) in ('hero','start'),
                           '未进入角色或关卡页，请走近牌桌后重试',12)
+                self.ui_finish('page_changed')
                 return
             if not walk.advance(table_position(gray(img))):
+                self.ui_finish('unconfirmed')
                 raise core.BotError('未出现红藤秘弈交互提示，已停止前进')
+            self.ui_finish('no_response' if walk.stalled else 'marker_changed')
             self.report(f'正在走向牌桌 · 第 {walk.steps} 步')
-            self.b.interact('near')
+            self.ui_gesture('near','marker_visible',lambda:self.b.interact('near'))
             self.pause(.35)
 
     def same_difficulty(self,state):
         if state=='hero':
             require(stage(gray(self.sample()))=='hero','未确认红蔷薇入口')
-            self.click(1107,632,.5)
+            self.ui_click('hero','menu_verified',1107,632,.5)
         def here(a,g):
             current=selected_difficulty(g)
             if current is None or cleared(g) is None or locked(g,current):return
@@ -726,15 +1055,17 @@ class Vine:
             if self.difficulty is not None and locked(g,self.difficulty):return
             return who,current
         (who,current),_=self.wait(here,'未识别原角色和所选难度')
+        if state=='hero':self.ui_finish('tier_verified')
         if self.difficulty is None:
             # A mid-round start has no earlier level screen to restore.
             self.difficulty=current
             self.current_level=(who,current)
             self.report(f'沿用游戏当前选中关卡 · 角色 {who:02d} · 第 {current+1}/8 关')
         if current!=self.difficulty:
-            self.click(106,round(120+73.5*self.difficulty),.4)
+            self.ui_click('menu','tier_verified',106,round(120+73.5*self.difficulty),.4)
         self.wait(lambda a,g:here(a,g)==(who,self.difficulty),'未能恢复本局难度，未开局')
-        self.click(1118,660,.5)
+        if current!=self.difficulty:self.ui_finish('tier_verified')
+        self.ui_click('retry','tier_verified',*START_BUTTON,.5)
 
     def settlement(self,failed=False):
         opt=self.opt
@@ -749,7 +1080,7 @@ class Vine:
             point,_=self.wait(skip,'未确认跳过按钮，未领取')
             # New page's 跳过并退出 sits left of the old slot; keep the old
             # click for the old layout and use the located centre for the new.
-            self.click(*(point if point[0]<430 else (468,659)),.35)
+            self.ui_click('skip','reward_verified',*(point if point[0]<430 else (468,659)),.35)
             self.report('已选择跳过体力奖励')
             return
         cap=None if opt.until_empty else opt.budget or opt.rounds*opt.shares*5
@@ -764,18 +1095,22 @@ class Vine:
         reason='未核对到份数、费用、奖励和余额，未领取'
         current,img=self.wait(probe,reason)
         n,limit,money=current
-        if opt.auto_shares and money<5:return money
+        if opt.auto_shares and money<5:
+            UiOperation('vine','claim','balance_check',getattr(self.b,'last_background',None)).finish('budget_guard')
+            return money
         available=money if cap is None else min(money,cap-self.spent)
-        desired=min(limit,available//5) if opt.auto_shares else opt.shares
+        desired=min(limit,VinePlan.MAX_SHARES,available//5) if opt.auto_shares else opt.shares
         require(1<=desired<=limit and available>=desired*5,'份数上限或空闲行程不足，未领取')
         if n>desired:self.report(f'空闲行程可用 {available} 点 · 领取倍数从 {n} 调至 {desired}')
         more=n<desired
         for _ in range(abs(desired-n)):
             require(match(gray(img),'more' if more else 'less',.74),'未确认加减按钮，未领取')
             require(read(self.sample())==current,'账单变化，未调节份数')
-            self.click(753 if more else 530,350,.27,entry_check=lambda:read(self.sample())==current)
+            self.ui_click('multiplier','balance_check',753 if more else 530,350,.27,
+                          entry_check=lambda:read(self.sample())==current)
             current,img=self.wait(probe,reason)
             n+=1 if more else -1
+            self.ui_finish('verified' if current==(n,limit,money) else 'changed')
             require(current==(n,limit,money),'份数或余额未按预期变化，未领取')
         require(n==desired and (cap is None or self.spent+n*5<=cap),'超过本次领取上限')
         require(read(self.sample())==current,'账单变化，未领取')
@@ -792,74 +1127,109 @@ class Vine:
         with leisure_charge(getattr(self,'ledger',None),n*5,protect_receipt=True):
             self.b.payment_check=lambda frame:read(frame)==current
             try:
-                self.click(*claim_point,.4,entry_check=lambda:read(self.sample())==current)
+                self.ui_click('claim','payment_verified',*claim_point,.4,
+                              entry_check=lambda:read(self.sample())==current)
             finally:self.b.payment_check=None
-            self.wait(paid,'已点击领取，未确认到账。请手动核对，不会重复领取',12)
+            try:self.wait(paid,'已点击领取，未确认到账。请手动核对，不会重复领取',12)
+            except Exception:
+                self.ui_finish('unconfirmed')
+                raise
+            self.ui_finish('receipt_confirmed')
         self.spent+=5*n
         spend=str(self.spent) if cap is None else f'{self.spent}/{cap}'
         self.report(f'已核对到账 · 累计消耗 {spend} 点 · 剩余 {money-n*5} 点')
         return money-n*5
 
     def set_selection(self,cards,chosen,goal):
-        # Only ordinary card toggles can be retried. Identify all eight
+        # Only ordinary card toggles can be retried. Identify all visible
         # faces and lifted slots, independent of hover and scenery animation.
         n=len(cards)
         require(n in (8,10) and len(set(goal))==len(goal) and all(0<=i<n for i in goal),
-                '未核实八张手牌或目标牌位，未选牌')
-        xs=positions(n)
-        off=29 if n==10 else 36
+                '未核实手牌或目标牌位，未选牌')
         def selection(a,g):
             page=stage(g)
+            if page=='rules':raise ResumablePageChange('选牌期间出现牌型表，取消原点击')
             if page in OVERLAYS:raise ResumablePageChange('选牌期间打开道具详情，取消原点击')
             if page=='table' and read_hand(a,allow_selected=True,known=cards)==cards:
                 return lifted(g)
-        _,img=self.wait(lambda a,g:selection(a,g)==chosen,'手牌或选牌与计划不符，未操作',3)
+        def aligned(a,g):
+            check_spacing(g)
+            if selection(a,g)==chosen:return hand_layout(g,n)
+        layout,img=self.table_wait('选牌前手牌',aligned,'手牌或选牌与计划不符，未操作',3)
+        if layout.shifted:trace_ui('vine','hand_layout','calibrated')
         removals=[j for j in reversed(chosen) if j not in goal]
         additions=[j for j in goal if j not in chosen]
         for j in removals+additions:
             remove=j in chosen
             target=tuple(i for i in chosen if i!=j) if remove else tuple(sorted((*chosen,j)))
-            img=self._toggle_card(j,xs[j]+off,chosen,target,selection)
+            img=self._toggle_card(j,layout,chosen,target,selection)
             chosen=target
         return img
 
-    def _toggle_card(self,j,x,chosen,target,selection):
+    def _toggle_card(self,j,layout,chosen,target,selection):
         """Use one retry policy for fully read hands and lift-only recovery."""
         remove=j in chosen
         action='取消选择' if remove else '选中'
         last=None
+        def checked(a,g):
+            check_spacing(g)
+            seen=selection(a,g)
+            if seen is not None and not layout.matches(hand_layout(g,len(layout.xs))):
+                trace_ui('vine','hand_layout','changed')
+                raise core.AbortRequested('手牌布局变化，已停止选牌，未提交')
+            return seen
         def result(a,g):
             nonlocal last
-            last=seen=selection(a,g)
+            last=seen=checked(a,g)
             if seen==target:return 'done'
             if seen==chosen and time.monotonic()>=retry_at:return 'missed'
         def already_done(a):
-            return selection(a,gray(a))==target
+            return checked(a,gray(a))==target
         for attempt in range(3):
             if attempt:
                 # A slow release can land between the timeout and the retry.
-                status,img=self.wait(result,'补点前手牌或选择已变化，未继续',1.5)
+                status,img=self.table_wait('补点前选择',result,'补点前手牌或选择已变化，未继续',1.5)
                 if status=='done':break
                 self.report(f'选牌复核 · 第 {j+1} 张未{action}，手牌和选中位置未变，准备补点 {attempt}/2')
             self.b.card_retry=already_done if attempt else None
             def unchanged():
                 a=self.sample()
-                return selection(a,gray(a))==chosen
-            try:self.click(x,557 if remove else 588,.23,entry_check=unchanged)
-            finally:self.b.card_retry=None
+                return checked(a,gray(a))==chosen
+            self.b.vine_press_check=unchanged
+            try:
+                sent=self.ui_click('unselect' if remove else 'select',
+                                   'hand_retry' if attempt else 'hand_verified',
+                                   *layout.point(j,remove),.23,entry_check=unchanged)
+            finally:
+                self.b.card_retry=None
+                self.b.vine_press_check=None
             # A delayed success is valid throughout the wait. Only two
             # stable reads of the original state after the grace period
             # permit another toggle. Unknown and changed hands never do.
             retry_at=time.monotonic()+.75
             try:
-                status,img=self.wait(result,f'第 {j+1} 张{action}后未核对到原手牌或预期选择，未继续',4)
+                status,img=self.table_wait('选牌动画',result,f'第 {j+1} 张{action}后未核对到原手牌或预期选择，未继续',4)
+                self.ui_finish('selection_changed' if status=='done' else 'no_response')
+            except Exception:
+                self.ui_finish('interrupted')
+                raise
             finally:
                 logging.getLogger('oksp.vine').info(
                     '红藤选牌 slot=%d attempt=%d before=%s expected=%s observed=%s',
                     j+1,attempt+1,chosen,target,last)
             if status=='done':break
+            # A rejected pre-press check invalidates this gesture. The old
+            # hand reappearing does not mean a real click was missed.
+            if sent is False:
+                trace_ui('vine','hand_layout','cancelled')
+                _,img=self.reread('选牌状态',lambda a,g:checked(a,g)==target,
+                                  '选牌前画面变化，已取消原点击，未提交',table=True)
+                break
         else:
-            raise core.AbortRequested(f'第 {j+1} 张未能{action}，补点两次仍无响应，未提交')
+            # No more clicks after the original two supplements. A delayed
+            # lift can still complete the step without toggling it off again.
+            _,img=self.reread('选牌反馈',lambda a,g:checked(a,g)==target,
+                              f'第 {j+1} 张未能{action}，补点两次仍无响应，未提交',table=True)
         return img
 
     def select_stamp(self,name,cards,idx):
@@ -869,9 +1239,16 @@ class Vine:
             if chosen and len(chosen)<len(idx):return True
             if chosen and not match(g,'stamp_confirm'):return False
             return stamp_caption(self.v,a,g,name)
-        self.wait(selected,'未核实印章选择页和目标牌，未确认')
+        _,img=self.wait(selected,'未核实印章选择页和目标牌，未确认')
+        layout=hand_layout(np.roll(gray(img),32,axis=0),len(cards))
         for j in idx:
-            self.click(positions()[j]+36,557,.23)
+            def unchanged():
+                current=self.sample()
+                g=gray(current)
+                return (selected(current,g) and
+                        layout.matches(hand_layout(np.roll(g,32,axis=0),len(cards))))
+            x,y=layout.point(j,True)
+            self.click(x,y,.23,entry_check=unchanged)
             chosen=tuple(sorted((*chosen,j)))
             self.wait(selected,'印章目标未确认',2)
 
@@ -887,14 +1264,15 @@ class Vine:
         for i,point in enumerate(points):
             if not unchanged():return
             if i:self.report('道具详情仍打开，复核后补点牌桌空白处')
-            sent=self.click(*point,.35,entry_check=unchanged)
+            sent=self.menu_click(page,*point,.35,entry_check=unchanged)
             if sent is False:return
             found=self.poll(changed,1.5,2)
             if found and found[0]!=page:return
             if not found:break
             self.pause(.25)
         if self.poll(lambda a,g:stage(g)=='table',2,2):return
-        raise core.AbortRequested('未确认道具详情关闭，已暂停，未使用或出售道具')
+        self.reread('道具详情关闭',lambda a,g:stage(g)=='table',
+                    '未确认道具详情关闭，已暂停，未使用或出售道具')
 
     def recover_stamp(self,name,cards):
         """Only before confirmation. Never toggle a target or use a seal twice."""
@@ -960,8 +1338,87 @@ class Vine:
             self.marks.update(dict.fromkeys(targets,name))
         self.report('印章复核 · 已核实目标牌，按当前手牌继续')
 
+    def _shop_step(self,action):
+        """A transient interruption during a press or its receipt has unknown outcome."""
+        try:
+            return action()
+        except core.AbortRequested as exc:
+            self.ui_finish('interrupted')
+            if exc.final or not self.running or callable(getattr(self.b,'payment_check',None)):
+                raise
+        except ResumablePageChange:
+            self.ui_finish('interrupted')
+            if not self.running:raise
+        return False
+
+    def _shop_click(self,step,x,y,delay,check,*,retry=False):
+        reason='button_retry' if retry else 'shop_verified'
+        return self._shop_step(lambda:self.ui_click(step,reason,x,y,delay,entry_check=check) is not False)
+
+    def _shop_credit(self,name):
+        if name in SLOTS:self.owned.add(name)
+        if name not in SLOTS|SEALS:self.read_levels=True
+        if name.endswith('拉格'):
+            self.upgrades+=1
+            self.pending_levels.update(pattern for pattern,item in LAGERS.items() if item==name)
+
+    def _moon_feather(self,cards=()):
+        """A takeover may lack the role. Infer the deck only, never a route."""
+        hero=self.current_level[0] if self.current_level else None
+        if self._paired_ranks is None:return False
+        if any(c[1] not in 'YG' for c in cards):
+            self._paired_ranks=None
+            self._moon_openers.clear()
+            return False
+        if hero is not None:return hero==6
+        # A repeated observation of the same hand is not another witness.
+        self._paired_ranks.update(c[0] for c,n in Counter(cards).items() if n>1)
+        return len(self._paired_ranks)>=2
+
+    def _veto_suit_purchase(self,name):
+        if name not in role_policy(6).drop:return False
+        if self._moon_feather():return True
+        # Three different rounds can corroborate a single duplicated rank.
+        # This weaker signal can only veto an offer, never authorize one or
+        # narrow the simulation deck. Repeated reads count once per round.
+        if self.current_level or not self._paired_ranks or len(self._moon_openers)<3:return False
+        hands=self._moon_openers.values()
+        faces={c for hand in hands for c in hand}
+        return len(faces)>=2*max(map(len,hands)) and {c[1] for c in faces}=={'Y','G'}
+
     def shop(self,img):
-        if self.opt.shop:
+        interrupted=''
+        pending=None
+        def reroll(cash,price=None):
+            nonlocal img,interrupted,rerolls
+            original=gray(img)
+            def unchanged():
+                live=self.sample()
+                return (same_shop_next(original,gray(live)) and
+                        shop_funds(self.v,live)==cash and shop_refresh(self.v,live)
+                        and (price is None or refresh_price(self.v,live)==price))
+            def refreshed(a,g):
+                if stage(g)!='shop' or same_shop_tiles(original,g):return
+                now=shop_funds(self.v,a)
+                if now is not None and 0<=now<cash and (price is None or now==cash-price):
+                    return (now,)
+            try:
+                result=self._shop_click('shop_refresh',499,645,.8,unchanged) and self._shop_step(
+                    lambda:self.wait(refreshed,'更换商品未确认，继续当前商店',5))
+            except FrameTimeout:
+                self.ui_finish('timeout')
+                self.report('桌边服务 · 更换商品未确认，不再刷新或购买')
+                return False
+            if not result:
+                interrupted='更换商品'
+                return False
+            (after,),img=result
+            self.ui_finish('offer_changed')
+            rerolls+=1
+            self.report(f'桌边服务 · 已更换商品 · 秘密线索 {cash} → {after}')
+            return True
+        if self.opt.shop and not self.shop_entered:
+            self.shop_entered=True
             purchased=set()
             rerolls=0
             hero=self.current_level[0] if self.current_level else None
@@ -981,16 +1438,22 @@ class Vine:
                     seen_offers=[o[0] for o in store_offers(self.v,img)]
                     count=''.join(t for t,_,_ in self.v.words(img,118,116,390,194,.78,3)).replace(' ','')
                     self.report(f'桌边服务 · 候选 {seen_offers} · 知情者计数 {count!r}')
+                except core.AbortRequested:raise
                 except Exception:
                     pass
                 # While the last informant slot is free and a core informant is
                 # missing, spend clues on rerolls before cheap lagers drain the
                 # refresh budget. The cap is read live because 05 can show 4/4
                 # or 4/5 depending on the room effect.
-                core_items=('孤行之冠',) if growth else (policy.core if policy else ())
-                missing=[c for c in core_items if c not in self.owned]
                 m=re.search(r'知情者(\d+)[/／](\d+)',count)
                 cap=int(m.group(2)) if m else None
+                if self.opt.strategy=='highscore':
+                    reroll_min,max_rerolls,reroll_through=highscore_reroll_params(
+                        hero,getattr(self,'round',0),self.owned,cap)
+                    core_items=highscore_core_items(self.owned,order,cap)
+                else:
+                    core_items=('孤行之冠',) if growth else (policy.core if policy else ())
+                missing=[c for c in core_items if c not in self.owned]
                 cash=None
                 if missing and cap and cap-1<=len(self.owned)<cap and not growth:
                     cash=shop_funds(self.v,img)
@@ -999,30 +1462,30 @@ class Vine:
                         and rerolls<max_rerolls and not any(c in seen_offers for c in missing)
                         and shop_refresh(self.v,img)):
                     self.report(f'桌边服务 · 找核心刷新商品 · 秘密线索 {cash}')
-                    self.click(499,645,.8)
-                    def core_refreshed(a,g):
-                        if stage(g)!='shop':return
-                        now=shop_funds(self.v,a)
-                        if now is not None and now!=cash:return now
-                    try:
-                        after,img=self.wait(core_refreshed,'更换商品未确认，继续当前商店',5)
-                        rerolls+=1
-                        self.report(f'桌边服务 · 已更换商品 · 秘密线索 {cash} → {after}')
-                        continue
-                    except FrameTimeout:
-                        self.report('桌边服务 · 更换商品未确认，按当前商品继续')
+                    if not reroll(cash):break
+                    continue
+                stopped=False
                 for _ in range(4):
                     offer=shop_pick(self.v,img,purchased|self.owned,order)
                     if not offer:break
                     name,x,y,cash=offer[:4]
+                    if self._veto_suit_purchase(name):
+                        # A veto cannot open another purchase or paid reroll.
+                        self.report(f'桌边服务 · 月牙与羽毛牌组，跳过{name}，本次不再消费')
+                        stopped=True
+                        break
                     cost=offer[4] if len(offer)>4 else COST[name]
                     current=self.sample()
                     if stage(gray(current))!='shop' or offer!=shop_pick(self.v,current,purchased|self.owned,order):
                         self.report('桌边服务 · 商品或余额变化，跳过本轮剩余购买')
+                        stopped=True
                         break
                     expected=cash-cost
                     self.report(f'桌边服务 · 购买{name} · 秘密线索 {cash} → {expected}')
-                    self.click(x,y,.65)
+                    def same_offer():
+                        live=self.sample()
+                        return (same_shop_next(gray(current),gray(live)) and
+                                offer==shop_pick(self.v,live,purchased|self.owned,order))
                     observed=None
                     def updated(a,g):
                         nonlocal observed
@@ -1031,70 +1494,109 @@ class Vine:
                         if observed==expected:return 'balance'
                         if shop_slot_empty(self.v,a,x,y):return 'empty'
                     try:
-                        result,img=self.wait(updated,'未核实桌边商品或余额',8)
+                        verified=self._shop_click('shop_purchase',x,y,.65,same_offer) and self._shop_step(
+                            lambda:self.wait(updated,'未核实桌边商品或余额',8))
                     except FrameTimeout:
+                        self.ui_finish('timeout')
                         amount='未读到' if observed is None else str(observed)
                         self.report(f'桌边服务 · {name}未确认，余额{amount}，不补点，跳过本轮剩余购买')
+                        stopped=True
                         break
+                    if not verified:
+                        interrupted='购买商品'
+                        pending=name,x,y,expected
+                        stopped=True
+                        break
+                    result,img=verified
+                    self.ui_finish('purchase_verified' if result=='balance' else 'offer_changed')
                     purchased.add(name)
-                    if name in SLOTS:self.owned.add(name)
-                    if name not in SLOTS|SEALS:self.read_levels=True
-                    if name.endswith('拉格'):self.upgrades+=1
+                    self._shop_credit(name)
                     if result=='empty':
                         self.report(f'桌边服务 · {name}所在商品位已空，余额未核实，跳过本轮剩余购买')
+                        stopped=True
                         break
                     self.report(f'桌边服务 · 已核实{name}扣款，剩余 {expected} 条秘密线索')
-                # Early shops with a large unspent clue balance can search for
-                # an actually useful informant instead of buying irrelevant lagers.
-                if rerolls>=max_rerolls or (not growth and getattr(self,'round',0)>reroll_through):break
+                if stopped or rerolls>=max_rerolls:break
+                # An established flush route can end up carrying 40–50 clues
+                # past the last shop with no matching upgrade. Keep the same
+                # reroll cap, and require a verified cost for every late refresh.
+                late=not growth and self.round>reroll_through
+                if late and not (self.opt.strategy=='flush' and 9<=self.round<=13
+                                 and self.played['同族']>=5):break
                 if not shop_refresh(self.v,img):break
                 cash=shop_funds(self.v,img)
                 threshold=reroll_min
                 if growth and cap and 2<=len(self.owned)<cap and '孤行之冠' not in self.owned:
                     threshold=12
                 if cash is None or cash<threshold:break
+                price=refresh_price(self.v,img) if late else None
+                if late and price is None:break
                 self.report(f'桌边服务 · 更换商品 · 秘密线索 {cash}')
-                self.click(499,645,.8)
-                def refreshed(a,g):
-                    if stage(g)!='shop':return
-                    now=shop_funds(self.v,a)
-                    if now is not None and now!=cash:return now
-                try:
-                    after,img=self.wait(refreshed,'更换商品未确认，继续当前商店',5)
-                except FrameTimeout:
-                    self.report('桌边服务 · 更换商品未确认，按当前商品继续')
-                    break
-                rerolls+=1
+                if not reroll(cash,price):break
                 purchased=set()
-                self.report(f'桌边服务 · 已更换商品 · 秘密线索 {cash} → {after}')
         # Only the recognized shop has a Next button. If the game has moved
         # on, give control back to the round loop without another click.
+        following=('begin','table','interlude','loss','lost_options','victory','win','final_choice')
         def destination(a,g):
             page=stage(g)
-            return page if page in ('shop','begin','table') else None
-        page,source=self.wait(destination,'未确认桌边下一回合按钮或新牌局，未点击',8)
+            return page if page=='shop' or page in following else None
+        reason='未确认桌边下一回合按钮或新牌局，未点击'
+        if interrupted:
+            # A false return and a transient exception are equally ambiguous.
+            # Read the receipt twice if still in the shop. Even a successful
+            # receipt does not restore spending authority for this visit.
+            self.report(f'桌边服务 · {interrupted}被打断，本次不再刷新或购买')
+            def receipt(a,g):
+                page=destination(a,g)
+                if not page:return
+                if page=='shop' and pending:
+                    _,px,py,remaining=pending
+                    if shop_funds(self.v,a)==remaining:return page,'balance'
+                    if shop_slot_empty(self.v,a,px,py):return page,'empty'
+                return page,None
+            (page,bought),source=self.reread('桌边'+interrupted,receipt,reason)
+            if bought:
+                name=pending[0]
+                self._shop_credit(name)
+                self.report(f'桌边服务 · 已核实{name}购买结果')
+        else:
+            try:page,source=self.wait(destination,reason,8)
+            except FrameTimeout:
+                if not self.running:raise
+                page,source=self.reread('桌边过场',destination,reason)
         if page!='shop':return
         original=gray(source)
         def unchanged():
             return same_shop_next(original,gray(self.sample()))
+        def advanced(a,g):
+            state=stage(g)
+            return state if state in following else None
         # Once we reach Next, never rerun purchases to recover a missed gesture.
         for attempt in range(2):
             if attempt:self.report('桌边服务 · 商品与余额未变，补点下一回合一次')
-            sent=self.click(802,646,.5,entry_check=unchanged)
-            def advanced(a,g):
-                return stage(g) in ('begin','table','interlude','loss','victory')
+            sent=self._shop_click('shop_next',802,646,.5,unchanged,retry=bool(attempt))
+            if not sent and self.running:
+                def after_pause(a,g):
+                    return advanced(a,g) or ('shop' if not attempt and same_shop_next(original,g) else None)
+                page,_=self.reread('桌边下一回合',after_pause,reason)
+                if page!='shop':return
+                continue
             if self.poll(advanced,1.25,2):
+                self.ui_finish('round_changed')
                 self.report('桌边服务 · 已进入下一回合')
                 return
             if attempt or sent is False or not unchanged():break
             self.pause(.18)
             if not unchanged():break
         if self.poll(advanced,5,2):
+            self.ui_finish('round_changed')
             self.report('桌边服务 · 已进入下一回合')
             return
-        raise core.AbortRequested('未确认进入下一回合，已暂停，未重复购买或更换商品')
+        self.ui_finish('timeout')
+        self.reread('桌边下一回合',advanced,'未确认进入下一回合，已暂停，未重复购买或更换商品')
 
     def clear_selection(self,img):
+        check_spacing(gray(img))
         cards=read_hand(img,allow_selected=True)
         picked=lifted(gray(img))
         require(picked,'未确认选牌，未操作')
@@ -1106,9 +1608,10 @@ class Vine:
         require(original,'未确认选牌，未操作')
         g=gray(img); n=hand_size(g)
         require(n in (8,10),'未确认选牌，未操作')
-        xs=positions(n); off=29 if n==10 else 36
+        layout=hand_layout(g,n)
         def selection(a,g):
             page=stage(g)
+            if page=='rules':raise ResumablePageChange('取消选牌期间出现牌型表，取消原点击')
             if page in OVERLAYS:
                 raise ResumablePageChange('取消选牌期间打开道具详情，取消原点击')
             if page=='table' and hand_size(g)==n:
@@ -1132,12 +1635,13 @@ class Vine:
                 # live state instead of marking an unclicked card as removed.
                 chosen=seen
                 continue
-            self._toggle_card(j,xs[j]+off,chosen,target,selection)
+            require(layout.matches(hand_layout(gray(live),n)),'手牌布局变化，未取消选择')
+            self._toggle_card(j,layout,chosen,target,selection)
             chosen=target
         require(not chosen,'取消选择状态反复变化，未继续')
         def hand_back(a,g):
             return stage(g)=='table' and not lifted(g) and read_hand(a)
-        _,img=self.wait(hand_back,'取消选择后未重新读齐手牌',5)
+        _,img=self.table_wait('取消选择后手牌',hand_back,'取消选择后未重新读齐手牌',5)
         return img
 
     def confirm_growth(self,current,plays):
@@ -1147,9 +1651,119 @@ class Vine:
             self.unscored+=4
             self.pending_growth=None
 
+    def close_rules(self,panel):
+        # Levels only rise within a deal. Keep verified rows through partial
+        # OCR or a fading, pre-upgrade frame. Never synthesize an upgrade.
+        def merge(frame):
+            rows=levels(self.v,frame)
+            for pattern,value in rows.items():
+                previous=self.levels.get(pattern,BASE.get(pattern))
+                if isinstance(previous,tuple) and isinstance(value,tuple):
+                    if any(v<p for v,p in zip(value,previous)):continue
+                    if value!=previous:self.pending_levels.discard(pattern)
+                self.levels[pattern]=value
+            return len(rows)
+
+        count=merge(panel)
+        fresh=self.sample()
+        visible=stage(gray(fresh))=='rules'
+        # A purchased lager must have its own, newer row. A full but stale
+        # sheet can report nine base pairs while the animation is settling.
+        if visible and self.read_levels and (count<len(BASE) or self.pending_levels):
+            merge(fresh)
+            if self.pending_levels and self.running:
+                def upgraded(frame,g):
+                    page=stage(g)
+                    if page=='rules':
+                        merge(frame)
+                        if not self.pending_levels:return 'rules'
+                    elif page in ROUND_STAGES:return page
+                # Never open a second sheet to recover a missing OCR row.
+                # If the player closed it, keep the verified lower bounds.
+                result=self.poll(upgraded,1.5,2)
+                # Only a confirmed, named lager warrants two extra reads.
+                # OCR can remain incomplete even after the purchase succeeded.
+                # Keep the previous verified lower bound instead of trapping
+                # a run on this sheet or buying the upgrade again.
+                for delay in (3,5):
+                    if result or not self.pending_levels:break
+                    if not self.running or self.opt.advice or callable(getattr(self.b,'payment_check',None)):
+                        raise core.AbortRequested('未核实购买后的牌型升级')
+                    self.report(f'牌型升级待确认 · {delay} 秒后重读当前牌型表')
+                    with self.backoff.waiting():self.pause(delay)
+                    self.b.deadline+=delay
+                    result=self.poll(upgraded,1.5,2)
+                if result:visible=result[0]=='rules'
+        if self.pending_levels:
+            names='、'.join(sorted(self.pending_levels))
+            self.report(f'未核实{names}升级 · 沿用已确认数值，不重复购买或打开牌型表')
+        self.read_levels=False
+        self.pending_levels.clear()
+        def unchanged():
+            return stage(gray(self.sample()))=='rules'
+        if not visible or not unchanged():return
+        self.report('已识别牌型表 · 点击空白处返回牌桌')
+        self.menu_click('close_rules',639,647,.32,entry_check=unchanged)
+
+    def _check_missing_pick(self,cards,move,rules,nums,layout):
+        """Repair at most one omitted card, never a different hand or pattern."""
+        target=move.picks
+        reason='画面未稳定'
+        def probe(a,g):
+            nonlocal reason
+            page=stage(g)
+            if page!='table':
+                if page in ROUND_STAGES:return ('page',page)
+                reason='未核实牌桌'
+                return
+            check_spacing(g)
+            if (not layout.matches(hand_layout(g,len(cards))) or not match(g,'play',.73)
+                    or read_hand(a,allow_selected=True,known=cards)!=cards):
+                reason='手牌变化或未读齐'
+                return
+            if counters(self.v,a)!=nums:
+                reason='回合、分数或次数变化'
+                return
+            shown=preview(self.v,a)
+            if shown:return ('selection',lifted(g),shown)
+            reason='未识别预览'
+
+        for repaired in (False,True):
+            found=self.poll(probe,2,2)
+            if not found:break
+            state,img=found
+            if state[0]=='page':raise ResumablePageChange('牌桌已切换，取消之前的操作')
+            _,picked,shown=state
+            if shown==move.name and picked==target:
+                if repaired:self.report(f'红藤 · 已补选一次并核实牌型预览为「{shown}」')
+                return
+            if repaired:
+                self.report(f'红藤 · 已补选一次，当前「{shown}」仍与目标「{move.name}」不符，未出牌')
+                raise core.BotError('纠偏后牌型预览仍与目标不符，未出牌')
+            if shown==move.name:reason='预览已对，选牌位置不符'
+            elif not picked:reason='选牌为空'
+            elif not set(picked)<set(target):reason='多选或预览与目标不符'
+            elif len(target)-len(picked)!=1:reason='缺少的牌不是恰好一张'
+            elif best([cards[i] for i in picked],rules).name!=shown:reason='预览与已选牌型矛盾'
+            else:
+                missing=next(i for i in target if i not in picked)
+                self.report(f'红藤 · 已确认少选第 {missing+1} 张，核对原手牌后补选')
+                self.set_selection(cards,picked,target)
+                continue
+            break
+        self.report(f'红藤 · 牌型预览复核失败，{reason}，未出牌')
+        raise core.BotError('牌型预览未确认，未出牌')
+
     def play(self,img):
+        check_spacing(gray(img))
         cards=read_hand(img,allow_selected=self.opt.advice)
-        require(cards,'未读到完整的 8 张手牌')
+        if not cards and self.running and not self.opt.advice:
+            def complete(a,g):
+                if stage(g)!='table':return
+                check_spacing(g)
+                return read_hand(a)
+            cards,img=self.reread('手牌识别',complete,'未读到完整手牌',table=True)
+        require(cards,'未读到完整手牌')
         g=gray(img)
         nums=counters(self.v,img)
         if not nums and not self.opt.advice:
@@ -1159,12 +1773,25 @@ class Vine:
                 page=stage(g)
                 if page and page!='table':return 'transition'
                 if page=='table' and read_hand(a):return counters(self.v,a)
-            nums,img=self.wait(actionable,'未能核对回合、弃牌次数或双方分数',8)
+            nums,img=self.table_wait('回合计数',actionable,'未能核对回合、弃牌次数或双方分数',8)
             if nums=='transition':return
             cards=read_hand(img)
             g=gray(img)
         require(nums,'未能核对回合、弃牌次数或双方分数')
+        if self.last_play and not self.opt.advice:
+            # Re-read the changed counter and deal twice. A single lucky OCR
+            # frame must not release the guard on an already submitted hand.
+            visible=self.hand_advanced(nums,cards)
+            proof=self.wait_submitted(visible)
+            if not visible or proof!=(nums,cards):return
+            self.confirm_draw(nums,cards)
+            self.last_play=None
         current,ours,target,discards,plays,total=nums
+        progress=(current,plays,discards)
+        if self.ui_progress is None or current>self.ui_progress[0] or (
+                current==self.ui_progress[0] and (plays<self.ui_progress[1] or discards<self.ui_progress[2])):
+            self.ui_history.reset()
+            self.ui_progress=progress
         self.confirm_growth(current,plays)
         if plays<=0 or ours>=target:
             # The last play/target can leave the table visible while scores
@@ -1172,25 +1799,42 @@ class Vine:
             # again; let the run loop handle the next page.
             reason=('出牌次数已用尽，未确认回合结算' if plays<=0
                     else '已达成回合目标，未确认回合结算')
-            self.wait(lambda a,g:stage(g) if stage(g) not in ('table','','rules') else None,
-                      reason,12)
+            self.table_wait('回合结算动画',lambda a,g:stage(g) if stage(g) not in ('table','','rules') else None,
+                            reason,12)
             return
         if current!=self.round:
             self.skipped_seals.clear()
             self.seen.clear()
+            self.used_cards.clear()
+            self.pending_draw=None
             self.round=current
             self.last_play=None
         if self.read_levels:
-            require(not self.opt.advice and match(g,'rules_icon',.75),'未确认牌型按钮')
-            check=self.sample()
-            require(stage(gray(check))=='table' and read_hand(check)==cards,'读取牌型前画面变化，未点击')
-            self.click(96,38,.32)
-            _,panel=self.wait(lambda a,g:stage(g)=='rules','未确认牌型表，已停止')
-            self.levels=levels(self.v,panel)
-            require(stage(gray(self.sample()))=='rules','牌型表已关闭，未点击')
-            self.read_levels=False
-            self.click(639,647,.32)
-            return
+            require(not self.opt.advice,'未确认牌型按钮')
+            def same_table(a,g):
+                if stage(g)!='table':return False
+                check_spacing(g)
+                return bool(match(g,'rules_icon',.75) and read_hand(a)==cards and not lifted(g))
+            def unchanged():
+                check=self.sample()
+                return same_table(check,gray(check))
+            if not match(g,'rules_icon',.75) or not unchanged():
+                self.reread('牌型按钮',same_table,'读取牌型前画面变化，未点击',table=True)
+            self.menu_click('open_rules',96,38,.32,entry_check=unchanged)
+            def opened(a,g):return stage(g)=='rules'
+            try:_,panel=self.wait(opened,'未确认牌型表，已停止')
+            except FrameTimeout:
+                if not self.running:raise
+                def page(a,g):
+                    if opened(a,g):return 'rules'
+                    if same_table(a,g):return 'table'
+                view,panel=self.reread('牌型表',page,'未确认牌型表，已停止',table=True)
+                if view=='table':
+                    self.menu_click('open_rules',96,38,.32,entry_check=unchanged)
+                    _,panel=self.table_wait('牌型表',opened,'未确认牌型表，已停止')
+            self.ui_finish('page_changed')
+            self.close_rules(panel)
+            return 'rules'
         # Re-read the frontmost HUD after OCR. Never click into a changed hand.
         hero=self.current_level[0] if self.current_level else None
         order=informants(g)
@@ -1213,7 +1857,8 @@ class Vine:
                     elif len(effects)<8:effects.append(key)
         rules=Rules(self.levels,tuple(effects),discards,self.marks,
                     rhythm_runs=self.rhythm_runs,upgrades=self.upgrades,
-                    last_play=plays==1,unscored=self.unscored)
+                    last_play=plays==1,unscored=self.unscored,
+                    moon_feather=self._moon_feather(cards))
         seals=stamps(g)
         available=seals.keys()-self.skipped_seals
         self.seen.update(cards)
@@ -1221,9 +1866,22 @@ class Vine:
         # 劳伦 starts without face cards. Don't fabricate sightings or
         # exclude faces after the game has actually dealt one.
         unavailable=self.seen
-        if hero==3 and self.seen.isdisjoint(FACE_CARDS):
+        if rules.moon_feather:
+            # A stamp can change a face in hand, but does not draw a card.
+            # Mid-round takeover never invents an unseen earlier discard.
+            unavailable=self.used_cards+Counter(cards)
+        elif hero==3 and self.seen.isdisjoint(FACE_CARDS):
             unavailable=self.seen | FACE_CARDS
+        next_report=time.monotonic()+30
+        def progress(done,count):
+            nonlocal next_report
+            self.pause(0)
+            now=time.monotonic()
+            if done<count and now>=next_report:
+                self.report(f'高分稳过 · 正在模拟补牌 {done}/{count}，完成后再选牌')
+                next_report=now+30
         key,move=plan(cards,rules,target-ours,plays,discards,available,
+                      round_target=target,progress=progress,
                       strategy=self.opt.strategy,seen=unavailable,
                       save_clues=bool(policy and policy.save_clues))
         label={'rose':'生息转红','moon':'趋光转黄','quill':'赋权'}.get(key,move.name)
@@ -1231,35 +1889,36 @@ class Vine:
                     (f' · 预计 {move.score:,}' if move.score else '')+
                     (f' · {move.reason}' if move.reason else ''))
         if self.opt.advice:return
-        if self.last_play==(nums,cards):
-            def advanced(a,g):
-                page=stage(g)
-                if page and page!='table':return page
-                hand=read_hand(a) if page=='table' else ()
-                if hand and hand!=cards:return hand
-            self.wait(advanced,'提交后未核实新手牌，不重复出牌',0)
-            return
         def same(a,g):
             # New-version informant icons are unstable and are not used as
             # the source of truth once the run has recorded purchases by name.
+            check_spacing(g)
             return read_hand(a)==cards and stamps(g)==seals
-        self.wait(same,'手牌或知情者变化，已暂停',2)
+        self.table_wait('手牌和知情者',same,'手牌或知情者变化，已暂停',2)
         if key:
             self.report(f'印章复核 · 第 {current} 回合，准备使用{label}，目标 {move.text(cards)}')
             self.stamp(key,seals[key],move,cards)
             return
         chosen=self.set_selection(cards,(),move.picks)
+        layout=hand_layout(gray(chosen),len(cards))
         discard=move.name=='弃牌'
         action='discard' if discard else 'play'
         if discard:require(discards>0,'无弃牌次数')
         def ready_to_submit(a,g):
-            return (stage(g)=='table' and lifted(g)==move.picks and match(g,action,.73)
+            check_spacing(g)
+            return (stage(g)=='table' and layout.matches(hand_layout(g,len(cards)))
+                    and lifted(g)==move.picks and match(g,action,.73)
                     and read_hand(a,allow_selected=True,known=cards)==cards)
-        if not discard and preview(self.v,chosen)!=move.name:
-            self.wait(lambda a,g:ready_to_submit(a,g) and preview(self.v,a)==move.name,
-                      '游戏预览与计算牌型不一致，未出牌',0)
-        self.wait(ready_to_submit,'手牌、选中状态或按钮已变化，未提交',2)
+        if not discard:
+            shown=preview(self.v,chosen)
+            if shown and shown!=move.name:
+                self._check_missing_pick(cards,move,rules,nums,layout)
+            elif not shown:
+                self.table_wait('牌型预览',lambda a,g:ready_to_submit(a,g) and preview(self.v,a)==move.name,
+                                '游戏预览与计算牌型不一致，未出牌',0)
+        self.table_wait('出牌前选择',ready_to_submit,'手牌、选中状态或按钮已变化，未提交',2)
         self.last_play=nums,cards
+        self.pending_draw=discard,move.picks
         def still_ready():
             # A single transition/OCR frame must not abort an otherwise
             # verified play. Re-check briefly; only a page/selection that
@@ -1268,11 +1927,13 @@ class Vine:
             while True:
                 a=self.sample(); g=gray(a)
                 page=stage(g)
+                if page=='table':check_spacing(g)
                 picked=lifted(g)
                 hand=read_hand(a,allow_selected=True,known=cards)
                 button=match(g,action,.73)
                 shown=None if discard else preview(self.v,a)
-                if (page=='table' and picked==move.picks and button
+                if (page=='table' and layout.matches(hand_layout(g,len(cards)))
+                        and picked==move.picks and button
                         and hand==cards and (discard or shown==move.name)):
                     return True
                 if time.monotonic()>=deadline:
@@ -1280,11 +1941,32 @@ class Vine:
                                      current,page,picked,move.picks,button,hand,shown,move.name)
                     return False
                 self.pause(.08)
-        if self.click(*SUBMIT_POINTS[action],delay=1.25 if discard else 1.0,entry_check=still_ready) is False:
-            raise core.AbortRequested('未确认原手牌或出牌状态，已暂停，未重复提交')
+        def press_ready():
+            # OCR and waiting belong to still_ready. After moving the pointer,
+            # recheck only the layout, faces, lifts and button in a fresh frame.
+            a=self.sample()
+            return ready_to_submit(a,gray(a))
+        self.b.vine_press_check=press_ready
+        try:
+            sent=self.ui_click(action,'selection_verified',*SUBMIT_POINTS[action],
+                               delay=1.25 if discard else 1.0,entry_check=still_ready)
+        finally:self.b.vine_press_check=None
+        if sent is False:
+            trace_ui('vine',action,'cancelled')
+            if not self.running:
+                raise core.AbortRequested('未确认原手牌或出牌状态，已暂停，未重复提交')
+            if self.last_play is None:
+                # There can be no new deal after a verified pre-press refusal.
+                # Let the task wait and reacquire the table, including selection.
+                raise core.BotError('提交前画面变化，尚未按下，重新核对本局手牌')
+            self.wait_submitted()
+            return
         if 'orphan' in effects and move.name=='散证' and len(move.picks)==5:
             self.pending_growth=(current,plays)
-        if not discard:self.played[move.name]+=1
+        if not discard:
+            self.played[move.name]+=1
+            if self._paired_ranks is not None and not self.current_level:
+                self._moon_openers.setdefault(current,tuple(cards))
         # Only a submitted run counts. The bonus persists across rounds of this game.
         if 'rhythm' in effects and move.name in ('连环','族中秘闻'):
             self.rhythm_runs+=1
@@ -1301,11 +1983,13 @@ class Vine:
                 if retry_page(g):return 'receipt'
                 return skip_dialog(self.v.words(a,320,188,966,554,.81,2))
             state,_=self.wait(after_skip,'已点跳过，未确认跳过结果，未消耗体力',9)
+            self.ui_finish('prompt_verified' if isinstance(state,tuple) else 'skip_verified')
             if isinstance(state,tuple):
                 current=self.sample()
                 require(after_skip(current,gray(current))==state,'跳过确认界面已变化，未继续')
-                self.click(*state[1:],.4)
+                self.ui_click('skip','prompt_verified',*state[1:],.4)
                 state,_=self.wait(after_skip,'跳过后未找到重试入口，未自动继续',9)
+                self.ui_finish('same_page' if isinstance(state,tuple) else 'skip_verified')
             if state!='receipt':
                 if advance:
                     require(state in ('start','hero'),'未返回关卡选择，不能逐关挑战')
@@ -1319,20 +2003,51 @@ class Vine:
         g=gray(self.sample())
         require(retry_page(g),'结算页已变化，未重试')
         if advance:
-            self.click(467,659,.55)
+            self.ui_click('result','settlement_verified',467,659,.55)
             screen,_=self.wait(lambda a,g:stage(g) if stage(g) in ('hero','start') else None,
                                '未返回角色或关卡选择页',15)
+            self.ui_finish('menu_verified')
             return start_next(self,screen,stage,selected_difficulty)
         if again:
             self.report('重新挑战 · 沿用本局难度')
-            self.click(810,659,.5)
-        else:self.click(467,659,.35)
+            self.ui_click('retry','settlement_verified',810,659,.5)
+        else:
+            self.ui_click('result','settlement_verified',467,659,.35)
+            # No further capture when the task ends. Delivery is not proof of exit.
+            self.ui_finish('unconfirmed')
 
     def defeat_options(self,state):
-        if state=='loss':
-            self.wait(lambda a,g:stage(g)=='loss','失败结算已改变，未点击')
-            self.click(640,666,.45)
-        self.wait(lambda a,g:stage(g)=='lost_options','未确认失败结算页，未继续',8)
+        reason='未确认失败结算页，未继续'
+        def options(a,g):return stage(g)=='lost_options'
+        if state!='loss':
+            self.wait(options,reason,8)
+            return
+        # The statistics prompt and the paid choices share a title. Never use
+        # that alone to click through the bottom row of the reward screen.
+        def prompt(g):
+            return stage(g)=='loss' and not any(match(g,k) for k in (
+                'success','loss_again','loss_reward','chest','claim','skip',
+                'retry','leave','received','fee','more','less'))
+        def same_deal():
+            return self.deal_stage=='result' and self.completed_result is None and not self.opt.advice
+        self.wait(lambda a,g:prompt(g),'失败结算已改变，未点击')
+        self.ui_click('result','summary_verified',640,666,.45,
+                      entry_check=lambda:prompt(gray(self.sample())))
+        first=self.ui_pending
+        try:
+            self.wait(options,reason,8)
+        except FrameTimeout:
+            found=self.poll(lambda a,g:'lost_options' if options(a,g) else 'prompt' if prompt(g) else None,2,2)
+            if found and found[0]=='lost_options':return
+            def unchanged():return same_deal() and prompt(gray(self.sample()))
+            if not found or not unchanged():
+                self.report('失败结算 · 未核实同一失败提示，未补点')
+                raise
+            if first:self.ui_retry=(first.step,first.op_id)
+            self.report('失败结算 · 仍在竞秘失败提示，补点空白一次')
+            self.ui_click('result','button_retry',640,666,.45,entry_check=unchanged)
+            self.wait(options,reason,8)
+        self.ui_finish('reward_verified')
 
     def retry_defeat(self,paid):
         g=gray(self.sample())
@@ -1346,7 +2061,7 @@ class Vine:
             require(stage(g)=='lost_options','失败结算页已变化，未重试')
             x=649
         self.report('失败后重试原关卡 · '+('已领取奖励' if paid else '跳过体力奖励'))
-        self.click(x,660,.65)
+        self.ui_click('retry','receipt_confirmed' if paid else 'settlement_verified',x,660,.65)
 
     def budget_stop(self,money):
         if not self.opt.until_empty and self.spent>=self.opt.budget:return '已用完体力预算'
@@ -1385,40 +2100,84 @@ class Vine:
             return '没有后续已解锁角色'
 
     def run(self):
+        if self.completed_result is not None:return self.completed_result
+        self.running=True
+        try:
+            result=self._run()
+            # A normal return at settlement is terminal for this request.
+            # If settlement raised, keep the unresolved-result guard intact.
+            if self.deal_stage=='result':self.completed_result=result
+            return result
+        finally:
+            self.running=False
+            self.ui_finish('interrupted')
+
+    def clear_deal(self):
+        self.owned.clear()
+        self._paired_ranks=set()
+        self._moon_openers.clear()
+        self.unscored=0
+        self.pending_growth=None
+        self.levels.clear()
+        self.pending_levels.clear()
+        self.marks={}
+        self.round=0
+        self.last_play=None
+        self.used_cards.clear()
+        self.pending_draw=None
+        self.read_levels=False
+        self.shop_entered=False
+
+    def _run(self):
         limit=self.opt.max_starts
         ledger=getattr(self,'ledger',None)
+        if self.deal_stage=='result':
+            raise core.AbortRequested('上局结算中断，请核对结果，未重新开局或重复领取')
+        opening=self.deal_stage=='opening'
+        resuming=bool(not opening and self.started>self.done and
+                      (self.deal_stage=='playing' or self.shop_entered
+                       or getattr(self,'resume_keep',False) and self.round))
         if ledger is not None:
-            self.started=ledger.rounds
-            self.spent=ledger.spent('leisure')
+            if ledger.completed(VINE_LOSS_STEP) is True:
+                raise core.AbortRequested(VINE_LOSS_REVIEW)
+            if ledger.rounds>self.started:resuming=False
+            self.started=max(self.started,ledger.rounds)
+            self.spent=max(self.spent,ledger.spent('leisure'))
+        # A standalone task can also resume on the previous game's receipt.
+        # Guard before resume_result, role selection or any other new start.
+        if not resuming:
             if limit is not None and self.started>=limit:return self.summary('已达到开局次数')
             if self.opt.budget and self.spent>=self.opt.budget:return self.summary('已用完体力预算')
         # Balance mode renews the time and operation limits only on a new round.
         steps=(limit or 1)*230
         self.b.deadline=time.monotonic()+(limit or 1)*1200
-        self.owned=set()
-        self.unscored=0
-        self.pending_growth=None
-        self.levels={}
-        self.marks={}
-        self.read_levels=False
-        self.round=0
-        self.last_play=None
         last=''
-        entry=True
-        playing=False
+        entry=not (resuming or opening)
+        playing=resuming
+        observed_game=None
+        self.resume_keep=False
+        if resuming:self.report(f'红藤 · 正在复核第 {self.started} 局，不重复开局或计次')
         settling_final=False
-        nav={'hero':(1107,632),'start':(1118,660)}
+        nav={'hero':(1107,632),'start':START_BUTTON}
         dismissed=set()
         while steps>0:
             steps-=1
+            table_seen=False
             def ready(a,g):
+                nonlocal table_seen
                 s=stage(g,self.v) if entry and not last else stage(g)
                 if s=='loading' and (last or not entry):return ''
+                if opening and s in nav:return ''
                 if entry and not last and not s:
                     s=entrance(g,self.v)
                     if not s and not self.opt.advice and self.pending_skip(a,g):s='skip_pending'
                 if s=='table':
-                    resume=entry or last=='rules' or last in OVERLAYS
+                    table_seen=True
+                    # During a deal let the existing poll require the same
+                    # conflict twice before reporting a persistent bad layout.
+                    evidence=hand_spacing(g)
+                    if evidence.conflict:return evidence
+                    resume=entry or last in ('rules','selection') or last in OVERLAYS or resuming or opening
                     if not read_hand(a,allow_selected=resume):
                         # One selected card may hide its own face; still enter
                         # the table so clear_selection can deselect by lift.
@@ -1431,9 +2190,54 @@ class Vine:
             reason=('未识别红藤进度，请关闭其他弹窗，等待游戏画面稳定后重试' if entry and not last
                     else '等待画面超时，请确认八张手牌、当前难度或结算界面')
             if settling_final:reason='已点结算，未等到通关统计、奖励或选关页，不重复点击'
+            elif last=='rules':reason='未确认返回牌桌，请关闭牌型表并等待手牌显示'
             elif last=='begin':reason='回合开始后未识别到下一画面，请检查空白处点击是否生效或发牌是否完成'
             timeout=45 if last in ('map','start','retry','loading') else 30 if settling_final or last=='table' else 15
-            s,img=self.wait(ready,reason,timeout)
+            try:
+                if opening:
+                    reason='开局输入后等待新牌桌，未重复点击'
+                    s,img=self.wait_stable(ready,reason,timeout,2)
+                else:s,img=self.wait(ready,reason,timeout)
+            except FrameTimeout:
+                if (not opening and not playing and not table_seen) or settling_final or last in ('victory','final_choice'):raise
+                def active(a,g):
+                    page=ready(a,g)
+                    # Two swallowed dismissals still leave one safe attempt.
+                    # Never renew the original three-click cap on a timeout.
+                    if (not page and last=='rules' and not self.ui_history.blocked('close_rules')
+                            and stage(g)=='rules'):
+                        return 'rules'
+                    return page
+                s,img=self.reread('牌型表' if last=='rules' else '牌局过场',active,reason)
+            if isinstance(s,HandSpacing):
+                warning=spacing_warning(s)
+                if self.opt.advice:raise core.AbortRequested(warning)
+                self.report(warning)
+                def readable(a,g):
+                    page=ready(a,g)
+                    if page=='table':return page
+                    if playing and page in ('rules','interlude','win','shop','loss'):return page
+                s,img=self.reread('手牌数量与位置',readable,warning)
+            if opening:
+                if s not in ('begin','table'):
+                    raise core.AbortRequested('未确认新牌局，未重复开局或结算')
+                self.clear_deal()
+                opening=False
+            if (playing or table_seen) and not settling_final and (s in nav or s in PATH or s in ('venue','receipt','skipped','loss_receipt')):
+                raise core.AbortRequested('已离开当前牌局，未重新进场或重复结算')
+            if s in ('table','begin','interlude','win','victory','loss','lost_options'):
+                self.shop_entered=False
+            resuming=False
+            if self.ui_pending and (self.ui_pending.step not in ('play','discard') or s!='table'):
+                if self.ui_pending.step=='retry':
+                    self.ui_finish('round_changed' if s in ('begin','table') else 'unconfirmed')
+                elif self.ui_pending.step=='result':
+                    if s==last:self.ui_finish('same_page')
+                    elif s=='victory':self.ui_finish('summary_verified')
+                    elif s=='claim':self.ui_finish('reward_verified')
+                    elif s in ('start','hero'):self.ui_finish('menu_verified')
+                    else:self.ui_finish('unconfirmed')
+                else:self.ui_finish('page_changed' if s!=last else 'same_page')
             try:
                 if self.opt.advice and s!='table':return '请在牌桌发完 8 张牌后使用提示'
                 if s=='loading':
@@ -1486,20 +2290,22 @@ class Vine:
                         self.read_levels=s not in ('rules','final_choice','victory','claim','loss','lost_options','skip_pending')
                     entry=False
                     require(limit is None or self.started<limit,'开局次数已用完')
-                    if getattr(self,'resume_keep',False):
-                        # Mid-run takeover / retry: keep upgrades and played
-                        # counts that were seeded from a hint or prior attempt.
-                        self.resume_keep=False
-                    else:
-                        self.rhythm_runs=0
-                        self.upgrades=0
-                        self.seen.clear()
-                        self.played.clear()
+                    # A restored game was already counted and sets playing
+                    # before the loop. Only a genuinely new game comes here.
+                    self.rhythm_runs=0
+                    self.upgrades=0
+                    self.seen.clear()
+                    self.used_cards.clear()
+                    self.pending_draw=None
+                    self.played.clear()
                     role=self.current_level[0] if self.current_level else None
                     policy=role_policy(role)
                     role_note=(f' · 角色 {role:02d}'+(f' {policy.name}' if policy else '')) if role else ''
                     self.report(f'红藤打法 · {STRATEGIES[self.opt.strategy]}'+role_note)
                     self.started+=1
+                    self.deal_stage='playing'
+                    self.ui_history.reset()
+                    self.ui_progress=None
                     playing=True
                     if self.opt.until_empty:
                         steps=230
@@ -1508,6 +2314,12 @@ class Vine:
                     elif self.opt.budget:
                         self.report(f'第 {self.started} 局 · 剩余体力预算 {self.opt.budget-self.spent} 点')
                     else:self.report(f'开局 {self.started}/{limit} · 已通关 {self.done} 次')
+                if s in RESULT_STAGES:self.deal_stage='result'
+                elif s in ROUND_STAGES:
+                    if (observed_game!=self.started and ledger is not None
+                            and ledger.completed(VINE_LOSS_STEP) is True):
+                        ledger.confirm_vine_retry()
+                    observed_game=self.started
                 if last=='retry' and s in ('start','hero'):
                     self.same_difficulty(s)
                     last='start'
@@ -1531,22 +2343,23 @@ class Vine:
                         current=gray(self.sample())
                         if s=='hero':return character_page(current)
                         return stage(current)=='start' and selected_difficulty(current)==self.difficulty
-                    sent=self.click(*nav[s],.45,entry_check=same_menu)
+                    sent=self.menu_click(s,*nav[s],.45,entry_check=same_menu)
                     if s=='hero' and sent is not False and self.opt.cursor_sync:
                         # Only the non-spending challenge screen may be tapped again.
                         if self.poll(lambda a,g:character_page(g),.4,2):
                             self.pause(.45)
                             if same_menu():
                                 self.report('角色页仍在原位 · 复核后补点挑战')
-                                self.click(*nav[s],.45,entry_check=same_menu)
+                                self.menu_click(s,*nav[s],.45,entry_check=same_menu)
                                 if self.poll(lambda a,g:character_page(g),.5,2) and same_menu():
-                                    raise core.AbortRequested('未打开关卡选择，已暂停，未开局')
+                                    self.reread('关卡选择',lambda a,g:stage(g)=='start',
+                                                '未打开关卡选择，不再点击挑战')
                     if s=='start':entry=False
                 elif s=='final_choice':
                     point,_=self.wait(lambda a,g:settlement_target(self.v,a,g),
                                       '未核实末回合、结算和红藤尽头按钮，未点击',8)
                     self.report('识别复核 · 末回合通过，选择左侧「结算」，等待奖励或选关')
-                    self.click(*point,.45)
+                    self.ui_click('result','settlement_verified',*point,.45)
                     settling_final=True
                 elif s in ('begin','interlude','win'):
                     if self.continue_round(s,img) is False:
@@ -1557,10 +2370,16 @@ class Vine:
                 elif s in OVERLAYS:
                     self.dismiss_overlay(s)
                 elif s=='table':
+                    if self.last_play and lifted(gray(img)):
+                        # Do not deselect a just-submitted hand during animation.
+                        self.wait_submitted()
+                        last='table'
+                        continue
                     if not self.opt.advice and lifted(gray(img)):
                         img=self.clear_selection(img)
                     try:
-                        self.play(img)
+                        # Ignore lingering frames of the just-dismissed sheet.
+                        if self.play(img)=='rules':s='rules'
                     except core.AbortRequested as exc:
                         # A submit or card-toggle click can end with a transient
                         # selection diff (mouse/refresh timing). Do not kill the
@@ -1568,7 +2387,10 @@ class Vine:
                         # still-lifted cards and replan this turn.
                         if '选牌状态变化' not in str(exc):raise
                         self.report('选牌复核 · 选中状态变化，重新识别手牌后继续')
-                        self.last_play=None
+                        if self.last_play:
+                            self.wait_submitted()
+                            last='table'
+                            continue
                         for _ in range(8):
                             self.pause(.35)
                             fresh=self.sample(); fg=gray(fresh)
@@ -1585,14 +2407,12 @@ class Vine:
                         continue
                     if self.opt.advice:return '仅提示 · 已在事务记录显示建议'
                 elif s=='rules':
-                    self.levels=levels(self.v,img)
-                    self.read_levels=False
-                    require(stage(gray(self.sample()))=='rules','牌型表已关闭，未点击')
-                    self.click(639,647,.3)
+                    self.close_rules(img)
                 elif s=='victory':
                     self.wait(lambda a,g:stage(g)=='victory','通关统计已变化，未点击')
                     self.report('竞秘成功 · 查看奖励选项')
-                    self.click(640,666,.45)
+                    self.ui_click('result','summary_verified',640,666,.45,
+                                  entry_check=lambda:stage(gray(self.sample()))=='victory')
                 elif s in ('loss','lost_options'):
                     import re
                     words=self.v.words(img,465,200,830,310,.76,3)
@@ -1608,9 +2428,15 @@ class Vine:
                             return self.summary(reason or '失败后已领取，未开启重试')
                     else:
                         self.report(f'竞秘失败{where} · 本局计入开局次数')
-                        round_checkpoint(ledger,self.started)
+                        round_checkpoint(ledger,self.started,vine_loss=True)
                         if not self.opt.retry_loss or self.started>=limit:
-                            return self.summary(f'竞秘失败{where}，保留结算页')
+                            message=self.summary(f'竞秘失败{where}，保留结算页')
+                            # A result already open at takeover is never a
+                            # reason to forfeit an earlier game's rewards.
+                            if (ledger is not None and observed_game==self.started
+                                    and not self.opt.claim and not self.spent):
+                                ledger.unpaid_vine_loss=(self.started,message)
+                            return message
                         self.defeat_options(s)
                     self.retry_defeat(self.opt.auto_shares)
                 elif s in ('claim','skip_pending'):
@@ -1631,18 +2457,12 @@ class Vine:
                     settling_final=False
                     playing=False
                     entry=False
-                    self.owned.clear()
-                    self.unscored=0
-                    self.pending_growth=None
-                    self.levels.clear()
-                    self.marks={}
-                    self.round=0
-                    self.last_play=None
-                    self.read_levels=False
+                    self.clear_deal()
+                    self.deal_stage='opening'
                     s='start' if returned else 'retry'
                 last=s
             except ResumablePageChange as exc:
                 self.report(f'识别复核 · {exc} · 重新识别当前画面后继续')
-                last=''
+                last='selection' if playing else ''
                 continue
         raise core.BotError('超过本次牌局操作上限，已停止')

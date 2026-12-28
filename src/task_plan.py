@@ -61,7 +61,8 @@ class Arguments(argparse.ArgumentParser):
 def task_key(value):
     from config import config
     for index,(module,cls) in enumerate(config['onetime_tasks'],1):
-        key='queue' if module=='automation_ui' else module
+        short=module.rsplit('.',1)[-1]
+        key='queue' if short=='automation_ui' else short
         if value in (str(index),key,cls,cls+'Task',TASKS.get(key,'已保存的任务队列')):
             return key
     raise argparse.ArgumentTypeError('未知任务，请核对 OK-SP 任务列表')
@@ -97,10 +98,14 @@ def command(args):
     if (a.close_game or a.dispatch) and (a.task!='daily' or not a.exit):
         raise ValueError('--close-game 和 --dispatch 仅适用于单次每日任务，需指定 -e 或 --headless')
     if a.task!='coffee' and any(s.startswith('--coffee-') for s in args):raise ValueError('咖啡参数只适用于咖啡任务')
-    if a.coffee_budget is not None and a.budget is not None:raise ValueError('只能指定一个预算')
-    if a.coffee_rounds is not None and not 1<=a.coffee_rounds<=15:raise ValueError('咖啡局数应为 1 到 15')
+    # A later option must never override an explicit zero from a launcher.
+    if sum(s.partition('=')[0] in ('--budget','--coffee-budget') for s in args)>1:
+        raise ValueError('只能指定一个预算')
+    a.budget_explicit=a.budget is not None or a.coffee_budget is not None
     a.budget=a.budget if a.budget is not None else (a.coffee_budget or 0)
-    if not 0<=a.budget<=300 or (a.task=='queue' and a.budget) or (a.task=='vine' and a.budget%5) or (a.task=='coffee' and a.budget==1):
+    if a.coffee_rounds is not None and (a.coffee_rounds<1 or (not a.budget and a.coffee_rounds>15)):
+        raise ValueError('咖啡局数必须为正整数，不领奖时最多 15 局')
+    if a.budget<0 or (a.task=='queue' and a.budget) or (a.task=='vine' and a.budget%5) or (a.task=='coffee' and a.budget==1):
         raise ValueError('任务预算无效，队列不能指定共用预算')
     if a.coffee_claim and not a.budget:raise ValueError('领取须指定预算')
     if a.task=='hotel' and (a.budget>240 or a.budget%60):raise ValueError('旅馆预算需为 60 的倍数，最多 240')
@@ -119,6 +124,8 @@ class Journal:
         self.pending=[]
         self.extra=[]
         self.active=''
+        self.managed_free=''
+        self.no_shop=False
         self.paid=False
         self.blocked=False
         self.rotation=None
@@ -128,6 +135,7 @@ class Journal:
         self.timed_rotation=None
         self.exit_from=''
         self.skip_coffee=False
+        self.skip_vine_loss=False
         try:
             raw=json.loads(self.path.read_text(encoding='utf8'))
             order,pending,active=raw['order'],raw['pending'],raw['active']
@@ -147,9 +155,21 @@ class Journal:
             if anchor.tzinfo or anchor.second or anchor.microsecond:raise ValueError
             if raw['last']:datetime.fromisoformat(raw['last'])
             self.order,self.pending,self.active=order,pending,active
+            # Older journals have no proof that a manager owns the dispatch.
+            self.managed_free=raw.get('managed_free','')
+            if self.managed_free not in ('',*TASKS):raise ValueError
+            # Older queues lost the original command line. While one is still
+            # pending, don't assume its caller allowed spending secret clues.
+            self.no_shop=raw.get('no_shop',bool(pending) and raw.get('rotation') is None)
+            if type(self.no_shop)!=bool:raise ValueError
+            # Managed dispatches have always included both snapshots, even
+            # between begin() and dispatch(). Missing evidence isn't zero.
+            if self.managed_free and (not raw.get('accounts') or 'cycles' not in raw):raise ValueError
             self.extra=extra
             self.exit_from=raw.get('exit_from','')
             self.skip_coffee=raw.get('skip_coffee',False)
+            self.skip_vine_loss=raw.get('skip_vine_loss',False)
+            if type(self.skip_vine_loss)!=bool:raise ValueError
             if type(self.skip_coffee)!=bool or self.exit_from not in ('','manual',*TASKS):raise ValueError
             if self.exit_from and (active or not pending):raise ValueError
             self.accounts.load(raw.get('accounts',{}),active)
@@ -186,7 +206,10 @@ class Journal:
         data=dict(order=self.order,mode=self.mode,anchor=self.anchor.isoformat(),
                   last=self.last,paid=self.paid,pending=self.pending,active=self.active,extra=self.extra)
         data.update(accounts=self.accounts.snapshot(),cycles=self.cycles.snapshot(),exit_from=self.exit_from,skip_coffee=self.skip_coffee)
+        data['skip_vine_loss']=self.skip_vine_loss
         data['timed_options']=self.timed_options
+        if self.managed_free:data['managed_free']=self.managed_free
+        if self.pending:data['no_shop']=self.no_shop
         if self.weekdays:data['weekdays']=self.weekdays
         if self.timed_rotation is not None:data['timed_rotation']=self.timed_rotation
         if self.rotation:data['rotation']=self.rotation
@@ -205,6 +228,8 @@ class Journal:
     def begin_rotation(self,entries):
         if self.active or self.pending or self.accounts.pending:raise ValueError('已有未完成的队列')
         validate_accounts(entries,frozen=True)
+        self.managed_free=''
+        self.no_shop=False
         self.rotation=dict(entries=list(entries),total=len(entries),options=self.cycles.options,first=True)
         self.exit_from=''
         self._begin_account()
@@ -225,10 +250,38 @@ class Journal:
             self.cycles.completed={}
             self.rotation=None
 
-    def begin(self,single=None):
+    @property
+    def has_spending(self):
+        """Any authorization or charge in this run, including earlier cycles."""
+        return (any(any(used.values()) for used in self.cycles.used.values())
+                or any(any(row['spent'].values()) or any(row['caps'].values())
+                       for row in self.accounts.rows.values()))
+
+    @property
+    def resumable_managed_task(self):
+        """A stopped free dispatch whose journal proves its origin and limits."""
+        key=self.managed_free
+        if (key not in TASKS or self.blocked or self.accounts.pending or self.accounts.current
+                or self.accounts.vine_loss_pending
+                or self.pending!=[key] or self.active not in ('',key)
+                or self.rotation or self.exit_from or self.extra or self.cycles.used or self.has_spending
+                or self.cycles.index!=1 or self.cycles.count!=1):
+            return ''
+        # The process may have stopped between begin, dispatch and ledger open.
+        rows=self.accounts.rows
+        if rows and (not self.active or set(rows)!={key}):return ''
+        return key
+
+    def can_resume_managed(self,request):
+        return bool(request and request.exit and request.budget==0 and request.task in TASKS
+                    and request.task==self.resumable_managed_task)
+
+    def begin(self,single=None,*,managed_free=False,no_shop=False):
         if self.active or self.pending or self.accounts.pending:raise ValueError('已有未完成的队列')
         self.accounts.reset()
         self.cycles.begin(bool(single))
+        self.managed_free=single if single and managed_free else ''
+        self.no_shop=no_shop
         self.exit_from=''
         self.extra=[]
         self.pending=[single] if single else self.order.copy()
@@ -241,6 +294,7 @@ class Journal:
                 or key in self.extra or key in self.accounts.rows):
             raise ValueError('每项任务一轮只能执行一次')
         self.extra.append(key)
+        self.managed_free=''
         self.pending.insert(int(bool(self.active)),key)
         self.save()
 
@@ -259,12 +313,14 @@ class Journal:
         if self.accounts.pending:raise ValueError('请先核对账单')
         self.accounts.current=None
         self.pending.pop(0)
+        self.managed_free=''
         if not self.pending:self.extra=[]
         self.cycles.advance(self,skipped)
         if self.rotation and not self.pending:
             self.rotation['entries'].pop(0)
             if self.rotation['entries'] and not skipped:self._begin_account()
             else:self.end_rotation()
+        if not self.pending:self.no_shop=False
         # A manual skip says nothing about the visible game page. Require
         # the world HUD without discarding any outstanding reward.
         self.exit_from=('manual' if skipped else self.active) if self.pending else ''

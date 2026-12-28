@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from tests.test_vine_takeover import TimedRun, screen, raise_card
 from vine import gray
-from vine_vision import lifted, positions
+from vine_vision import lifted, positions, RANK_TEMPLATES, rank_at
 
 
 def bright_ghost():
@@ -35,6 +35,19 @@ class EightCardLift(TestCase):
         a=screen('table','wax','hand8','play')
         for j in (3,5,6,7):raise_card(a,j)
         self.assertEqual(lifted(gray(a)),(3,5,6,7))
+
+    def test_printed_corner_still_down_overrides_even_a_convincing_raised_rank(self):
+        a=bright_ghost()
+        for j in (1,2,3,4):raise_card(a,j)
+        x=positions()[3]
+        t=next(t for name,t in RANK_TEMPLATES if name=='7')
+        corner=a[539:539+t.shape[0],x:x+t.shape[1]]
+        corner[:]=t[:,:,None]
+        self.assertEqual(rank_at(gray(a),x)[0],'7')
+        self.assertEqual(lifted(gray(a),verify=False),(1,2,3,4))
+        self.assertEqual(lifted(gray(a)),(1,2,4))
+        corner[:]=0
+        self.assertEqual(lifted(gray(a)),(1,2,3,4))
 
     def test_bright_ghost_does_not_block_selection_or_trigger_deselect(self):
         before=bright_ghost()

@@ -48,6 +48,10 @@ class BotError(RuntimeError):
     """脚本无法继续执行时抛出。"""
 
 
+class StepTimeout(BotError):
+    """制作步骤未按时出现或切换，调用方可先复核是否已进入结算。"""
+
+
 class ConfigError(BotError):
     """配置文件或模板文件不合法。"""
 
@@ -1821,11 +1825,11 @@ class CoffeeBot:
             if detected is None:
                 if now >= deadline:
                     if advanced_step is None:
-                        raise BotError(
+                        raise StepTimeout(
                             "启动超时：没有识别到任何步骤。请确认游戏已进入 "
                             "Step1/Step2、画面为 16:9 全屏且保持前台。"
                         )
-                    raise BotError(
+                    raise StepTimeout(
                         f"步骤切换超时：当前仍未识别到下一轮/结束特征"
                         f"（上一已推进步骤：{advanced_step}）。"
                     )
@@ -1856,7 +1860,7 @@ class CoffeeBot:
 
             if detected.name == advanced_step:
                 if now >= deadline:
-                    raise BotError(
+                    raise StepTimeout(
                         f"步骤切换超时：当前仍停留在 {detected.name}。"
                         "可能原因：画面未进入下一步、游戏失去焦点、"
                         "Space 未生效，或出现了尚未配置的新步骤。"

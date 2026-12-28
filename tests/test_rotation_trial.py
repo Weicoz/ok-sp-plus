@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 from rotation_trial import (CENTERS, Rotation, TeamRotation, DetectiveRotation, LONGWIND,
-                            active_slot, lit_skill, _icons, detective_resources)
+                            active_slot, read_team, lit_skill, _icons, detective_resources)
 
 
 class CinderellaTests(unittest.TestCase):
@@ -196,6 +196,47 @@ class TeamTests(unittest.TestCase):
         area[:]=255
         self.assertFalse(lit_skill(image,'1509','Q'))
 
+    def test_saturated_scene_is_not_a_skill_ring(self):
+        frame=np.zeros((720,1280,3),np.uint8)
+        for colour in ((0,10,160),(0,0,40),(10,20,210)):
+            frame[:]=colour
+            for key in 'EQ':
+                self.assertFalse(lit_skill(frame,'1509',key,use_ring=True))
+
+    def test_clear_glyph_wins_over_saturated_or_neutral_environment(self):
+        icon=_icons()['15093']
+        for bg in ((0,12,160),(190,190,190)):
+            frame=np.zeros((720,1280,3),np.uint8)
+            frame[:]=bg
+            for bright in (True,False):
+                frame[632:670,1111:1149]=(icon if bright else icon//2)[:,:,None]
+                self.assertEqual(lit_skill(frame,'1509','Q',use_ring=True),bright)
+                self.assertEqual(lit_skill(frame,'1509','Q'),bright)
+
+    def test_missing_ring_edge_is_not_a_button(self):
+        frame=np.full((720,1280,3),110,np.uint8)
+        yy,xx=np.ogrid[:720,:1280]
+        radius=np.hypot(yy-651,xx-1130)
+        frame[(radius>=16)&(radius<29)&((xx<=1130)|(yy>=651))]=(15,165,200)
+        self.assertFalse(lit_skill(frame,'1509','Q',use_ring=True))
+
+    def test_ready_skill_is_read_from_the_glow_ring(self):
+        # An isolated, well-defined ring can support an unreadable glyph.
+        image=np.zeros((720,1280,3),np.uint8)
+        # A grey background, so a lit ring is the only saturated thing present.
+        image[:,:]=110
+        for key,(x,y) in (('E',(1202,589)),('Q',(1130,651))):
+            self.assertFalse(lit_skill(image,'1509',key,use_ring=True),f'{key} must be dark on a flat frame')
+        # Paint the ring band around the Q button in a saturated colour.
+        hsv=np.zeros((720,1280,3),np.uint8)
+        hsv[:,:,2]=110
+        yy,xx=np.ogrid[0:720,0:1280]
+        band=np.hypot(yy-651,xx-1130)
+        hsv[(band>=16)&(band<29)]=(25,220,200)      # saturated, bright
+        ringed=cv2.cvtColor(hsv,cv2.COLOR_HSV2BGR)
+        self.assertTrue(lit_skill(ringed,'1509','Q',use_ring=True),'a lit ring must read as ready')
+        self.assertFalse(lit_skill(ringed,'1509','E',use_ring=True),'the E ring is still dark')
+
     def test_start_with_shield_then_rotate(self):
         r=TeamRotation()
         def step(t,n):return r.observe(t,n,False,False)
@@ -229,6 +270,51 @@ class TeamTests(unittest.TestCase):
 
 
 class RotationTests(unittest.TestCase):
+    @staticmethod
+    def bright_ground(slot):
+        # Pale stone fills part of every inactive rim. Only the enlarged
+        # portrait has a white rim and lacks a dark number badge.
+        image=np.full((720,1280,3),155,np.uint8)
+        for i,((x,y),(dx,dy)) in enumerate(zip(CENTERS,((-7,18),(-7,18),(-9,15),(-7,17))),1):
+            if i==slot:
+                cv2.circle(image,(x,y),25,(210,220,255),4)
+                continue
+            cv2.ellipse(image,(x,y),(25,25),0,15,56,(80,90,95),5)
+            cv2.rectangle(image,(x+dx-5,y+dy-5),(x+dx+5,y+dy+5),(20,24,30),-1)
+            cv2.line(image,(x+dx,y+dy-4),(x+dx,y+dy+4),(150,185,205),1)
+        return image
+
+    def test_bright_ground_needs_one_white_rim_three_badges_and_four_distinct_faces(self):
+        with patch('rotation_trial.read_team',return_value=LONGWIND) as team:
+            for slot in range(1,5):
+                with self.subTest(slot=slot):
+                    image=self.bright_ground(slot)
+                    self.assertEqual(active_slot(image),slot)
+                    x,y=CENTERS[slot%4]
+                    image[y+9:y+24,x-15:x]=155
+                    self.assertIsNone(active_slot(image))
+            for hidden in (None,LONGWIND[:3],(LONGWIND[0],)*4):
+                team.return_value=hidden
+                self.assertIsNone(active_slot(self.bright_ground(1)))
+
+    def test_bright_ground_does_not_use_badge_absence_alone(self):
+        with patch('rotation_trial.read_team',return_value=LONGWIND):
+            image=self.bright_ground(1)
+            cv2.circle(image,CENTERS[0],25,(155,155,155),5)
+            self.assertIsNone(active_slot(image))
+            image=self.bright_ground(1)
+            cv2.circle(image,CENTERS[1],25,(210,220,255),4)
+            self.assertIsNone(active_slot(image))
+            image=self.bright_ground(1)
+            image[619:,:]=0
+            self.assertIsNone(active_slot(image))
+
+    def test_clipped_or_unscaled_capture_cannot_identify_a_slot_or_roster(self):
+        image=self.bright_ground(1)
+        for invalid in (None,image[:640],image[::2,::2],image[:,:,0],image.astype(np.float32)):
+            self.assertIsNone(active_slot(invalid))
+            self.assertIsNone(read_team(invalid))
+
     def test_dark_scene_shifted_third_portrait(self):
         image=np.zeros((720,1280,3),np.uint8)
         cv2.circle(image,(151,657),25,(139,145,164),3)

@@ -1,67 +1,410 @@
+diff --git a/index.html b/index.html
+index adb7e96..fab3b45 100644
+--- a/index.html
++++ b/index.html
+@@ -2,9 +2,9 @@
+ <html lang="en">
+   <head>
+     <meta charset="UTF-8" />
+-    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
++    <link rel="icon" type="image/x-icon" href="/src-tauri/icons/icon.ico" />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+-    <title>PyAppify</title>
++    <title>OK-SP</title>
+   </head>
+
+   <body>
+diff --git a/src-tauri/crates/core/src/app.rs b/src-tauri/crates/core/src/app.rs
+index 8b75006..b35e8f5 100644
+--- a/src-tauri/crates/core/src/app.rs
++++ b/src-tauri/crates/core/src/app.rs
+@@ -309,7 +309,7 @@ pub async fn save_app_config_to_json(app: &App) -> anyhow::Result<()> {
+     Ok(())
+ }
+
+-async fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
++pub async fn write_file_atomically(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+     let sequence = APP_JSON_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+     let temp_path = path.with_file_name(format!(".app.json.{}.{sequence}.tmp", std::process::id()));
+
 diff --git a/src-tauri/src/app_service.rs b/src-tauri/src/app_service.rs
-index ac85797..cedd628 100644
+index ac85797..702336d 100644
 --- a/src-tauri/src/app_service.rs
 +++ b/src-tauri/src/app_service.rs
-@@ -430,6 +430,26 @@ async fn backup_invalid_app_config(config_path: &Path) -> Result<PathBuf> {
+@@ -71,10 +71,16 @@ fn check_python_env_exists(app_name: &str) -> bool {
+     python_path.exists() && python_exe_path.exists()
+ }
+
++fn runtime_root(app_name: &str) -> PathBuf {
++    crate::portable::package_dir()
++        .filter(|path| path.file_name() == Some(std::ffi::OsStr::new(app_name)))
++        .unwrap_or_else(|| get_app_base_path(app_name))
++}
++
+ /// Returns the PIDs of processes running from the app's directory. The scan
+ /// runs on the blocking pool so it never stalls the async runtime.
+ async fn find_app_pids(app_name: &str) -> Result<Vec<Pid>> {
+-    let app_base_path = get_app_base_path(app_name);
++    let app_base_path = runtime_root(app_name);
+     Ok(task::spawn_blocking(move || process::scan_pids_related_to_app_dir(&app_base_path)).await?)
+ }
+
+@@ -430,6 +436,55 @@ async fn backup_invalid_app_config(config_path: &Path) -> Result<PathBuf> {
  #[tauri::command]
  pub async fn load_app() -> Result<App, Error> {
      let _load_guard = APP_LOAD_LOCK.lock().await;
 +    // HTTP and ZIP installations have no Git checkout. Keep the display state
 +    // in memory only. The package updater owns the installed version.
 +    if let Some(dir) = crate::portable::package_dir() {
++        // Both reloads and the status monitor must ignore the version reader.
++        let _guard = APP_DIR_LOCK.lock().await;
 +        let mut app = crate::portable::read_saved(&dir)?;
-+        let manifest: serde_json::Value =
-+            serde_json::from_slice(&fs::read(dir.join("pyappify-package.json"))?)?;
-+        if app.name != "ok-sp" || manifest["app"].as_str() != Some(app.name.as_str()) {
-+            return Err(err!("Unexpected package identity"));
-+        }
-+        app.current_version = manifest["version"].as_str().map(str::to_owned);
-+        app.available_versions = app.current_version.iter().cloned().collect();
++        let current = app
++            .current_version
++            .as_deref()
++            .ok_or_else(|| err!("Missing package version"))?;
++        let cached = get_app()
++            .await
++            .filter(|old| old.current_version == app.current_version)
++            .map(|old| old.available_versions)
++            .unwrap_or_default();
++        let overrides = STARTUP_OVERRIDES.lock().await.clone();
++        let method = overrides
++            .update_method
++            .as_deref()
++            .unwrap_or_else(|| app.effective_update_method());
++        app.available_versions = crate::package_ui::choices(
++            &dir,
++            current,
++            cached,
++            method == UPDATE_METHOD_OPTION_AUTO_PRE_RELEASE,
++        );
 +        app.icon = "icons/icon.png".to_string();
++        let template = read_embedded_app();
++        if let Some(profile) = template
++            .profiles
++            .iter()
++            .find(|p| p.name == app.current_profile)
++        {
++            app.show_add_defender = profile.show_add_defender();
++        }
++        app.website = template.website;
 +        app.installed = true;
 +        app.running = is_app_running(&app.name).await;
-+        app.auto_start = false;
-+        app.update_method = "HTTP_PACKAGE".to_string();
 +        *APP.lock().await = Some(app.clone());
 +        emit_app().await;
-+        return Ok(app);
++        let mut checked = AUTO_START_CHECKED.lock().await;
++        if !*checked && !app.running && overrides.auto_start.unwrap_or(app.auto_start) {
++            schedule_auto_start(app.name.clone(), overrides.auto_start);
++        }
++        *checked = true;
++        return Ok(crate::package_ui::for_display(
++            get_app().await.unwrap_or(app),
++        ));
 +    }
      {
          let app = APP.lock().await.clone();
          if app.is_some() {
-@@ -678,7 +698,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
+@@ -668,6 +723,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
+                 current_app.name == app_name
+                     && auto_start_override.unwrap_or(current_app.auto_start)
+                     && current_app.installed
++                    && !current_app.running
+                     && !current_app.available_versions.is_empty()
+                     && current_app.update_state == AppUpdateState::Idle
+             });
+@@ -678,7 +734,7 @@ fn schedule_auto_start(app_name: String, auto_start_override: Option<bool>) {
          }
 
          info!("Auto-starting app '{}' after delay.", app_name);
 -        if let Err(e) = start_app(app_handle, app_name.clone()).await {
-+        if let Err(e) = start_app(app_handle, app_name.clone(), None).await {
++        if let Err(e) = start_app(app_handle, app_name.clone(), None, None).await {
              error!("Auto-start for app '{}' failed: {:?}", app_name, e);
          }
      });
-@@ -1694,7 +1714,17 @@ except BaseException as _error:
+@@ -741,6 +797,7 @@ async fn update_app_from_disk_at_version(setup_version: Option<&str>) -> Result<
+
+ #[tauri::command]
+ pub async fn delete_app(app_name: &str) -> Result<(), Error> {
++    crate::package_ui::require_git()?;
+     info!("Attempting to delete app: {}", app_name);
+     let app_dir_lock = get_app_lock(app_name).await?;
+     let _guard = app_dir_lock.lock().await;
+@@ -768,6 +825,7 @@ pub async fn update_app_preferences(
+     let app_dir_lock = get_app_lock(&app_name).await?;
+     let _guard = app_dir_lock.lock().await;
+     let mut app = get_app_by_name(&app_name).await?;
++    let change_channel = update_method.is_some();
+
+     if let Some(update_method) = update_method {
+         if !matches!(
+@@ -790,20 +848,88 @@ pub async fn update_app_preferences(
+         app.auto_start = auto_start;
+     }
+
+-    save_app_config_to_json(&app).await?;
++    if let Some(dir) = crate::portable::package_dir() {
++        if change_channel {
++            let preview = app.effective_update_method() == UPDATE_METHOD_OPTION_AUTO_PRE_RELEASE;
++            app.available_versions = crate::package_ui::choices(
++                &dir,
++                app.current_version.as_deref().unwrap_or_default(),
++                std::mem::take(&mut app.available_versions),
++                preview,
++            );
++        }
++        crate::package_ui::save_preferences(&dir, &app).await?;
++    } else {
++        save_app_config_to_json(&app).await?;
++    }
+     *APP.lock().await = Some(app);
+     emit_app().await;
+     Ok(())
+ }
+
++#[tauri::command]
++pub async fn manage_package_files(app_name: String) -> Result<(), Error> {
++    let app = get_app_by_name(&app_name).await?;
++    let dir = crate::portable::package_dir().ok_or_else(|| err!("Not a package install"))?;
++    if app.running || app.name != "ok-sp" {
++        return Err(err!("Stop the app first"));
++    }
++    AUTO_START_CANCELLED.store(true, AtomicOrdering::SeqCst);
++    // Package and session files may be the user's only copies. Never run
++    // delete_app on the package root or its embedded Python environment.
++    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
++    if !exe.starts_with(
++        dir.ancestors()
++            .nth(3)
++            .ok_or_else(|| err!("Invalid install path"))?,
++    ) {
++        return Err(err!("Invalid install path"));
++    }
++    let windows =
++        std::env::var_os("SystemRoot").ok_or_else(|| err!("Windows directory not found"))?;
++    std::process::Command::new(std::path::PathBuf::from(windows).join("explorer.exe"))
++        .arg("/select,")
++        .arg(exe)
++        .spawn()
++        .context("Open package directory")?;
++    Ok(())
++}
++
++#[tauri::command]
++pub async fn refresh_package_versions(app_name: String) -> Result<(), Error> {
++    let dir = crate::portable::package_dir().ok_or_else(|| err!("Not a package install"))?;
++    let lock = get_app_lock(&app_name).await?;
++    // Keep the short-lived version reader out of the app-running monitor.
++    let _guard = lock.lock().await;
++    let mut latest = get_app_by_name(&app_name).await?;
++    if latest.running {
++        return Err(err!("Stop OK-SP before checking versions"));
++    }
++    let method = STARTUP_OVERRIDES.lock().await.update_method.clone();
++    let preview = method
++        .as_deref()
++        .unwrap_or_else(|| latest.effective_update_method())
++        == UPDATE_METHOD_OPTION_AUTO_PRE_RELEASE;
++    let versions = crate::package_ui::remote_versions(&dir, preview).await?;
++    let installed = latest
++        .current_version
++        .as_deref()
++        .ok_or_else(|| err!("Missing version"))?;
++    latest.available_versions = crate::package_ui::choices(&dir, installed, versions, preview);
++    *APP.lock().await = Some(latest);
++    emit_app().await;
++    Ok(())
++}
++
+ pub(crate) async fn emit_app() {
+     if let Some(app) = get_app().await {
+-        emitter::emit("app", app);
++        emitter::emit("app", crate::package_ui::for_display(app));
+     }
+ }
+
+ #[tauri::command]
+ pub async fn get_update_notes(app_name: String, version: String) -> Result<Vec<String>, Error> {
++    crate::package_ui::require_git()?;
+     let app_lock = get_app_lock(&app_name).await?;
+     let _guard = app_lock.lock().await;
+     let app = get_app_by_name(&app_name).await?;
+@@ -821,6 +947,7 @@ pub async fn get_version_list(
+     number_versions: usize,
+     release_only: bool,
+ ) -> Result<Vec<git::VersionHistoryEntry>, Error> {
++    crate::package_ui::require_git()?;
+     let app = get_app().await.ok_or_else(|| err!("App is not loaded."))?;
+     let app_lock = get_app_lock(&app.name).await?;
+     let _guard = app_lock.lock().await;
+@@ -863,6 +990,12 @@ fn icon_mime_type(path: &Path) -> Option<&'static str> {
+     }
+ }
+
++fn app_icon_root(app_name: &str) -> PathBuf {
++    // The native host need not start in the install directory (manager,
++    // shortcut, test build). Use the same package root as the Python entry.
++    runtime_root(app_name).join("working")
++}
++
+ async fn resolve_app_icon_path(app_name: &str, configured_path: &str) -> Option<PathBuf> {
+     let configured_path = configured_path.trim();
+     if configured_path.is_empty() {
+@@ -878,7 +1011,7 @@ async fn resolve_app_icon_path(app_name: &str, configured_path: &str) -> Option<
+         return None;
+     }
+
+-    let working_dir = get_app_working_dir_path(app_name);
++    let working_dir = app_icon_root(app_name);
+     let canonical_working_dir = tokio::fs::canonicalize(&working_dir).await.ok()?;
+     let canonical_icon_path = tokio::fs::canonicalize(working_dir.join(relative_path))
+         .await
+@@ -908,7 +1041,7 @@ async fn resolve_app_shortcut_icon_path(app_name: &str, configured_path: &str) -
+
+     let ico_candidate = configured_icon.with_extension("ico");
+     let canonical_ico = tokio::fs::canonicalize(ico_candidate).await.ok()?;
+-    let canonical_working_dir = tokio::fs::canonicalize(get_app_working_dir_path(app_name))
++    let canonical_working_dir = tokio::fs::canonicalize(app_icon_root(app_name))
+         .await
+         .ok()?;
+     let metadata = tokio::fs::metadata(&canonical_ico).await.ok()?;
+@@ -956,6 +1089,7 @@ pub async fn get_app_icon(app_name: String) -> Result<tauri::ipc::Response, Erro
+ /// only restores tracked files that are missing or modified (for example after
+ /// `working` was recreated); files the app created there are kept.
+ pub async fn update_working_from_repo(app_name: &str) -> Result<()> {
++    crate::package_ui::require_git()?;
+     let repo_path = path::get_app_repo_path(app_name);
+     info!(
+         "update_working_from_repo {}: repo_path = {}, working_dir_path = {}",
+@@ -1004,6 +1138,7 @@ pub async fn setup_app_at_version(
+     profile_name: &str,
+     version: Option<&str>,
+ ) -> Result<(), Error> {
++    crate::package_ui::require_git()?;
+     let app_dir_lock = get_app_lock(app_name).await?;
+     let _guard = app_dir_lock.lock().await;
+
+@@ -1167,6 +1302,7 @@ async fn rollback_to_previous_version(
+
+ #[tauri::command]
+ pub async fn update_to_version(app_name: &str, version: &str) -> Result<(), Error> {
++    crate::package_ui::require_git()?;
+     info!("Updating {} to version {}", app_name, version);
+     let app_dir_lock = get_app_lock(app_name).await?;
+     let _lock_guard = app_dir_lock.lock().await;
+@@ -1565,7 +1701,7 @@ async fn check_running_on_start(app_name: &str) -> Result<bool> {
+             info!(
+                 "App '{}' detected as running from '{}'. Updating status.",
+                 app_name,
+-                get_app_base_path(app_name).display()
++                runtime_root(app_name).display()
+             );
+
+             set_app_running(app_name, true).await;
+@@ -1694,8 +1830,44 @@ except BaseException as _error:
  }
 
  #[tauri::command]
 -pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Error> {
-+pub async fn start_app(app_handle: AppHandle, app_name: String, settings: Option<bool>) -> Result<(), Error> {
++pub async fn start_app(
++    app_handle: AppHandle,
++    app_name: String,
++    action: Option<String>,
++    version: Option<String>,
++) -> Result<(), Error> {
+     AUTO_START_CANCELLED.store(true, AtomicOrdering::SeqCst);
 +    if let Some(dir) = crate::portable::package_dir() {
 +        let lock = get_app_lock(&app_name).await?;
 +        let _guard = lock.lock().await;
-+        crate::portable::start_package(&dir, settings.unwrap_or(false))?;
++        let app = get_app_by_name(&app_name).await?;
++        let target = crate::package_ui::launch_target(&app, action.as_deref(), version.as_deref())?;
++        if is_app_running(&app_name).await {
++            if action.is_none() && crate::portable::focus_running(&dir.join("python")) {
++                emit_success_finish!(app_name);
++                return Ok(());
++            }
++            return Err(err!(
++                "OK-SP is busy. Finish the current task before starting another instance."
++            ));
++        }
++        let method = STARTUP_OVERRIDES.lock().await.update_method.clone();
++        crate::portable::start_package(
++            &dir,
++            method
++                .as_deref()
++                .unwrap_or_else(|| app.effective_update_method()),
++            target.or(action.as_deref()).unwrap_or("open"),
++        )?;
 +        if !check_running_on_start(&app_name).await? {
 +            return Err(err!("OK-SP did not start"));
 +        }
 +        emit_success_finish!(app_name);
 +        return Ok(());
 +    }
-     AUTO_START_CANCELLED.store(true, AtomicOrdering::SeqCst);
++    if version.is_some() || !matches!(action.as_deref(), None | Some("profiles")) {
++        return Err(err!("Unsupported launcher action"));
++    }
      *AUTO_START_CHECKED.lock().await = true;
      info!("Attempting to start app: {}", app_name);
+     ensure_app_is_ready_to_start(&app_name).await?;
+@@ -1773,7 +1945,7 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
+     }
+
+     let pyappify_version = app_handle.package_info().version.to_string();
+-    let envs = build_python_execution_environment(
++    let mut envs = build_python_execution_environment(
+         &app_name,
+         &profile_to_run_with,
+         app_snapshot.current_version.clone(),
+@@ -1781,6 +1953,9 @@ pub async fn start_app(app_handle: AppHandle, app_name: String) -> Result<(), Er
+         app_snapshot.update_note.clone(),
+         pyappify_version,
+     );
++    if action.as_deref() == Some("profiles") {
++        envs.push(("OKSP_LAUNCHER_VIEW".into(), "profiles".into()));
++    }
+     execute_python::run_python_script(
+         app_name.as_str(),
+         profile_to_run_with.main_script.as_str(),
+@@ -1972,6 +2147,9 @@ fn parse_app_preferences(json: &str) -> Result<(String, bool)> {
+ }
+
+ pub async fn watch_app_config_changes() {
++    if crate::portable::package_dir().is_some() {
++        return;
++    }
+     let mut ticker = interval(Duration::from_millis(500));
+     let mut observed_contents: Option<String> = None;
+     info!("Starting app.json preference watcher (500ms interval).");
+@@ -2047,6 +2225,14 @@ pub async fn periodically_update_app_running_status(app_handle: AppHandle) {
+         let Some(app_name) = APP.lock().await.as_ref().map(|app| app.name.clone()) else {
+             continue;
+         };
++        let _guard = if crate::portable::package_dir().is_some() {
++            let Ok(guard) = APP_DIR_LOCK.try_lock() else {
++                continue;
++            };
++            Some(guard)
++        } else {
++            None
++        };
+         let new_status = is_app_running(&app_name).await;
+         if set_app_running(&app_name, new_status).await {
+             info!(
 diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
-index 0843519..b5f2392 100644
+index 0843519..af4d079 100644
 --- a/src-tauri/src/lib.rs
 +++ b/src-tauri/src/lib.rs
-@@ -700,7 +700,7 @@ pub async fn run() {
+@@ -5,6 +5,8 @@ mod config_manager;
+ mod emitter;
+ mod execute_python;
+ #[cfg(windows)]
++mod package_ui;
++#[cfg(windows)]
+ mod portable;
+ mod python_env;
+ mod runas;
+@@ -700,7 +702,7 @@ pub async fn run() {
                      const CREATE_NO_WINDOW: u32 = 0x08000000;
 
                      let _ = std::process::Command::new("icacls")
@@ -70,7 +413,7 @@ index 0843519..b5f2392 100644
                          .current_dir(cwd)
                          .creation_flags(CREATE_NO_WINDOW)
                          .output();
-@@ -752,7 +752,9 @@ pub async fn run() {
+@@ -752,7 +754,9 @@ pub async fn run() {
                  tokio::spawn(app_service::periodically_update_app_running_status(
                      app_handle.clone(),
                  ));
@@ -81,13 +424,401 @@ index 0843519..b5f2392 100644
                  if let Some(options) = initial_request {
                      tauri::async_runtime::spawn(handle_forwarded_request(options));
                  }
+@@ -769,6 +773,8 @@ pub async fn run() {
+                 get_update_notes,
+                 update_to_version,
+                 update_app_preferences,
++                app_service::refresh_package_versions,
++                app_service::manage_package_files,
+                 update_config_item,
+                 save_configuration,
+                 get_config_payload,
+diff --git a/src-tauri/src/package_ui.rs b/src-tauri/src/package_ui.rs
+new file mode 100644
+index 0000000..8cbba6b
+--- /dev/null
++++ b/src-tauri/src/package_ui.rs
+@@ -0,0 +1,372 @@
++//! Package installs have a versioned archive, not a checkout. Never send
++//! their update selection, profile change or uninstall through the Git calls.
++use crate::{app::App, portable};
++use anyhow::{bail, ensure, Context, Result};
++use once_cell::sync::Lazy;
++use pyappify_core::process::RemovePythonEnvsExt;
++use regex::Regex;
++use std::{fs, path::Path, process::Command, time::Duration};
++
++static TAG: Lazy<Regex> =
++    Lazy::new(|| Regex::new(r"^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}(?:\.dev[0-9]{1,6})?$").unwrap());
++
++// The package has two command lines. Native controls (including the legacy
++// startup shortcut) stay in Tauri. Only task arguments reach app.py.
++pub fn native_options(args: &[std::ffi::OsString]) -> bool {
++    args.chunks(2).all(|pair| {
++        if pair.len() != 2 {
++            return false;
++        }
++        match pair[0].to_str() {
++            Some("-c" | "--command") => pair[1] == "start",
++            Some(
++                "-n" | "--name" | "-p" | "--profile" | "-u" | "--update-method" | "-a"
++                | "--auto-start",
++            ) => true,
++            _ => false,
++        }
++    })
++}
++
++pub const HANDOFF: &str = "--oksp-native-view";
++
++#[derive(Debug, PartialEq)]
++pub struct Launch {
++    pub method: String,
++    pub target: String,
++}
++
++impl Launch {
++    pub fn new(method: &str, target: &str) -> Result<Self> {
++        let method = crate::parse_update_method_argument(method)
++            .ok_or_else(|| anyhow::anyhow!("Invalid update method"))?;
++        ensure!(
++            matches!(target, "open" | "profiles") || TAG.is_match(target),
++            "Invalid launcher selection"
++        );
++        Ok(Self {
++            method,
++            target: target.to_owned(),
++        })
++    }
++
++    pub fn relay(&self) -> [&str; 3] {
++        [HANDOFF, &self.method, &self.target]
++    }
++
++    pub fn decode(args: &[std::ffi::OsString]) -> Result<Option<Self>> {
++        if !args.first().is_some_and(|k| k == HANDOFF) {
++            return Ok(None);
++        }
++        ensure!(args.len() == 3, "Invalid launcher selection");
++        Self::new(
++            args[1].to_str().unwrap_or(""),
++            args[2].to_str().unwrap_or(""),
++        )
++        .map(Some)
++    }
++
++    pub fn apply(&self, cmd: &mut Command) {
++        cmd.env("OKSP_NATIVE_PARENT", std::process::id().to_string())
++            .env("OKSP_LAUNCHER_METHOD", &self.method);
++        match self.target.as_str() {
++            "open" => {}
++            "profiles" => {
++                cmd.env("OKSP_LAUNCHER_VIEW", "profiles");
++            }
++            tag => {
++                cmd.env("OKSP_LAUNCHER_VIEW", "version")
++                    .env("OKSP_LAUNCHER_VERSION", tag);
++            }
++        }
++    }
++}
++
++pub fn restore_preferences(saved: &mut App, manifest: &serde_json::Value) -> Result<()> {
++    ensure!(
++        saved.name == "ok-sp" && manifest["app"].as_str() == Some(&saved.name),
++        "Unexpected package identity"
++    );
++    // The manifest is switched by the updater, independently of app.json.
++    saved.current_version = manifest["version"].as_str().map(str::to_owned);
++    if let Some(profile) = manifest["profile"].as_str().filter(|v| !v.is_empty()) {
++        saved.current_profile = profile.to_string();
++    } else if saved.current_profile.is_empty() {
++        saved.current_profile = "Standard".into();
++    }
++    let raw = saved.update_method.trim();
++    let method = raw.strip_prefix("HTTP_PACKAGE:").unwrap_or(raw);
++    saved.update_method =
++        crate::parse_update_method_argument(method).unwrap_or_else(|| "AUTO_UPDATE".into());
++    Ok(())
++}
++
++pub fn require_git() -> Result<()> {
++    ensure!(
++        portable::package_dir().is_none(),
++        "Open the OK-SP package controls for this installation"
++    );
++    Ok(())
++}
++
++pub fn for_display(mut app: App) -> App {
++    if portable::package_dir().is_some() {
++        app.update_method = format!("HTTP_PACKAGE:{}", app.effective_update_method());
++    }
++    app
++}
++
++fn release_key(tag: &str) -> Option<(u32, u32, u32)> {
++    if !TAG.is_match(tag) || tag.contains(".dev") {
++        return None;
++    }
++    let mut parts = tag[1..].split('.').map(|n| n.parse().ok());
++    Some((parts.next()??, parts.next()??, parts.next()??))
++}
++
++pub fn local_versions(dir: &Path, current: &str) -> Vec<String> {
++    let mut tags = vec![current.to_owned()];
++    let installed = release_key(current.split(".dev").next().unwrap_or_default());
++    let notes = fs::read_to_string(dir.join("working/CHANGELOG.md")).unwrap_or_default();
++    for line in notes.lines() {
++        let Some(tag) = line
++            .strip_prefix("## OK-SP ")
++            .and_then(|line| line.split_whitespace().next())
++        else {
++            continue;
++        };
++        if let (Some(key), Some(now)) = (release_key(tag), installed) {
++            if key >= (0, 2, 15) && key < now && !tags.iter().any(|s| s == tag) {
++                tags.push(tag.to_owned());
++            }
++        }
++    }
++    tags
++}
++
++// The local changelog is the rollback list. Only newly available tags
++// come from the selected update source, and are rechecked in the GUI.
++pub fn choices(dir: &Path, current: &str, remote: Vec<String>, preview: bool) -> Vec<String> {
++    let mut items = Vec::new();
++    for tag in remote {
++        if TAG.is_match(&tag)
++            && (preview || !tag.contains(".dev"))
++            && pyappify_core::git::compare_version_tags(&tag, current)
++                == Some(std::cmp::Ordering::Greater)
++            && !items.contains(&tag)
++        {
++            items.push(tag);
++        }
++    }
++    items.extend(local_versions(dir, current));
++    items
++}
++
++// Keep package metadata (including keys unknown to this launcher) intact.
++// Write atomically like the native settings editor does for Git installs.
++pub async fn save_preferences(dir: &Path, app: &App) -> Result<()> {
++    let path = dir.join("app.json");
++    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
++    ensure!(
++        saved["name"].as_str() == Some("ok-sp") && app.name == "ok-sp",
++        "Unexpected package identity"
++    );
++    saved["auto_start"] = app.auto_start.into();
++    saved["update_method"] = app.effective_update_method().into();
++    pyappify_core::app::write_file_atomically(&path, &serde_json::to_vec_pretty(&saved)?).await
++}
++
++pub fn launch_target<'a>(
++    app: &App,
++    action: Option<&str>,
++    version: Option<&'a str>,
++) -> Result<Option<&'a str>> {
++    match (action, version) {
++        (None, None) | (Some("profiles"), None) => Ok(None),
++        (Some("version"), Some(tag))
++            if TAG.is_match(tag)
++                && app.current_version.as_deref() != Some(tag)
++                && app.available_versions.iter().any(|s| s == tag) =>
++        {
++            Ok(Some(tag))
++        }
++        _ => bail!("Unknown launcher action or unavailable version"),
++    }
++}
++
++// The bundled updater already knows about the user's update source, proxy and
++// release channels. Only version identifiers cross this boundary.
++pub async fn remote_versions(dir: &Path, preview: bool) -> Result<Vec<String>> {
++    let working = dir.join("working");
++    let script = working.join("src/launcher_versions.py").canonicalize()?;
++    ensure!(
++        script.starts_with(working.canonicalize()?),
++        "Unexpected version helper path"
++    );
++    let mut cmd = Command::new(dir.join("python/python.exe"));
++    cmd.clear_python_envs();
++    cmd.current_dir(&working)
++        .arg("-B")
++        .arg("-E")
++        .arg("-s")
++        .arg("-X")
++        .arg("utf8")
++        .arg(script)
++        .arg(if preview { "preview" } else { "stable" })
++        .env("PYAPPIFY_PACKAGE_DIR", dir)
++        .env("PYAPPIFY_APP_JSON_PATH", dir.join("app.json"));
++    let mut child = tokio::process::Command::from(cmd);
++    child.creation_flags(0x08000000).kill_on_drop(true);
++    let result = tokio::time::timeout(Duration::from_secs(20), child.output())
++        .await
++        .context("Version check timed out")??;
++    ensure!(
++        result.status.success(),
++        "Update check failed. Check the source and proxy in OK-SP."
++    );
++    let mut tags: Vec<String> = serde_json::from_slice(&result.stdout)?;
++    tags.retain(|tag| TAG.is_match(tag) && (preview || !tag.contains(".dev")));
++    tags.truncate(20);
++    Ok(tags)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    fn test_app() -> App {
++        serde_json::from_str(r#"{"name":"ok-sp","current_version":"v0.2.28","available_versions":["v0.2.28","v0.2.27","v0.2.29.dev1","../test"]}"#).unwrap()
++    }
++
++    #[test]
++    fn relayed_ui_carries_only_the_exact_validated_view_and_update_mode() {
++        fn args(fields: &[&str]) -> Vec<std::ffi::OsString> {
++            fields.iter().copied().map(Into::into).collect()
++        }
++        for target in ["open", "profiles", "v0.2.27", "v0.2.29.dev1"] {
++            let request = Launch::new("AUTO_UPDATE_PRE_RELEASE", target).unwrap();
++            assert_eq!(
++                Launch::decode(&args(&request.relay())).unwrap(),
++                Some(request)
++            );
++        }
++        for invalid in [
++            vec![HANDOFF, "xxx", "profiles"],
++            vec![HANDOFF, "manual", "--task"],
++            vec![HANDOFF, "manual", "v0.2.29", "-t"],
++            vec![HANDOFF, "-r"],
++        ] {
++            assert!(Launch::decode(&args(&invalid)).is_err());
++        }
++        assert!(Launch::decode(&args(&["-t", "1", "-e"])).unwrap().is_none());
++        assert!(native_options(&args(&["-c", "start", "-n", "ok-sp"])));
++        assert!(native_options(&args(&[
++            "--update-method",
++            "manual",
++            "-a",
++            "false"
++        ])));
++        for other in [
++            vec!["-t", "1", "-e", "--headless"],
++            vec!["--daily"],
++            vec!["--child-executor", "abc"],
++            vec!["--self-test"],
++            vec!["--schedule-wake=2026"],
++            vec!["--repair"],
++        ] {
++            assert!(!native_options(&args(&other)));
++        }
++    }
++
++    #[test]
++    fn old_package_metadata_and_the_preview_boundary() {
++        let mut app = test_app();
++        let meta = serde_json::json!({"app":"ok-sp","profile":"Standard","version":"v0.2.28"});
++        app.current_version = Some("v0.2.20".into());
++        app.update_method = "HTTP_PACKAGE:AUTO_UPDATE_PRE_RELEASE".into();
++        restore_preferences(&mut app, &meta).unwrap();
++        assert_eq!(app.current_profile, "Standard");
++        assert_eq!(app.current_version.as_deref(), Some("v0.2.28"));
++        assert_eq!(app.effective_update_method(), "AUTO_UPDATE_PRE_RELEASE");
++        app.update_method = "HTTP_PACKAGE".into();
++        restore_preferences(&mut app, &meta).unwrap();
++        assert_eq!(app.effective_update_method(), "AUTO_UPDATE");
++        let remote = || {
++            [
++                "v0.2.29.dev3",
++                "v0.2.28",
++                "v0.2.28",
++                "v0.2.20",
++                "v0.2.11",
++                "bad",
++            ]
++            .map(str::to_string)
++            .to_vec()
++        };
++        let missing = Path::new("no-local-changelog");
++        assert_eq!(
++            choices(missing, "v0.2.28.dev15", remote(), true),
++            ["v0.2.29.dev3", "v0.2.28", "v0.2.28.dev15"]
++        );
++        assert_eq!(
++            choices(missing, "v0.2.28.dev15", remote(), false),
++            ["v0.2.28", "v0.2.28.dev15"]
++        );
++    }
++
++    #[test]
++    fn allowed_actions_are_version_bound() {
++        let app = test_app();
++        for tag in ["v0.2.27", "v0.2.29.dev1"] {
++            assert_eq!(
++                launch_target(&app, Some("version"), Some(tag)).unwrap(),
++                Some(tag)
++            );
++        }
++        for tag in ["v0.2.28", "v0.2.16", "../test", "--help", ""] {
++            assert!(launch_target(&app, Some("version"), Some(tag)).is_err());
++        }
++        assert!(launch_target(&app, Some("profiles"), Some("v0.2.27")).is_err());
++        assert!(launch_target(&app, Some("version"), None).is_err());
++        assert!(launch_target(&app, Some("execute"), None).is_err());
++        assert!(launch_target(&app, Some("profiles"), None)
++            .unwrap()
++            .is_none());
++        assert!(launch_target(&app, None, None).unwrap().is_none());
++    }
++
++    #[tokio::test]
++    async fn packages_keep_settings_and_only_list_supported_history() {
++        let root = std::env::temp_dir().join(format!(
++            "oksp-launcher-test-{}-{}",
++            std::process::id(),
++            std::time::SystemTime::now()
++                .duration_since(std::time::SystemTime::UNIX_EPOCH)
++                .unwrap()
++                .as_nanos()
++        ));
++        fs::create_dir(&root).unwrap();
++        fs::create_dir(root.join("working")).unwrap();
++        fs::write(root.join("working/CHANGELOG.md"),"## 待发布\n## OK-SP v0.2.30\n## OK-SP v0.2.28\n## OK-SP v0.2.27 — date\n## OK-SP v0.2.27\n## OK-SP v0.2.18.dev5\n## OK-SP v0.2.15\n## OK-SP v0.2.14\n## OK-SP ../test").unwrap();
++        assert_eq!(
++            local_versions(&root, "v0.2.28"),
++            ["v0.2.28", "v0.2.27", "v0.2.15"]
++        );
++        let path = root.join("app.json");
++        fs::write(&path,r#"{"name":"ok-sp","custom":{"id":7824},"current_version":"v0.2.28","update_method":"AUTO_UPDATE","auto_start":false}"#).unwrap();
++        let mut app = test_app();
++        app.auto_start = true;
++        app.update_method = "MANUAL_UPDATE".into();
++        save_preferences(&root, &app).await.unwrap();
++        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
++        assert_eq!(saved["custom"]["id"], 7824);
++        assert_eq!(saved["auto_start"], true);
++        assert_eq!(saved["update_method"], "MANUAL_UPDATE");
++        assert_eq!(saved["current_version"], "v0.2.28");
++        app.name = "other-app".into();
++        assert!(save_preferences(&root, &app).await.is_err());
++        fs::remove_file(root.join("working/CHANGELOG.md")).unwrap();
++        fs::remove_file(path).unwrap();
++        fs::remove_dir(root.join("working")).unwrap();
++        fs::remove_dir(root).unwrap();
++    }
++}
 diff --git a/src-tauri/src/portable.rs b/src-tauri/src/portable.rs
-index 3c3e343..11f7350 100644
+index 3c3e343..cee19d0 100644
 --- a/src-tauri/src/portable.rs
 +++ b/src-tauri/src/portable.rs
-@@ -1,9 +1,31 @@
+@@ -1,9 +1,60 @@
 -//! Portable archives start the bundled interpreter without starting Tauri.
 +//! Interactive HTTP and ZIP installs use Tauri. Tasks still start the bundled interpreter.
++use crate::package_ui::{self, Launch};
  use anyhow::{ensure, Context, Result};
  use pyappify_core::{app::App, path::find_script_or_executable, process::RemovePythonEnvsExt};
  use std::{env, fs, path::Path, process::Command};
@@ -104,177 +835,743 @@ index 3c3e343..11f7350 100644
 +    let mut saved: serde_json::Value = serde_json::from_slice(&data)?;
 +    // Legacy portable builds wrote null for this optional timestamp.
 +    if let Some(fields) = saved.as_object_mut() {
-+        if fields.get("last_start").is_some_and(serde_json::Value::is_null) {
++        if fields
++            .get("last_start")
++            .is_some_and(serde_json::Value::is_null)
++        {
 +            fields.remove("last_start");
 +        }
 +    }
-+    Ok(serde_json::from_value(saved)?)
++    let mut app: App = serde_json::from_value(saved)?;
++    let meta_path = dir.join("pyappify-package.json");
++    if meta_path.is_file() {
++        package_ui::restore_preferences(&mut app, &serde_json::from_slice(&fs::read(meta_path)?)?)?;
++    }
++    Ok(app)
 +}
 +
-+pub fn start_package(dir: &Path, settings: bool) -> Result<()> {
-+    launch(&env::current_exe()?, dir, true, settings)
++pub fn start_package(dir: &Path, method: &str, target: &str) -> Result<()> {
++    let view = Launch::new(method, target)?;
++    launch(
++        &env::current_exe()?,
++        dir,
++        true,
++        Some(view),
++        Vec::new(),
++        false,
++    )
++    .map(|_| ())
++}
++
++// Match app.py: a task without -e starts the interactive assistant. Only
++// one-shot commands have a result for the calling script to wait for.
++fn waits_for_result(args: &[std::ffi::OsString]) -> bool {
++    args.iter().any(|arg| {
++        matches!(
++            arg.to_str(),
++            Some("-e" | "--exit" | "--headless" | "--check-config" | "--self-test")
++        )
++    })
 +}
 +
  pub fn try_launch() -> bool {
      let Ok(exe) = env::current_exe() else {
          return false;
-@@ -13,10 +35,19 @@ pub fn try_launch() -> bool {
+@@ -13,10 +64,38 @@ pub fn try_launch() -> bool {
      };
      let app_dir = root.join("data/apps").join(name);
      let package = app_dir.join("pyappify-package.json").is_file();
 -    if !package && !app_dir.join("pyappify-portable.json").is_file() {
-+    if package && env::args_os().len() == 1 {
++    let args = env::args_os().skip(1).collect::<Vec<_>>();
++    if package && package_ui::native_options(&args) {
 +        return false;
 +    }
-+    let task = env::args_os().skip(1).any(|arg| {
-+        let s = arg.to_string_lossy();
-+        matches!(s.as_ref(), "-t" | "--task" | "--headless" | "--self-test")
-+            || s.starts_with("--schedule-wake=") || s.starts_with("--task=")
-+    });
-+    if !package && !app_dir.join("pyappify-portable.json").is_file()
-+        && !(task && app_dir.join("app.json").is_file()) {
++    let wait = waits_for_result(&args);
++    let task = wait
++        || args.iter().any(|arg| {
++            let s = arg.to_string_lossy();
++            matches!(s.as_ref(), "--task" | "--daily" | "--coffee")
++                || s.starts_with("-t")
++                || s.starts_with("--schedule-wake=")
++                || s.starts_with("--task=")
++        });
++    if !package
++        && !app_dir.join("pyappify-portable.json").is_file()
++        && !(task && app_dir.join("app.json").is_file())
++    {
          return false;
      }
 -    if let Err(error) = launch(&exe, &app_dir, package) {
-+    if let Err(error) = launch(&exe, &app_dir, package, false) {
++    let result = if package {
++        Launch::decode(&args).and_then(|request| launch(&exe, &app_dir, true, request, args, wait))
++    } else {
++        launch(&exe, &app_dir, false, None, args, wait)
++    };
++    let error = match result {
++        Ok(None) => return true,
++        Ok(Some(status)) => std::process::exit(status.code().unwrap_or(1)),
++        Err(error) => error,
++    };
++    if wait {
++        eprintln!("Could not start OK-SP: {error:#}");
++    } else {
          let message = format!("Could not start the portable app.\n\n{error:#}\n\nExtract the complete archive and try again.\0");
          let wide = message.encode_utf16().collect::<Vec<_>>();
          unsafe {
-@@ -32,9 +63,9 @@ pub fn try_launch() -> bool {
-     true
+@@ -27,14 +106,20 @@ pub fn try_launch() -> bool {
+                 MB_OK | MB_ICONERROR,
+             );
+         }
+-        std::process::exit(1);
+     }
+-    true
++    std::process::exit(1);
  }
 
 -fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
-+fn launch(exe: &Path, dir: &Path, package: bool, settings: bool) -> Result<()> {
++fn launch(
++    exe: &Path,
++    dir: &Path,
++    package: bool,
++    view: Option<Launch>,
++    args: Vec<std::ffi::OsString>,
++    wait: bool,
++) -> Result<Option<std::process::ExitStatus>> {
      let state = dir.join("app.json");
 -    let saved: App = serde_json::from_slice(&fs::read(&state).context("Missing app.json")?)?;
 +    let saved = read_saved(dir)?;
      let working = dir.join("working");
      let yaml = working.join("pyappify.yml");
      let config = if yaml.is_file() {
-@@ -96,6 +127,12 @@ fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
+@@ -50,22 +135,46 @@ fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
+         entry.starts_with(working.canonicalize()?) || entry.starts_with(python.canonicalize()?),
+         "Entry point outside the portable app"
+     );
+-    let args = env::args_os().skip(1).collect::<Vec<_>>();
+-    if args.iter().any(|arg| arg == "--repair") {
+-        return repair(exe, dir, &working, &python, package);
++    let relayed = view.is_some() && !args.is_empty();
++    if view.is_none() && args.iter().any(|arg| arg == "--repair") {
++        ensure!(
++            args.len() == 1,
++            "Run --repair separately from task commands"
++        );
++        return repair(exe, dir, &working, &python, package).map(|_| None);
+     }
+     // A plain second launch focuses the running app. Launches with arguments (headless
+     // tasks, other profiles of the same app) always start a new process.
+-    if args.is_empty() && focus_running(&python) {
+-        return Ok(());
++    if (view.is_some() || args.is_empty()) && focus_running(&python) {
++        ensure!(
++            !view.as_ref().is_some_and(|item| item.target != "open"),
++            "Close OK-SP before changing versions or profiles"
++        );
++        return Ok(None);
+     }
+     if profile.is_admin() && unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() } == 0 {
+-        let status = crate::runas::Command::new(exe).args(&args).status()?;
++        ensure!(!relayed, "Administrator access was not granted");
++        let mut elevated = crate::runas::Command::new(exe);
++        if let Some(request) = view {
++            elevated.args(&request.relay());
++        } else {
++            elevated.args(&args);
++        }
++        let status = elevated.status()?;
++        if wait {
++            // The Windows runas helper uses -1 when elevation is cancelled
++            // or no process handle is available. An ordinary nonzero
++            // command result still belongs to the Python task.
++            if status.code() == Some(-1) {
++                eprintln!("Administrator access was cancelled or unavailable");
++            }
++            return Ok(Some(status));
++        }
+         ensure!(
+             status.success(),
+             "Administrator access was cancelled or unavailable"
+         );
+-        return Ok(());
++        return Ok(None);
+     }
+     let mut command = if entry
+         .extension()
+@@ -91,11 +200,23 @@ fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
+             command.env_remove(key);
+         }
+     }
++    for key in [
++        "OKSP_OPEN_UPDATES",
++        "OKSP_NATIVE_PARENT",
++        "OKSP_LAUNCHER_VIEW",
++        "OKSP_LAUNCHER_VERSION",
++        "OKSP_LAUNCHER_METHOD",
++    ] {
++        command.env_remove(key);
++    }
+     if !profile.python_path.is_empty() {
+         command.env("PYTHONPATH", &profile.python_path);
      }
      if package {
          command.env("PYAPPIFY_PACKAGE_DIR", dir);
-+        if args.is_empty() {
-+            command.env("OKSP_NATIVE_PARENT", std::process::id().to_string());
-+            if settings {
-+                command.env("OKSP_OPEN_UPDATES", "1");
-+            }
++        if let Some(request) = &view {
++            request.apply(&mut command);
 +        }
      } else if !dir.join("repo").exists() {
          if let Some(version) = &saved.current_version {
              command
+@@ -103,17 +224,46 @@ fn launch(exe: &Path, dir: &Path, package: bool) -> Result<()> {
+                 .env("PYAPPIFY_APP_STARTING_VERSION", version);
+         }
+     }
++    if view.is_none() {
++        command.args(args);
++    }
+     command
+         .current_dir(&working)
+-        .args(args)
+         .env("PYAPPIFY_APP_JSON_PATH", state)
+         .env("PYAPPIFY_APP_PROFILE", &saved.current_profile)
+         .env("PYAPPIFY_UPGRADEABLE", "0")
+         .env("PYTHONIOENCODING", "utf-8")
+-        .env("PYTHONUNBUFFERED", "1")
+-        .spawn()
+-        .with_context(|| format!("Starting {}", profile.main_script))?;
+-    Ok(())
++        .env("PYTHONUNBUFFERED", "1");
++    let start = || format!("Starting {}", profile.main_script);
++    if wait {
++        command.status().map(Some).with_context(start)
++    } else {
++        command.spawn().with_context(start)?;
++        Ok(None)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::waits_for_result;
++    use std::ffi::OsString;
++
++    #[test]
++    fn only_wait_for_one_shot_commands() {
++        let wait =
++            |args: &[&str]| waits_for_result(&args.iter().map(OsString::from).collect::<Vec<_>>());
++        for flag in ["-e", "--exit", "--headless", "--check-config"] {
++            assert!(wait(&["-t", "1", flag]));
++        }
++        assert!(wait(&["--self-test"]));
++        assert!(wait(&["--daily", "--headless"]));
++        assert!(wait(&["--coffee", "-e"]));
++        assert!(wait(&["--task=vine", "--exit"]));
++        assert!(!wait(&[]));
++        assert!(!wait(&["-t", "1"]));
++        assert!(!wait(&["--schedule-wake=clock"]));
++        assert!(!wait(&["--oksp-native-view", "stable", "open"]));
++    }
+ }
+
+ /// Verify and restore the package's files from its full ZIP with the bundled Python client.
+@@ -148,7 +298,7 @@ fn repair(exe: &Path, dir: &Path, working: &Path, python: &Path, package: bool)
+ }
+
+ /// Bring the main window of a process running this app's interpreter to the front.
+-fn focus_running(python: &Path) -> bool {
++pub fn focus_running(python: &Path) -> bool {
+     use std::os::windows::ffi::OsStringExt;
+     use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 diff --git a/src-tauri/src/utils/window.rs b/src-tauri/src/utils/window.rs
-index b58412b..1b2529f 100644
+index b58412b..9229eff 100644
 --- a/src-tauri/src/utils/window.rs
 +++ b/src-tauri/src/utils/window.rs
-@@ -210,9 +210,9 @@ pub fn update_start_menu_shortcuts(
+@@ -183,9 +183,9 @@ fn write_app_shortcut(
+ pub fn update_start_menu_shortcuts(
+     app_handle: AppHandle,
+     app_name: String,
+-    target_path: PathBuf,
+-    arguments: Option<String>,
+-    working_dir: PathBuf,
++    _target_path: PathBuf,
++    _arguments: Option<String>,
++    _working_dir: PathBuf,
+     icon_path: Option<PathBuf>,
+     run_as_admin: bool,
+ ) -> Result<(), Error> {
+@@ -206,22 +206,28 @@ pub fn update_start_menu_shortcuts(
+         return Err(error.into());
+     }
+
++    let launcher_target = std::env::current_exe()?;
++    let launcher_working_dir = launcher_target
++        .parent()
++        .ok_or_else(|| anyhow::anyhow!("The launcher executable has no parent directory"))?;
++    // The launcher owns the icon even while the working directory is updating.
++    let shortcut_icon = if app_name.eq_ignore_ascii_case("ok-sp") {
++        Some(launcher_target.as_path())
++    } else {
++        icon_path.as_deref()
++    };
+     let shortcut_name = shortcut_display_name(&app_name, run_as_admin);
      let shortcut_path = shortcut_dir.join(format!("{shortcut_name}.lnk"));
      write_app_shortcut(
          &shortcut_path,
 -        &target_path,
 -        arguments,
 -        &working_dir,
-+        &std::env::current_exe()?,
++        &launcher_target,
 +        None,
-+        &std::env::current_dir()?,
++        launcher_working_dir,
          &shortcut_name,
-         icon_path.as_deref(),
+-        icon_path.as_deref(),
++        shortcut_icon,
          run_as_admin,
+     )?;
+
+-    let launcher_target = std::env::current_exe()?;
+-    let launcher_working_dir = launcher_target
+-        .parent()
+-        .ok_or_else(|| anyhow::anyhow!("The launcher executable has no parent directory"))?;
+     let launcher_name = t!("message.app_launcher_name", app_name = app_name).to_string();
+     let launcher_shortcut_path = shortcut_dir.join(format!("{}.lnk", launcher_name));
+     write_app_shortcut(
+@@ -230,7 +236,7 @@ pub fn update_start_menu_shortcuts(
+         None,
+         launcher_working_dir,
+         &launcher_name,
+-        None,
++        Some(&launcher_target),
+         false,
+     )
+ }
 diff --git a/src/App.tsx b/src/App.tsx
-index d6c4996..503b537 100644
+index d6c4996..edbb5d4 100644
 --- a/src/App.tsx
 +++ b/src/App.tsx
-@@ -160,7 +160,7 @@ function App() {
+@@ -22,6 +22,7 @@ import {
+     type AppInfo,
+     type InlineConsoleKind,
+     type InlineUpdateLogState,
++    isHttpPackageUpdateMethod,
+     pickInitialProfile,
+     type StatusState,
+     type VersionChangeRequest,
+@@ -60,6 +61,9 @@ type Page =
+     | 'changeProfile'
+     | 'profileChangeConsole';
+
++const isHttpPackageApp = (app: AppInfo | null | undefined): boolean =>
++    !!app && isHttpPackageUpdateMethod(app.update_method);
++
+ function App() {
+     const {t} = useTranslation();
+     const [app, setApp] = useState<AppInfo | null>(null);
+@@ -154,13 +158,22 @@ function App() {
+         updateStatus({messageLoading: true});
+         await invokeTauriCommandWrapper<void>(
+             'update_app_preferences',
+-            {appName, updateMethod, autoStart},
+-            () => updateStatus({info: t('App settings updated successfully.'), messageLoading: false}),
++            {
++                appName,
++                updateMethod,
++                autoStart,
++            },
++            () => {
++                updateStatus({info: t('App settings updated successfully.'), messageLoading: false});
++                if (isHttpPackageApp(app) && !app?.running && updateMethod && updateMethod !== 'MANUAL_UPDATE') {
++                    void handleCheckForUpdates(appName);
++                }
++            },
+             (errorMessage) => updateStatus({error: `Failed to update ${appName}: ${errorMessage}`, messageLoading: false}),
          );
      };
 
 -    const handleStartApp = async (appName: string) => {
-+    const handleStartApp = async (appName: string, settings = false) => {
++    const handleStartApp = async (appName: string, action?: "profiles" | "version", version?: string) => {
          clearMessages();
          setActionLoading(appName, true);
          setStartingAppName(appName);
-@@ -168,7 +168,7 @@ function App() {
+@@ -168,13 +181,15 @@ function App() {
          setIsStartAppProcessRunning(true);
          setInlineConsoles(prev => ({...prev, [appName]: 'start'}));
 
 -        await invokeTauriCommandWrapper<void>("start_app", {appName}, () => {},
-+        await invokeTauriCommandWrapper<void>("start_app", {appName, settings}, () => {},
-             (errorMessage, rawError) => {
-                 console.error(`Failed to start app ${appName}:`, rawError);
-                 addConsoleLog({message: `ERROR: Failed to start app: ${errorMessage}`, app_name: appName, error: true, finished: true});
-@@ -658,7 +658,7 @@ function App() {
-                         selectedTargetVersion={selectedTargetVersions[app.name] || ''}
-                         onOpenWebsite={handleOpenWebsite}
-                         onPreferenceChange={(updateMethod, autoStart) => handleAppPreferenceChange(app.name, updateMethod, autoStart)}
--                        onStart={() => handleStartApp(app.name)}
-+                        onStart={settings => handleStartApp(app.name, settings)}
-                         onStop={() => handleStopApp(app.name)}
+-            (errorMessage, rawError) => {
+-                console.error(`Failed to start app ${appName}:`, rawError);
+-                addConsoleLog({message: `ERROR: Failed to start app: ${errorMessage}`, app_name: appName, error: true, finished: true});
+-                setIsStartAppProcessRunning(false);
+-            }
+-        );
++        const onStartError = (errorMessage: string, rawError: unknown) => {
++            console.error(`Failed to start app ${appName}:`, rawError);
++            addConsoleLog({message: `ERROR: Failed to start app: ${errorMessage}`, app_name: appName, error: true, finished: true});
++            setIsStartAppProcessRunning(false);
++        };
++        await invokeTauriCommandWrapper<void>("start_app", {appName, action, version}, () => {}, onStartError);
++        setActionLoading(appName, false);
++        setStartingAppName(null);
++        if (version) setSelectedTargetVersions(prev => ({...prev, [appName]: ''}));
+     };
+
+     const handleInstallWithProfile = async (appName: string, profileName: string) => {
+@@ -230,6 +245,11 @@ function App() {
+             }
+             appUpdateStatesRef.current[app.name] = app.update_state;
+             setApp(app);
++            if (isHttpPackageUpdateMethod(app.update_method)) {
++                // Python owns package downloads and rollback confirmations.
++                updateStatus({loading: false});
++                return;
++            }
+             const newSelectedTargets: Record<string, string> = {};
+             const inlineLogUpdates: Record<string, InlineUpdateLogState> = {};
+             if (app.update_state !== 'idle' && app.update_target_version) {
+@@ -345,12 +365,21 @@ function App() {
+         updateStatus({messageLoading: true});
+         setActionLoading(appName, true);
+
+-        await invokeTauriCommandWrapper<void>("delete_app", {appName}, () => {},
+-            (errorMessage, rawError) => {
+-                console.error(`Failed to delete app ${appName}:`, rawError);
+-                updateStatus({error: `Delete app ${appName} failed: ${errorMessage}`});
+-            }
+-        );
++        if (isHttpPackageApp(app)) {
++            await invokeTauriCommandWrapper<void>("manage_package_files", {appName}, () => {},
++                (errorMessage, rawError) => {
++                    console.error(`Failed to open package files for ${appName}:`, rawError);
++                    updateStatus({error: `Open package files for ${appName} failed: ${errorMessage}`});
++                }
++            );
++        } else {
++            await invokeTauriCommandWrapper<void>("delete_app", {appName}, () => {},
++                (errorMessage, rawError) => {
++                    console.error(`Failed to delete app ${appName}:`, rawError);
++                    updateStatus({error: `Delete app ${appName} failed: ${errorMessage}`});
++                }
++            );
++        }
+         updateStatus({messageLoading: false});
+         setActionLoading(appName, false);
+     };
+@@ -391,6 +420,14 @@ function App() {
+         currentAppVersion: string | null,
+         availableVersions: readonly string[] = [],
+     ) => {
++        if (isHttpPackageApp(app)) {
++            if (!targetVersion) {
++                setSelectedTargetVersions(prev => ({...prev, [appName]: ''}));
++                return;
++            }
++            void handleStartApp(appName, "version", targetVersion);
++            return;
++        }
+         setSelectedTargetVersions(p => ({...p, [appName]: targetVersion}));
+         if (!targetVersion) {
+             // Version cleared — hide inline log
+@@ -408,6 +445,10 @@ function App() {
+     };
+
+     const handleConfirmVersionChange = async (params: VersionChangeRequest) => {
++        if (isHttpPackageApp(app)) {
++            await handleStartApp(params.appName, "version", params.version);
++            return;
++        }
+         clearMessages();
+         activeUpdateAppsRef.current.add(params.appName);
+         setActionLoading(params.appName, true);
+@@ -539,13 +580,23 @@ function App() {
+         clearMessages();
+         setActionLoading(appName, true);
+         setCheckingUpdateForApp(appName);
+-        await invokeTauriCommandWrapper<void>("load_app", undefined,
+-            () => updateStatus({info: t("App Refreshed.")}),
+-            (errorMessage, rawError) => {
+-                console.error("Failed to check for updates:", rawError);
+-                updateStatus({error: `Failed to check for updates: ${errorMessage}`});
+-            }
+-        );
++        if (isHttpPackageApp(app)) {
++            await invokeTauriCommandWrapper<void>("refresh_package_versions", {appName},
++                () => updateStatus({info: t("App Refreshed.")}),
++                (errorMessage, rawError) => {
++                    console.error("Failed to refresh package versions:", rawError);
++                    updateStatus({error: `Failed to check for updates: ${errorMessage}`});
++                }
++            );
++        } else {
++            await invokeTauriCommandWrapper<void>("load_app", undefined,
++                () => updateStatus({info: t("App Refreshed.")}),
++                (errorMessage, rawError) => {
++                    console.error("Failed to check for updates:", rawError);
++                    updateStatus({error: `Failed to check for updates: ${errorMessage}`});
++                }
++            );
++        }
+         setActionLoading(appName, false);
+         setCheckingUpdateForApp(null);
+     };
+@@ -568,6 +619,7 @@ function App() {
+         setActionLoading(appName, false);
+     };
+
++    const httpPackage = isHttpPackageApp(app);
+     const isInlineConsoleVisible = currentPage === 'list' && !!app && !!inlineConsoles[app.name];
+     const consolePage = (title: string, appName: string, isProcessing: boolean) => (
+         <ConsolePage title={title} appName={appName} logs={consoleLogs[appName] ?? []} onBack={handleBackFromConsole} isProcessing={isProcessing}/>
+@@ -663,7 +715,8 @@ function App() {
                          onOpenConsole={() => handleOpenRunningAppConsole(app.name)}
                          onInstall={() => handleInstallClick(app)}
+                         onAddDefenderExclusion={() => handleAddDefenderExclusion(app.name)}
+-                        onChangeProfile={() => handleNavigateToChangeProfilePage(app)}
++                        onChangeProfile={() => httpPackage || app.profiles.length < 2
++                            ? handleStartApp(app.name, "profiles") : handleNavigateToChangeProfilePage(app)}
+                         onDelete={() => handleDeleteClick(app.name)}
+                         onOpenSettings={() => setCurrentPage('settings')}
+                         onCheckForUpdates={() => handleCheckForUpdates(app.name)}
+@@ -675,9 +728,20 @@ function App() {
+                     />
+                 )}
+                 <Dialog open={isConfirmDeleteDialogOpen} onClose={handleCancelDelete}>
+-                    <DialogTitle>{t('Confirm Deletion')}</DialogTitle>
+-                    <DialogContent><DialogContentText>{appToDelete && t('Are you sure you want to delete {{appName}}?', {appName: appToDelete})}</DialogContentText></DialogContent>
+-                    <DialogActions><Button onClick={handleCancelDelete}>{t('Cancel')}</Button><Button onClick={handleConfirmDelete} color="error" autoFocus>{t('Delete')}</Button></DialogActions>
++                    <DialogTitle>{httpPackage ? t('Manage Files') : t('Confirm Deletion')}</DialogTitle>
++                    <DialogContent>
++                        <DialogContentText>
++                            {appToDelete && (httpPackage
++                                ? t('Open the {{appName}} folder in Explorer? Your installation and settings will be kept.', {appName: appToDelete})
++                                : t('Are you sure you want to delete {{appName}}?', {appName: appToDelete}))}
++                        </DialogContentText>
++                    </DialogContent>
++                    <DialogActions>
++                        <Button onClick={handleCancelDelete}>{t('Cancel')}</Button>
++                        <Button onClick={handleConfirmDelete} color={httpPackage ? 'primary' : 'error'} autoFocus>
++                            {httpPackage ? t('Open Folder') : t('Delete')}
++                        </Button>
++                    </DialogActions>
+                 </Dialog>
+             </Container>
+         );
 diff --git a/src/AppCard.tsx b/src/AppCard.tsx
-index 818b29c..920906f 100644
+index 818b29c..b81efbc 100644
 --- a/src/AppCard.tsx
 +++ b/src/AppCard.tsx
-@@ -66,7 +66,7 @@ interface AppCardProps {
-     selectedTargetVersion: string;
-     onOpenWebsite: () => void;
-     onPreferenceChange: (updateMethod: string | null, autoStart: boolean | null) => void;
--    onStart: () => void;
-+    onStart: (settings?: boolean) => void;
-     onStop: () => void;
-     onOpenConsole: () => void;
-     onInstall: () => void;
-@@ -115,6 +115,7 @@ export default function AppCard({
+@@ -47,6 +47,8 @@ import {
+     type InlineUpdateLogState,
+     UPDATE_METHOD_OPTIONS,
+     type VersionChangeRequest,
++    getNativeUpdateMethod,
++    isHttpPackageUpdateMethod,
+ } from "./types";
+
+ interface AppCardProps {
+@@ -115,6 +117,8 @@ export default function AppCard({
  }: AppCardProps) {
      const {t} = useTranslation();
 
-+    const httpPackage = app.update_method === 'HTTP_PACKAGE';
++    const httpPackage = isHttpPackageUpdateMethod(app.update_method);
++    const nativeUpdateMethod = httpPackage ? getNativeUpdateMethod(app.update_method) : app.update_method;
      const isEffectivelyInstalling = app.running && !app.installed;
      const persistedActionType = getVersionActionType(
          app.update_target_version ?? '',
-@@ -177,7 +178,7 @@ export default function AppCard({
-                                 ) : (
-                                     <Typography variant="h6" noWrap>{app.name}</Typography>
-                                 )}
--                                {app.installed && !app.running && (
-+                                {!httpPackage && app.installed && !app.running && (
-                                     <FormControlLabel
-                                         sx={{m: 0}}
-                                         control={(
-@@ -228,7 +229,7 @@ export default function AppCard({
-                                     {consoleButton}
-                                 </>
-                             ) : (
--                                <Button variant="contained" color="success" startIcon={actionIcon(<PlayArrow/>)} onClick={onStart} disabled={disableRowActions || !app.current_version}>{t("Start App")}</Button>
-+                                <Button variant="contained" color="success" startIcon={actionIcon(<PlayArrow/>)} onClick={() => onStart()} disabled={disableRowActions || !app.current_version}>{t("Start App")}</Button>
-                             )
-                         ) : isEffectivelyInstalling ? (
-                             consoleButton
-@@ -241,7 +242,7 @@ export default function AppCard({
-                         {app.installed && !app.running && app.profiles?.length > 1 && (
+@@ -238,13 +242,13 @@ export default function AppCard({
+                         {app.show_add_defender && showDefenderButton && (
+                             <Button variant="outlined" color="secondary" size="small" startIcon={isActionLoading && isAddingDefenderExclusion ? <CircularProgress size={16}/> : <Build/>} onClick={onAddDefenderExclusion} disabled={disableRowActions}>{t("Add Defender Exclusion")}</Button>
+                         )}
+-                        {app.installed && !app.running && app.profiles?.length > 1 && (
++                        {app.installed && !app.running && (
                              <Button variant="outlined" color="secondary" size="small" startIcon={actionIcon(<Cached/>)} onClick={onChangeProfile} disabled={disableRowActions}>{t("Change Profile")}</Button>
                          )}
--                        {app.installed && (
-+                        {!httpPackage && app.installed && (
-                             <Tooltip title={t('Delete')}>
+                         {app.installed && (
+-                            <Tooltip title={t('Delete')}>
++                            <Tooltip title={t(httpPackage ? 'Manage Files' : 'Delete')}>
                                  <span>
-                                     <IconButton color="error" onClick={onDelete} disabled={disableRowActions || app.running} sx={outlinedIconButtonSx}>
-@@ -270,7 +271,15 @@ export default function AppCard({
-                             flexDirection: inlineConsoleKind ? 'column' : undefined,
-                         }}
-                     >
--                        {!app.running && (
-+                        {!app.running && httpPackage && (
-+                            <Stack direction="row" spacing={2} sx={{alignItems: 'center'}}>
-+                                <Button variant="outlined" onClick={() => onStart(true)} disabled={disableRowActions}>
-+                                    打开助手更新设置
-+                                </Button>
-+                                <Typography variant="body2">GitHub / Mirror 酱 · 在助手「关于」页选择版本</Typography>
-+                            </Stack>
-+                        )}
-+                        {!app.running && !httpPackage && (
-                             <Stack direction={{xs: 'column', sm: 'row'}} spacing={1} sx={{alignItems: {xs: 'stretch', sm: 'center'}}}>
+-                                    <IconButton color="error" onClick={onDelete} disabled={disableRowActions || app.running} sx={outlinedIconButtonSx}>
++                                    <IconButton aria-label={t(httpPackage ? "Manage Files" : "Delete")} color="error" onClick={onDelete} disabled={disableRowActions || app.running} sx={outlinedIconButtonSx}>
+                                         {actionIcon(<Delete fontSize="small"/>, 18)}
+                                     </IconButton>
+                                 </span>
+@@ -275,7 +279,7 @@ export default function AppCard({
                                  <FormControl size="small" sx={{minWidth: {xs: '100%', sm: 220}}} disabled={disableUpdateControls}>
                                      <InputLabel>{t('Update Method')}</InputLabel>
+                                     <Select
+-                                        value={app.update_method}
++                                        value={nativeUpdateMethod}
+                                         label={t('Update Method')}
+                                         onChange={(event) => onPreferenceChange(event.target.value, null)}
+                                     >
+@@ -284,7 +288,7 @@ export default function AppCard({
+                                         ))}
+                                     </Select>
+                                 </FormControl>
+-                                {otherVersions.length > 0 ? (
++                                {httpPackage || otherVersions.length > 0 ? (
+                                     <FormControl size="small" sx={{minWidth: {xs: '100%', sm: 220}}} disabled={disableUpdateControls}>
+                                         <InputLabel>{t('Change version...')}</InputLabel>
+                                         <Select
+@@ -297,6 +301,7 @@ export default function AppCard({
+                                             onChange={(e) => onSelectVersion(e.target.value)}
+                                         >
+                                             <MenuItem value=""><em>{t('Change version...')}</em></MenuItem>
++                                            {!otherVersions.length && <MenuItem disabled>{t('No other versions found.')}</MenuItem>}
+                                             {otherVersions.map(v => (
+                                                 <MenuItem key={v} value={v}>
+                                                     {v} {t(getVersionChannelLabelKey(v))}
+@@ -328,7 +333,7 @@ export default function AppCard({
+                                 progress={inlineConsoleKind === 'update' ? calculateVersionChangeProgress(logs, isUpdateProcessing) : undefined}
+                                 progressAction={inlineConsoleKind === 'update' ? t(inlineUpdateAction) : undefined}
+                             />
+-                        ) : inlineUpdateEntry && (
++                        ) : !httpPackage && inlineUpdateEntry ? (
+                             <UpdateLogPage
+                                 appName={app.name}
+                                 version={inlineUpdateEntry.version}
+@@ -341,7 +346,7 @@ export default function AppCard({
+                                 onOpenConsole={onOpenUpdateConsole}
+                                 onCancel={onCancelVersionChange}
+                             />
+-                        )}
++                        ) : null}
+                     </Box>
+                 )}
+             </CardContent>
+diff --git a/src/AppIcon.tsx b/src/AppIcon.tsx
+index 11a9936..2d75820 100644
+--- a/src/AppIcon.tsx
++++ b/src/AppIcon.tsx
+@@ -2,6 +2,7 @@
+ import {useEffect, useState} from "react";
+ import {invoke} from "@tauri-apps/api/core";
+ import {Box} from "@mui/material";
++import launcherIcon from "../src-tauri/icons/icon.ico?url";
+
+ // Mirrors icon_mime_type in src-tauri/src/app_service.rs; keep in sync.
+ const ICON_MIME_TYPES: Record<string, string> = {
+@@ -20,8 +21,11 @@ const iconMimeType = (iconPath: string): string | undefined =>
+
+ export default function AppIcon({appName, iconPath}: { appName: string; iconPath: string }) {
+     const [src, setSrc] = useState<string | null>(null);
++    // Keep our avatar visible even on first install or while working/ is replaced.
++    const branded = appName.toLowerCase() === 'ok-sp';
+
+     useEffect(() => {
++        if (branded) return;
+         let disposed = false;
+         let objectUrl: string | null = null;
+         setSrc(null);
+@@ -44,14 +48,15 @@ export default function AppIcon({appName, iconPath}: { appName: string; iconPath
+             disposed = true;
+             if (objectUrl) URL.revokeObjectURL(objectUrl);
+         };
+-    }, [appName, iconPath]);
++    }, [appName, iconPath, branded]);
+
+-    if (!src) return null;
++    const url = branded ? launcherIcon : src;
++    if (!url) return null;
+
+     return (
+         <Box
+             component="img"
+-            src={src}
++            src={url}
+             alt=""
+             sx={{width: 46, height: 46, objectFit: 'contain', flexShrink: 0}}
+         />
+diff --git a/src/i18n.ts b/src/i18n.ts
+index 6905f7c..e1065d6 100644
+--- a/src/i18n.ts
++++ b/src/i18n.ts
+@@ -41,6 +41,9 @@ const resources = {
+             "Starting...": "Starting...",
+             "Install": "Install",
+             "Deleting...": "Deleting...",
++            "Manage Files": "Manage Files",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.",
++            "Open Folder": "Open Folder",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "Are you sure you want to delete {{appName}}? This action cannot be undone.",
+             "Change Profile": "Change Profile",
+             "Changing...": "Changing...",
+@@ -163,6 +166,9 @@ const resources = {
+             "Delete": "删除",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "您确定要删除 {{appName}} 吗？此操作无法撤销。",
+             "Deleting...": "正在删除...",
++            "Manage Files": "管理文件",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "在资源管理器中打开 {{appName}} 所在文件夹？应用和设置都会保留。",
++            "Open Folder": "打开目录",
+             "Change Profile": "切换配置",
+             "Changing...": "正在切换...",
+             "Change version...": "更改版本...",
+@@ -284,6 +290,9 @@ const resources = {
+             "Delete": "刪除",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "您確定要刪除 {{appName}} 嗎？此操作無法復原。",
+             "Deleting...": "正在刪除...",
++            "Manage Files": "管理檔案",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "開啟 {{appName}} 的檔案管理目錄，在系統資料夾中管理應用程式檔案。",
++            "Open Folder": "開啟目錄",
+             "Change Profile": "切換設定檔",
+             "Changing...": "正在切換...",
+             "Change version...": "變更版本...",
+@@ -405,6 +414,9 @@ const resources = {
+             "Delete": "削除",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "{{appName}} を削除してもよろしいですか？この操作は元に戻せません。",
+             "Deleting...": "削除中...",
++            "Manage Files": "ファイル管理",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "{{appName}} のファイル管理フォルダーを開き、システムフォルダー内でファイルを管理します。",
++            "Open Folder": "フォルダーを開く",
+             "Change Profile": "プロファイルを変更",
+             "Changing...": "変更中...",
+             "Change version...": "バージョンを変更...",
+@@ -526,6 +538,9 @@ const resources = {
+             "Delete": "삭제",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "{{appName}}을(를) 삭제하시겠습니까? 이 작업은 되돌릴 수 없습니다.",
+             "Deleting...": "삭제 중...",
++            "Manage Files": "파일 관리",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "{{appName}}의 파일 관리 폴더를 열어 시스템 폴더에서 파일을 관리합니다.",
++            "Open Folder": "폴더 열기",
+             "Change Profile": "프로필 변경",
+             "Changing...": "변경 중...",
+             "Change version...": "버전 변경...",
+@@ -647,6 +662,9 @@ const resources = {
+             "Delete": "Eliminar",
+             "Are you sure you want to delete {{appName}}? This action cannot be undone.": "¿Está seguro de que desea eliminar {{appName}}? Esta acción no se puede deshacer.",
+             "Deleting...": "Eliminando...",
++            "Manage Files": "Administrar archivos",
++            "Open the {{appName}} folder in Explorer? Your installation and settings will be kept.": "Abra la carpeta de administración de archivos de {{appName}} para administrar sus archivos en la carpeta del sistema.",
++            "Open Folder": "Abrir carpeta",
+             "Change Profile": "Cambiar Perfil",
+             "Changing...": "Cambiando...",
+             "Change version...": "Cambiar versión...",
+diff --git a/src/types.ts b/src/types.ts
+index cab2577..148b7f3 100644
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -58,6 +58,25 @@ export const UPDATE_METHOD_OPTIONS = [
+     'AUTO_UPDATE_PRE_RELEASE',
+ ] as const;
+
++const HTTP_PACKAGE_UPDATE_METHOD = 'HTTP_PACKAGE';
++const HTTP_PACKAGE_UPDATE_PREFIX = `${HTTP_PACKAGE_UPDATE_METHOD}:`;
++
++/** Package installs may store a prefixed update method, e.g. HTTP_PACKAGE:AUTO_UPDATE. */
++export const isHttpPackageUpdateMethod = (updateMethod: string | null | undefined): boolean =>
++    updateMethod === HTTP_PACKAGE_UPDATE_METHOD
++    || (updateMethod?.startsWith(HTTP_PACKAGE_UPDATE_PREFIX) ?? false);
++
++/** Returns the native update method with any HTTP package prefix removed. */
++export const getNativeUpdateMethod = (updateMethod: string): string => {
++    if (!isHttpPackageUpdateMethod(updateMethod)) return updateMethod;
++    const nativeMethod = updateMethod.startsWith(HTTP_PACKAGE_UPDATE_PREFIX)
++        ? updateMethod.slice(HTTP_PACKAGE_UPDATE_PREFIX.length)
++        : 'AUTO_UPDATE';
++    return (UPDATE_METHOD_OPTIONS as readonly string[]).includes(nativeMethod)
++        ? nativeMethod
++        : 'AUTO_UPDATE';
++};
++
+ /** The app's current profile if it still exists, else its first profile. */
+ export const pickInitialProfile = (app: AppInfo, fallback: string): string =>
+     app.profiles?.some(p => p.name === app.current_profile)

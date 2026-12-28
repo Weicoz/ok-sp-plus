@@ -78,6 +78,43 @@ class SessionTests(unittest.TestCase):
                 return
         self.fail(f'combo value missing: {value!r}')
 
+    def test_window_enumeration_retry_never_keeps_a_stale_binding(self):
+        panel = FakePanel(self.root)
+        first = (10, 100, 1)
+        changed = (20, 200, 2)
+        self.game_windows.return_value = [(10, first)]
+        view = self.make_sessions(panel)
+        self.select(view.windows, first)
+        self.game_windows.side_effect = sessions.screen.win32api.error(3, 'EnumWindows', 'desktop unavailable')
+        for delay in (3000, 5000, 8000, 8000):
+            view.refresh()
+            self.assertTrue(view.recheck.isActive())
+            self.assertEqual(view.recheck.interval(), delay)
+            self.assertEqual(view.windows.count(), 0)
+            view.switch()
+            self.assertIsNone(panel.next_session)
+            self.assertEqual(panel.close_calls, 0)
+        self.game_windows.side_effect = None
+        self.game_windows.return_value = [(20, changed)]
+        view.recheck.timeout.emit()
+        self.assertFalse(view.recheck.isActive())
+        self.assertEqual(view.window_retry.count, 0)
+        self.assertEqual(view.windows.count(), 2)
+        self.assertEqual(view.windows.itemData(1), changed)
+        self.bind_game.assert_not_called()
+
+    def test_unavailable_desktop_on_first_open_only_retries_the_list(self):
+        panel = FakePanel(self.root)
+        self.game_windows.side_effect = [OSError('unavailable'), []]
+        view = self.make_sessions(panel)
+        self.assertIn('3 秒后自动刷新', view.status.text())
+        self.assertEqual(view.windows.count(), 0)
+        view.refresh()
+        self.assertFalse(view.recheck.isActive())
+        self.assertEqual(view.windows.count(), 1)
+        self.assertIsNone(view.windows.currentData())
+        self.assertEqual(panel.close_calls, 0)
+
     def test_directory_validation_and_containment(self):
         self.assertEqual(sessions.directory(self.root, ''), self.root)
         self.assertEqual(sessions.directory(self.root, None), self.root)

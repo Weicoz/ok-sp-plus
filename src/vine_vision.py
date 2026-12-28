@@ -1,8 +1,11 @@
-"""Read the eight face-up cards at the Chinese 16:9 game table."""
+"""Read the eight- and ten-card hands on a normalized Chinese game table."""
+from dataclasses import dataclass
+from functools import lru_cache
 from project_paths import ASSETS
 import cv2
 import numpy as np
 from vine_rules import Rules,mark_key
+from viewport import task_frame
 
 with np.load(ASSETS / 'vine_hud.npz',allow_pickle=False) as data:
     BANK={k:data[k] for k in data}
@@ -59,7 +62,71 @@ def positions(n=8):
     return [round(351+73.5*j) for j in range(8)]
 
 
-def lifted(g,n=None,verify=None):
+@dataclass(frozen=True)
+class HandLayout:
+    xs:tuple
+    dy:int=0
+
+    @property
+    def shifted(self):
+        return bool(self.dy or self.xs!=tuple(positions(len(self.xs))))
+
+    def align(self,img):
+        return np.roll(img,-self.dy,axis=0) if self.dy else img
+
+    def point(self,j,raised=False):
+        return self.xs[j]+(29 if len(self.xs)==10 else 36),(557 if raised else 588)+self.dy
+
+    def matches(self,other):
+        return (len(self.xs)==len(other.xs) and abs(self.dy-other.dy)<=2
+                and all(abs(x-y)<=2 for x,y in zip(self.xs,other.xs)))
+
+
+# Estimate the geometry from printed ranks only. Use one detector per rank for
+# this inexpensive first pass. The full bank and original suit, strength and
+# runner-up margin checks still have to succeed for every visible face.
+_LOCATORS=tuple(dict(reversed(RANK_TEMPLATES)).values())
+
+
+def hand_layout(g,n=None):
+    n=n or hand_size(g) or 8
+    if g.shape!=(720,1280):return HandLayout(tuple(positions(n)))
+    return _rank_layout(n,g[529:574,320:952].tobytes())
+
+
+@lru_cache(maxsize=2)
+def _rank_layout(n,strip):
+    """Keep just two thin table strips to share detection across frame checks."""
+    xs=tuple(positions(n))
+    base=HandLayout(xs)
+    band=np.frombuffer(strip,np.uint8).reshape(45,632)
+    if band.std()<12:return base
+    scores=None
+    for template in _LOCATORS:
+        found=cv2.matchTemplate(band,template,cv2.TM_CCOEFF_NORMED)
+        if scores is None:scores=found
+        else:np.maximum(scores,found,out=scores)
+    # At 720p the normal 22 x 21 rank starts near (left+2,541).
+    anchors=[]
+    for j,x in enumerate(xs):
+        cx=x+2-320
+        _,q,_,(dx,dy)=cv2.minMaxLoc(scores[:,cx-20:cx+21])
+        if q>=.78:anchors.append((j,dx-20,dy-12))
+    # Up to five cards may be raised. Never fit an arbitrary row of objects.
+    if len(anchors)<max(3,n-5):return base
+    js,dx,dy=np.asarray(anchors).T
+    if max(abs(dx))<=3 and max(abs(dy))<=3:return base
+    if np.ptp(dy)>4:return base
+    y=int(round(np.median(dy)))
+    centered=js-js.mean()
+    slope=float(centered@dx/(centered@centered))
+    offsets=dx.mean()+(np.arange(n)-js.mean())*slope
+    if (abs(slope)>3 or max(abs(offsets))>21 or max(abs(offsets[js]-dx))>2.5):
+        return base
+    return HandLayout(tuple(int(round(x+d)) for x,d in zip(xs,offsets)),y)
+
+
+def lifted(g,n=None,verify=None,*,layout=None):
     # Bright scenery behind the hand can look like a raised card. Require the
     # pale strip immediately to the right of its printed rank as well.
     def raised(x):
@@ -70,19 +137,28 @@ def lifted(g,n=None,verify=None):
         face=g[504:520,x+26:x+50]
         rank=g[506:520,x+1:x+17]
         return face.mean()>185 and face.std()<8 and np.mean(rank<100)>.035
-    n=n or hand_size(g) or 8
+    layout=layout or hand_layout(g,n)
+    g=layout.align(g)
     # Bright scenery and a bright card face can both fool the probe in the
     # eight-card layout too (the reported failure was slot 4, a moon card).
     # Require the raised rank (or its enlarged face) for every table hand.
     # The stamp tray still passes verify=False; its raised layout differs.
     if verify is None:verify=True
-    found=[i for i,x in enumerate(positions(n)) if raised(x)]
+    found=[i for i,x in enumerate(layout.xs) if raised(x)]
     if verify and found:
         # In the tighter 10-card layout the plain brightness probe at slot 8
         # can overlap bright scenery/selection UI. Eight-card hands have the
         # same risk when a bright card face or scenery fills the top strip.
-        found=[i for i in found if _raised_face_ok(g,positions(n)[i])]
+        found=[i for i in found if _raised_face_ok(g,layout.xs[i])
+               and (len(layout.xs)!=8 or not _rank_still_down(g,layout.xs[i]))]
     return tuple(found)
+
+
+def _rank_still_down(g,x):
+    # A bright opponent behind a hand can resemble a raised J. A real lift
+    # moves the printed corner out of its normal band, even on adjacent pairs.
+    _,strength,margin=rank_at(g,x)
+    return (strength>=.76 and margin>=.05) or (strength>=.72 and margin>=.18)
 
 
 def rank_at(g,x):
@@ -90,6 +166,14 @@ def rank_at(g,x):
 
 
 def read_rank(patch):
+    return _rank_pixels(patch.shape,patch.tobytes())
+
+
+@lru_cache(maxsize=24)
+def _rank_pixels(shape,pixels):
+    # The entry and post-hover checks often see identical printed digits.
+    # Match exact grayscale pixels only. Suits and lifts are always read anew.
+    patch=np.frombuffer(pixels,np.uint8).reshape(shape)
     scores={}
     for name,t in RANK_TEMPLATES:
         scores[name]=max(scores.get(name,0.),corr(patch,t))
@@ -145,7 +229,95 @@ def table(g):
     # 火漆印章 template is translucent over the scene and misses at some
     # quality/background combinations, so it must not veto an otherwise
     # confirmed table with the 8/8 hand counter and a sort label present.
-    return hand_size(g)>0 and (match(g,'table') or match(g,'table_suit'))
+    # During the rules sheet fade the underlying ranks can still be legible.
+    # Either anchor blocks cards. Both are required before dismissal in stage().
+    return (hand_size(g)>0 and (match(g,'table') or match(g,'table_suit'))
+            and not match(g,'board') and not match(g,'rules'))
+
+
+@dataclass(frozen=True)
+class HandSpacing:
+    """Negative evidence only. No face values or input targets come from gaps."""
+    state:str
+    count:int=0  # Complete rows only. Zero for partial or ambiguous evidence.
+
+    @property
+    def conflict(self):
+        return self.state in ('count_conflict','offset_conflict')
+
+
+def _face_edges(g):
+    """Measure paired edges of upright faces independently of the rank detector."""
+    # Two disjoint bands through each side of a card. A suit, a rank, or an
+    # isolated line in the background must not count as a complete card edge.
+    def sides(top,bottom):
+        strip=g[top:bottom,300:995].astype(np.int16)
+        delta=np.diff(strip,axis=1)
+        return (((delta>28)&(strip[:,1:]>145)).mean(axis=0)>.70,
+                ((delta< -28)&(strip[:,:-1]>145)).mean(axis=0)>.70)
+    # Both strips stay outside the central suit even at +/-12 px vertical drift.
+    upper,lower=sides(549,560),sides(629,638)
+    def columns(mask):
+        xs=np.flatnonzero(mask)+301
+        return xs[np.diff(xs,prepend=0)>3]
+    left,right=(columns(a&b) for a,b in zip(upper,lower))
+    if not (5<=len(left)<=14 and 5<=len(right)<=14):return ()
+    faces=[]
+    for x in left:
+        j=right.searchsorted(x)
+        if j==len(right):continue
+        end=right[j]
+        if not 50<=end-x<=82:continue
+        # A bright fence or wallpaper has vertical lines but no pair of card
+        # shoulders and bases. Allow the row to move vertically with HUD scale.
+        profile=g[517:670,x+4:end-4].mean(axis=1)
+        slopes=profile[4:]-profile[:-4]
+        a=int(slopes[:39].argmax())
+        b=int(slopes[112:].argmin())+112
+        if slopes[a]<38 or slopes[b]>-38 or not 106<=b-a<=122:continue
+        # Require both pale stock and printed detail. A blank rectangle ruled
+        # with equally spaced black bars is not a second hand-size estimate.
+        top=a+519
+        face=g[top+6:top+33,x+3:end-4]
+        if face.mean()<145 or face.std()<20:continue
+        faces.append((int(x),top,int(end-x)))
+    return faces
+
+
+def hand_spacing(g,layout=None,raised=None):
+    """Veto only a coherent opposing row. Never infer missing card slots."""
+    if g.shape!=(720,1280):return HandSpacing('weak')
+    if match(g,'rules') or match(g,'board'):return HandSpacing('overlay')
+    if not table(g):return HandSpacing('weak')
+    faces=_face_edges(g)
+    if len(faces)<5:return HandSpacing('weak')
+    xs,tops,widths=np.asarray(faces).T
+    if np.ptp(tops)>4 or np.ptp(widths)>7:return HandSpacing('weak')
+    layout=layout or hand_layout(g)
+    if raised is None:raised=lifted(g,layout=layout)
+    if raised:
+        # A lifted card can expose a new seam or obscure both adjacent edges.
+        # Compare only when every remaining slot is visible. Never count a
+        # partial ten-card row as a complete eight-card hand.
+        n=len(layout.xs)
+        indices=[j for j in range(n) if j not in raised]
+        if len(indices)!=len(xs):return HandSpacing('raised')
+    else:
+        n=len(xs)
+        if n not in (8,10):return HandSpacing('weak')
+        indices=list(range(n))
+    base=np.asarray(positions(n))[indices]
+    pitch=np.diff(xs)/np.diff(indices)
+    if (np.max(abs(xs-base))>25 or np.ptp(pitch)>4 or
+            np.max(abs(pitch-(58.9 if n==10 else 73.5)))>4):
+        return HandSpacing('weak')
+    if len(layout.xs)!=n:return HandSpacing('count_conflict',n)
+    offsets=xs-np.asarray(layout.xs)[indices]
+    # A single animated or hovered card can grow past its slot boundary.
+    # Only a systematic shift across the whole visible row can veto a click.
+    if np.all(offsets>=10) or np.all(offsets<=-10):
+        return HandSpacing('offset_conflict',0 if raised else n)
+    return HandSpacing('raised') if raised else HandSpacing('aligned',n)
 
 
 def enlarged_face(img,x,raised):
@@ -163,15 +335,15 @@ def read_hand(img,*,allow_selected=False,known=None):
     g=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
     if not table(g):return ()
     n=hand_size(g)
-    raised=lifted(g)
+    layout=hand_layout(g,n)
+    raised=lifted(g,layout=layout)
     if raised:
         if not allow_selected or len(raised)>5:return ()
-        # With a known hand we already verified these positions before the
-        # click; only the raised-card faces / action-button templates may be
-        # hard to read at other scales. Do not require them again.
+        # Action buttons can fade during a toggle. Check every visible face
+        # even with a known hand so a changed selection cannot pass as stale.
         if known is None and not (match(g,'play',.73) or match(g,'discard',.73)):return ()
     elif not match(g,'empty',.72):return ()
-    return _read_faces(img,g,raised,n,known=known)
+    return _read_faces(img,g,raised,n,known=known,layout=layout)
 
 
 def unraised_cards(img,raised=None):
@@ -185,12 +357,17 @@ def unraised_cards(img,raised=None):
     n=hand_size(g)
     if raised is None:raised=lifted(g)
     if not raised or len(raised)>5 or max(raised)>=n:return ()
-    known=tuple(f'?{j}' for j in range(n))
-    return _read_faces(img,g,raised,n,known=known)
+    return _read_faces(img,g,raised,n,skip_raised=True)
 
 
 def _raised_rank(g,x):
     area=g[482:536,x-28:x+28]
+    return _raised_pixels(area.shape,area.tobytes())
+
+
+@lru_cache(maxsize=12)
+def _raised_pixels(shape,pixels):
+    area=np.frombuffer(pixels,np.uint8).reshape(shape)
     scores={}
     for name,templates in RAISED_RANKS:
         scores[name]=max(float(cv2.matchTemplate(area,t,cv2.TM_CCOEFF_NORMED).max())
@@ -210,17 +387,16 @@ def _raised_face_ok(g,x):
     return strength>=.72 and margin>=.04
 
 
-def _read_faces(img,g,raised,n=None,known=None):
+def _read_faces(img,g,raised,n=None,known=None,*,layout=None,skip_raised=False):
     n=n or hand_size(g) or 8
-    if known is not None and len(known)!=n:known=None
-    xs=positions(n)
+    if known is not None and len(known)!=n:return ()
+    layout=layout or hand_layout(g,n)
+    img,g=layout.align(img),layout.align(g)
+    xs=layout.xs
     cards=[]
     for j,x in enumerate(xs):
-        if known is not None and j in raised:
-            # Selected cards can be enlarged/hovered beyond the raised
-            # templates. Their slot is already verified by lifted(); reuse the
-            # face read before the click so one bad crop cannot lose the hand.
-            cards.append(known[j])
+        if skip_raised and j in raised:
+            cards.append(f'?{j}')
             continue
         if j in raised and n==10:
             # On a 10-card hand a lifted card is wider and shifts up/left.
@@ -246,7 +422,15 @@ def _read_faces(img,g,raised,n=None,known=None):
             if g[539:562,x+3:x+25].mean()<155:return ()
             rank,strength,margin=rank_at(g,x)
             suit=suit_at(img,x)
-        if not suit or strength<.76 or margin<.05:return ()
+        rank_ok=strength>=.76 and margin>=.05
+        if not suit or not rank_ok:
+            # Hover can obscure part of a raised face. Only reuse an earlier
+            # read if the visible part still agrees with it.
+            if known is None or j not in raised:return ()
+            old=known[j]
+            if (suit and suit!=old[-1]) or (rank_ok and rank!=old[:-1]):return ()
+            cards.append(old)
+            continue
         cards.append(rank+suit)
     # Colour changes can leave two identical cards in separate slots.
     return tuple(cards)
@@ -291,9 +475,11 @@ def stamp_cards(img,g):
 
 
 def quill_marks(g,cards):
-    raised=lifted(g)
+    layout=hand_layout(g,len(cards))
+    raised=lifted(g,layout=layout)
+    g=layout.align(g)
     marks={}
-    for j,x in enumerate(positions(len(cards))):
+    for j,x in enumerate(layout.xs):
         if j in raised or hovered(g,x):
             face=enlarged_face(g,x,j in raised)
             patch=face[12:47,29:75]
@@ -425,6 +611,32 @@ def shop_refresh(v,img):
     return False
 
 
+def refresh_price(v,img):
+    """Read the small cost to the left of 更换, never an item price or count."""
+    digits=getattr(v,'read_digits',None)
+    if not callable(digits) or img is None or img.shape[:2]!=(720,1280):return None
+    # Use both the whole counter and a tighter inset. A transient, clipped
+    # or two-digit price must not be authorized by a single recognized digit.
+    wide=digits(img[630:661,404:432])
+    if wide!='4' or digits(img[633:657,408:427])!=wide:return None
+    return 4
+
+
+def align_rules_panel(native,hud):
+    """The 牌型 sheet is centred as a unit. Its dismiss prompt stays at the bottom."""
+    h=hud.shape[0]
+    offset=(native.shape[0]-h)//2
+    center=native[offset:offset+h]
+    g=cv2.cvtColor(task_frame(center),cv2.COLOR_BGR2GRAY)
+    if not (match(g,'rules') and match(g,'board')):return hud
+    # The global HUD warp would compress several score rows. Keep the original
+    # footer and its input coordinates, including for delayed click checks.
+    top,bottom=round(h*144/720),round(h*560/720)
+    result=hud.copy()
+    result[top:bottom]=center[top:bottom]
+    return result
+
+
 def levels(v,img):
     from vine_rules import BASE
     tokens=v.words(img,520,210,752,552,.72,2.8)
@@ -435,8 +647,21 @@ def levels(v,img):
         multi=[int(t) for t,x,h in tokens if abs(h-y)<11 and abs(x-698)<31 and t.isdigit()]
         if len(chips)==1 and BASE[name][0]<=chips[0]<1000:
             if len(multi)==1 and BASE[name][1]<=multi[0]<200:out[name]=(chips[0],multi[0])
-            elif chips[0]!=BASE[name][0]:
+            elif chips[0]==BASE[name][0]:
+                # The detector sometimes skips a single digit. A crop may
+                # confirm the base pair only, never infer an upgrade.
                 r=round(y)
+                if not multi and v.read_digits(img[r-10:r+10,680:718])==str(BASE[name][1]):
+                    out[name]=BASE[name]
+            else:
+                r=round(y)
+                # The detector can skip an upgraded single digit as well
+                # (e.g. 双发 80 × 6). Require a high-confidence local read.
+                if not multi:
+                    text=v.read_digits(img[r-10:r+10,680:718])
+                    if text and text.isdecimal() and BASE[name][1]<int(text)<200:
+                        out[name]=(chips[0],int(text))
+                        continue
                 for left,right,scale in ((665,733,5),(650,747,2),(650,747,3.5),(650,747,3)):
                     txt=v.words(img,left,r-17,right,r+17,.72,scale)
                     if (len(txt)==1 and txt[0][0].isdigit() and abs(txt[0][1]-699)<15

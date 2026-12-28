@@ -8,7 +8,9 @@ import json
 from PySide6.QtCore import QObject, Qt, Slot
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import ComboBox, SpinBox
+from shiboken6 import isValid as _qt_is_valid
 
+import i18n
 from config_store import atomic_write_text
 from training_batch import TrainingBatch, TrainingProgress, WEEKLY
 from silver_match import BY_ITEM, ITEMS, ROLES, TARGETS
@@ -86,6 +88,8 @@ class TrainingGoals(QObject):
         self.last_spent=0
         self._active=None
         self._page=None
+        self._stock_raw='仅识别当前选中材料，不自动使用。'
+        self._weekly_raw='请打开任一周本的难度页。读取后同步两个周本，不会进入战斗。'
         self._account_uid=self.server.uid
         self.load()
 
@@ -413,7 +417,7 @@ class TrainingGoals(QObject):
             self.needs_recheck=True
             self.pending=prior
             if self._page is not None:
-                self.summary_label.setText('无法保存核对结果，请检查文件夹写入权限后再试。')
+                self.summary_label.setText(i18n.t('无法保存核对结果，请检查文件夹写入权限后再试。'))
             return
         self._refresh()
 
@@ -464,43 +468,59 @@ class TrainingGoals(QObject):
                     ids=TARGETS[title]
                     self.add_goal(title,item=ids[0] if len(ids)==1 else '')
 
+    def _set_stock_status(self,text):
+        self._stock_raw=text
+        if self._page is not None and _qt_is_valid(self.stock_status):
+            self.stock_status.setText(i18n.translate_event(text))
+
+    def _set_weekly_status(self,text):
+        self._weekly_raw=text
+        if self._page is not None and _qt_is_valid(self.weekly_status):
+            self.weekly_status.setText(i18n.translate_event(text))
+
+    def _retranslate(self):
+        if self._page is None or not _qt_is_valid(self._page):return
+        self._refresh()
+        self.stock_status.setText(i18n.translate_event(self._stock_raw))
+        self.weekly_status.setText(i18n.translate_event(self._weekly_raw))
+
     def _scan_weekly(self,*_):
         if self.account_uid:return
         worker=getattr(self.panel,'worker',None)
         if (worker is None or self._active is not None or worker.live or worker.preparing
                 or worker.probe or getattr(worker,'inventory_scanning',False)):
-            self.weekly_status.setText('请先暂停任务，等待其他识别完成。')
+            self._set_weekly_status('请先暂停任务，等待其他识别完成。')
             return
-        self.weekly_status.setText('正在核对周本难度页的剩余领奖次数…')
+        self._set_weekly_status('正在核对周本难度页的剩余领奖次数…')
         worker.probe='weekly_quota'
 
     @Slot(object)
     def preview_weekly(self,result):
         if self._page is None or self.account_uid:return
         if not result or self._active is not None or not self._page.isEnabled():
-            self.weekly_status.setText('未更新次数。请暂停任务，停在任一周本的难度页再试。')
+            self._set_weekly_status('未更新次数。请暂停任务，停在任一周本的难度页再试。')
             return
         name,_,remaining=result
         if name not in GROUPS[WEEKLY] or type(remaining)!=int or not 0<=remaining<=WEEKLY_LIMIT:return
         status=f'{name} · 本周剩余 {remaining}/3 次'
         if not self.weekly_spins:
-            self.weekly_status.setText(status+' · 尚未添加周本目标')
+            self._set_weekly_status(status+' · 尚未添加周本目标')
             return
         old=self._weekly_remaining()
         old_week=self.quota_week
         self.quota_week=self.server.week_start()
         self._sync_weekly(remaining)
         if self.save():
-            self.weekly_status.setText(status+' · 已同步全部周本目标')
+            self._set_weekly_status(status+' · 已同步全部周本目标')
         else:
             self.quota_week=old_week
             self._sync_weekly(old)
-            self.weekly_status.setText('无法保存剩余次数，已保留原值。')
+            self._set_weekly_status('无法保存剩余次数，已保留原值。')
         self._refresh()
 
     def _scan(self,*_,batch=False):
         if getattr(self.panel,'child_mode',False):
-            self.stock_status.setText('手动读取背包需要在独立桌面内操作。')
+            self._set_stock_status('手动读取背包需要在独立桌面内操作。')
             return
         if self.account_uid:return
         self.candidate=None
@@ -508,20 +528,20 @@ class TrainingGoals(QObject):
         worker=getattr(self.panel,'worker',None)
         if (worker is None or self._active is not None or worker.live or worker.preparing
                 or worker.probe or getattr(worker,'inventory_scanning',False)):
-            self.stock_status.setText('请先暂停任务再读取背包。')
+            self._set_stock_status('请先暂停任务再读取背包。')
             return
         if batch:
             items=tuple(dict.fromkeys(g.item for _,g in self.candidates() if g.item))
             if not items:
-                self.stock_status.setText('请先为启用的目标选择图鉴材料。')
+                self._set_stock_status('请先为启用的目标选择图鉴材料。')
                 return
-            self.stock_status.setText('正在逐格核对养成材料，按 F8 停止…')
+            self._set_stock_status('正在逐格核对养成材料，按 F8 停止…')
             worker.inventory_items=items
             worker.inventory_version=getattr(worker,'version',0)
             worker.inventory_scanning=True
             worker.probe='inventory_scan'
         else:
-            self.stock_status.setText('正在读取背包右侧的材料名称和数量…')
+            self._set_stock_status('正在读取背包右侧的材料名称和数量…')
             worker.probe='inventory'
 
     @Slot(object)
@@ -536,17 +556,17 @@ class TrainingGoals(QObject):
             self.candidate=result
             self.use_count.setEnabled(bool(result))
             text='、'.join(f'{ITEMS[k]} × {n}' for k,n in result.items())
-            self.stock_status.setText(f'已核对 {len(result)}/{len(wanted)} 种 · '+(text or '请打开背包的养成材料页重试'))
+            self._set_stock_status(f'已核对 {len(result)}/{len(wanted)} 种 · '+(text or '请打开背包的养成材料页重试'))
             return
         self.candidate=result
         self.use_count.setEnabled(bool(result))
         if not result:
-            self.stock_status.setText('未核实材料和数量，请在背包中选中对应材料或手动录入。')
+            self._set_stock_status('未核实材料和数量，请在背包中选中对应材料或手动录入。')
             return
         item,count=result
         matches=sum(g.item==item for g in self.goals)
         target=f'更新 {matches} 项' if matches else '新增未设目标数量的记录'
-        self.stock_status.setText(f'{ITEMS[item]} × {count} · {BY_ITEM[item]} · {target}')
+        self._set_stock_status(f'{ITEMS[item]} × {count} · {BY_ITEM[item]} · {target}')
 
     def _use_count(self,*_):
         if not self.candidate or self._active is not None or self.account_uid:return
@@ -556,11 +576,11 @@ class TrainingGoals(QObject):
             self.goals=[replace(g,actual=stock[g.item]) if g.item in stock else g for g in old]
             if not self.save():
                 self.goals=old
-                self.stock_status.setText('无法保存扫描结果，已保留原库存。')
+                self._set_stock_status('无法保存扫描结果，已保留原库存。')
                 return
             self.candidate=None
             self.use_count.setEnabled(False)
-            self.stock_status.setText(f'已更新 {len(stock)} 种材料，未识别的材料保留原库存。')
+            self._set_stock_status(f'已更新 {len(stock)} 种材料，未识别的材料保留原库存。')
             self._rebuild_goals()
             self._refresh()
             return
@@ -575,7 +595,7 @@ class TrainingGoals(QObject):
         saved=self.save()
         self.candidate=None
         self.use_count.setEnabled(False)
-        self.stock_status.setText(f'已填入 {ITEMS[item]} × {count}' if saved else '仅本次生效，未能写入配置')
+        self._set_stock_status(f'已填入 {ITEMS[item]} × {count}' if saved else '仅本次生效，未能写入配置')
         self._rebuild_goals()
         self._refresh()
 
@@ -600,17 +620,18 @@ class TrainingGoals(QObject):
         role_row=layout(None,True,gap=8)
         box.addLayout(role_row)
         self.role_combo=ComboBox()
-        self.role_combo.setFixedWidth(236)
-        self.role_combo.addItem('全部目标 · 按列表顺序',userData='')
-        for rid,r in ROLES.items():
-            self.role_combo.addItem(r['name']+' · '+r['alias'],userData=rid)
+        self.role_combo.setMinimumWidth(236)
+        role_entries=[('全部目标 · 按列表顺序','')]+[(r['name']+' · '+r['alias'],rid) for rid,r in ROLES.items()]
+        for title,rid in role_entries:
+            self.role_combo.addItem(i18n.t(title),userData=rid)
             if rid==self.role:self.role_combo.setCurrentIndex(self.role_combo.count()-1)
+        i18n.bind_combo(self.role_combo,role_entries)
         self.role_combo.currentIndexChanged.connect(self._choose_role)
         role_row.addWidget(self.role_combo)
         self.add_role=Button('secondary','补齐角色目标',None,self._add_role,32)
         role_row.addWidget(self.add_role)
         role_row.addStretch()
-        self.role_status=label('',13,wrap=True)
+        self.role_status=label('',13,wrap=True,tr=False)
         box.addWidget(self.role_status)
         auto=layout(None,True,gap=8)
         box.addLayout(auto)
@@ -624,7 +645,7 @@ class TrainingGoals(QObject):
         self.read_all=Button('secondary','扫描目标库存',None,lambda *_:self._scan(batch=True),32)
         stock.addWidget(self.read_one)
         stock.addWidget(self.read_all)
-        self.stock_status=label('仅识别当前选中材料，不自动使用。',13,wrap=True)
+        self.stock_status=label(i18n.t(self._stock_raw),13,wrap=True,tr=False)
         stock.addWidget(self.stock_status,1)
         self.use_count=Button('secondary','确认填入',None,self._use_count,32)
         self.use_count.setEnabled(False)
@@ -633,15 +654,15 @@ class TrainingGoals(QObject):
         box.addLayout(weekly)
         self.read_weekly=Button('secondary','读取周本次数',None,self._scan_weekly,32)
         weekly.addWidget(self.read_weekly)
-        self.weekly_status=label('请打开任一周本的难度页。读取后同步两个周本，不会进入战斗。',13,wrap=True)
+        self.weekly_status=label(i18n.t(self._weekly_raw),13,wrap=True,tr=False)
         weekly.addWidget(self.weekly_status,1)
         self.hint_label=label(MANUAL_HINT,13,True,ink='danger',wrap=True)
         box.addWidget(self.hint_label)
-        self.drop_status=label('',13,wrap=True)
+        self.drop_status=label('',13,wrap=True,tr=False)
         box.addWidget(self.drop_status)
         status=layout(None,True,gap=10)
         box.addLayout(status)
-        self.summary_label=label('',13,True,wrap=True)
+        self.summary_label=label('',13,True,wrap=True,tr=False)
         status.addWidget(self.summary_label,1)
         self.needs_button=Button('secondary','已核对库存',None,self._confirm_clicked,32)
         status.addWidget(self.needs_button)
@@ -656,25 +677,27 @@ class TrainingGoals(QObject):
         self.goals_layout=layout(self.goals_box,margins=(12,10,12,10),gap=8)
         self._rebuild_goals()
         self._refresh()
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
 
     def _refresh(self):
         if self._page is None:return
-        self.drop_status.setText(self.drop_report)
+        self.drop_status.setText(i18n.translate_event(self.drop_report))
         self.drop_status.setVisible(bool(self.drop_report))
         for widget in (self.read_one,self.read_all,self.read_weekly):
             widget.setEnabled(not self.account_uid and self._active is None)
         if self.account_uid:
-            self.stock_status.setText('绑定或轮换账号仅在核对 UID 后自动读取，不能从当前窗口手动导入。')
-            self.weekly_status.setText('进本前自动核对账号的共享次数。')
+            self._set_stock_status('绑定或轮换账号仅在核对 UID 后自动读取，不能从当前窗口手动导入。')
+            self._set_weekly_status('进本前自动核对账号的共享次数。')
         for spin in self.weekly_spins:
             blocked=spin.blockSignals(True)
             spin.setValue(self._weekly_remaining())
             spin.blockSignals(blocked)
         self.add_role.setEnabled(bool(self.role) and self._active is None)
-        self.role_status.setText(('仅规划 '+'、'.join(ROLES[self.role]['targets'])+
+        self.role_status.setText(i18n.translate_event('仅规划 '+'、'.join(ROLES[self.role]['targets'])+
             '。先刷周本，普通本按缺口所需份数从多到少刷，共用每日体力上限。')
-            if self.role else '选择角色后可按 SilverWiki 图鉴补齐潜质、手法和周本目标，新增目标默认数量为 0。')
-        self.summary_label.setText(self.summary())
+            if self.role else i18n.t('选择角色后可按 SilverWiki 图鉴补齐潜质、手法和周本目标，新增目标默认数量为 0。'))
+        self.summary_label.setText(i18n.translate_event(self.summary()))
         if self.panel is not None and hasattr(self.panel,'suite') and hasattr(self.panel,'training_preview'):
             self.panel.training_preview()
         self.needs_button.setEnabled(bool(self.needs_recheck))
@@ -704,11 +727,14 @@ class TrainingGoals(QObject):
         top=layout(None,True,gap=8)
         box.addLayout(top)
         combo=ComboBox()
-        combo.setFixedWidth(300)
+        combo.setMinimumWidth(300)
         selected=0
+        option_entries=[]
         for i,(title,group,name) in enumerate(OPTIONS):
-            combo.addItem(title,userData=(group,name))
+            combo.addItem(i18n.t(title),userData=(group,name))
+            option_entries.append((title,(group,name)))
             if (group,name)==(goal.group,goal.name):selected=i
+        i18n.bind_combo(combo,option_entries)
         combo.setCurrentIndex(selected)
         combo.currentIndexChanged.connect(lambda _=0,i=index,c=combo:self._choose_dungeon(i,c))
         top.addWidget(combo,1)
@@ -717,18 +743,19 @@ class TrainingGoals(QObject):
         top.addWidget(label('启用',13))
         top.addWidget(enabled)
         remove=Button('small','移除',None,lambda *_,i=index:self.remove_goal(i),30)
-        remove.setFixedWidth(64)
+        remove.setMinimumWidth(64)
         top.addWidget(remove)
         if goal.name in TARGETS:
             row=layout(None,True,gap=8)
             box.addLayout(row)
             row.addWidget(caption('图鉴材料'))
             items=ComboBox()
-            items.setFixedWidth(235)
-            items.addItem('手动记录 · 未绑定材料',userData='')
-            for key in TARGETS[goal.name]:
-                items.addItem(ITEMS[key],userData=key)
+            items.setMinimumWidth(235)
+            item_entries=[('手动记录 · 未绑定材料','')]+[(ITEMS[key],key) for key in TARGETS[goal.name]]
+            for title,key in item_entries:
+                items.addItem(i18n.t(title),userData=key)
                 if key==goal.item:items.setCurrentIndex(items.count()-1)
+            i18n.bind_combo(items,item_entries)
             items.currentIndexChanged.connect(lambda _,i=index,c=items:self._change_goal(i,item=c.currentData() or ''))
             row.addWidget(items)
             row.addWidget(label('切换材料后请重新填写库存、目标和保底。',12,ink='dim',wrap=True),1)
@@ -748,7 +775,7 @@ class TrainingGoals(QObject):
                 self.weekly_spins.append(spin)
             spin.setRange(lo,hi)
             spin.setValue(value)
-            spin.setFixedWidth(104)
+            spin.setMinimumWidth(104)
             spin.valueChanged.connect(lambda v,i=index,f=field:self._change_value(i,f,v))
             cell.addWidget(spin)
             bottom.addLayout(cell)

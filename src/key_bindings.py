@@ -8,7 +8,9 @@ import json
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import ComboBox
+from shiboken6 import isValid as _qt_is_valid
 
+import i18n
 from config_store import atomic_write_text
 from panel_kit import Button, caption, label, layout, rule, scroll, surface
 
@@ -168,6 +170,7 @@ class KeyBindings:
         self._page=None
         self.combos={}
         self.status_label=None
+        self._status_raw=''
         self.load()
 
     @property
@@ -234,8 +237,13 @@ class KeyBindings:
         apply_bindings(self.bindings)
 
     def _message(self,text):
-        if self.status_label is not None:
-            self.status_label.setText(text)
+        self._status_raw=text
+        if self.status_label is not None and _qt_is_valid(self.status_label):
+            self.status_label.setText(i18n.translate_event(text))
+
+    def _retranslate(self):
+        if self.status_label is not None and _qt_is_valid(self.status_label) and self._status_raw:
+            self.status_label.setText(i18n.translate_event(self._status_raw))
 
     def _sync(self):
         for action,combo in self.combos.items():
@@ -288,11 +296,13 @@ class KeyBindings:
             line=layout(holder,True,(2,8,2,8),12)
             texts=layout(None,gap=1)
             texts.addWidget(label(LABELS[action],14,True))
-            texts.addWidget(caption(f'默认 {DEFAULTS[action]}'))
+            default_cap=caption(tr=False)
+            i18n.bind_attr(default_cap,'setText','默认 {key}',key=DEFAULTS[action])
+            texts.addWidget(default_cap)
             line.addLayout(texts,1)
             combo=ComboBox()
-            combo.setFixedWidth(160)
-            combo.setAccessibleName(LABELS[action])
+            combo.setMinimumWidth(160)
+            i18n.bind_attr(combo,'setAccessibleName',LABELS[action])
             for key in OPTIONS:
                 combo.addItem(key)
             combo.setCurrentIndex(OPTIONS.index(self.bindings[action]))
@@ -303,7 +313,10 @@ class KeyBindings:
             rows_box.addWidget(holder)
         footer=layout(None,True,gap=10)
         body.addLayout(footer)
-        self.status_label=caption('修改会立即生效并保存到本地。')
+        self._status_raw='修改会立即生效并保存到本地。'
+        self.status_label=caption(i18n.t(self._status_raw),tr=False)
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
         footer.addWidget(self.status_label,1)
         self.reset_button=Button('secondary','恢复默认',None,self._reset_clicked,32)
         footer.addWidget(self.reset_button)

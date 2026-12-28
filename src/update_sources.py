@@ -4,20 +4,141 @@ The default PyAppify planner merges sources, including on CDK failure. Keep it
 for automatic mode. Explicit choices only prepare one verified package for
 the existing PyAppify applier, without changing the user's saved source.
 """
+from collections import deque
+from contextlib import contextmanager, nullcontext
+from http.client import HTTPResponse
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import threading
+from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import urlencode, quote, urlsplit
 import zipfile
 
 import pyappify
+import update_proxy
 from pyappify import package_update as pu, package_apply
 
 _download_lock = threading.Lock()
+
+
+class DownloadProgress:
+    """One job's byte counters. Only the UI samples them, never per-chunk signals."""
+    def __init__(self, clock=monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._samples = deque()
+        self._done = self._total = 0
+        self._phase = 'connecting'
+
+    def begin(self, total=0):
+        # A failed range attempt or a source change starts a different payload.
+        with self._lock:
+            self._phase = 'downloading'
+            self._done, self._total = 0, max(0, total)
+            self._samples.clear()
+            self._samples.append((self._clock(), 0))
+
+    def received(self, done, total=None):
+        with self._lock:
+            self._done = done
+            if total is not None:
+                self._total = total
+
+    def verifying(self):
+        with self._lock:
+            self._phase = 'verifying'
+
+    def snapshot(self):
+        with self._lock:
+            speed = None
+            if self._phase == 'downloading':
+                now = self._clock()
+                # Keep a two-second window, including ticks with no new bytes.
+                while len(self._samples) > 1 and self._samples[1][0] <= now - 2:
+                    self._samples.popleft()
+                start, baseline = self._samples[0]
+                if now - start >= .1:
+                    speed = (self._done - baseline) / (now - start)
+                if now > self._samples[-1][0]:
+                    self._samples.append((now, self._done))
+            return self._phase, self._done, self._total, speed
+
+    def wrap(self, response):
+        return _ProgressResponse(response, self)
+
+
+class _ProgressResponse:
+    """PyAppify 1.0.29 streams packages with read(CHUNK), metadata with read()."""
+    def __init__(self, response, progress):
+        self.response = response
+        self.progress = progress
+        self.done = None
+
+    def __getattr__(self, name):
+        return getattr(self.response, name)
+
+    def __enter__(self):
+        self.response.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.response.__exit__(*args)
+
+    def read(self, size=None):
+        if size != pu.CHUNK:
+            return self.response.read() if size is None else self.response.read(size)
+        if self.done is None:
+            self.done = 0
+            self.progress.begin(int(self.response.headers.get('Content-Length') or 0))
+        # On slow links let real HTTP streams report the first available bytes
+        # without waiting to fill a 256 KiB buffer. PyAppify still hashes each read.
+        read = self.response.read1 if isinstance(self.response, HTTPResponse) else self.response.read
+        data = read(size)
+        if data:
+            self.done += len(data)
+            self.progress.received(self.done)
+        else:
+            self.progress.verifying()
+        return data
+
+
+@contextmanager
+def _range_progress(cancel, progress):
+    # The pinned planner does not pass RemoteFile's progress argument. Scope
+    # its callback to this job under _download_lock, including parallel fetches.
+    ranges = pu.package_range
+    original = ranges.RemoteFile
+
+    class TrackedRemote(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.tracked = self.exit_event is cancel and self.progress is None
+            if self.tracked:
+                progress.begin()
+                self.progress = progress.received
+
+        def prefetch(self, spans, workers=1):
+            # The first requests read the ZIP directory and manifest. Only the
+            # final prefetch knows the changed spans, some already cached.
+            planned = self.tracked and workers == ranges.WORKERS
+            if planned:
+                spans = list(spans)
+                needed = sum(b-a for a,b in spans if self._covering(a,b) is None)
+                progress.received(self.fetched, self.fetched + needed)
+            super().prefetch(spans, workers)
+            if planned:
+                progress.verifying()
+
+    ranges.RemoteFile = TrackedRemote
+    try:
+        yield
+    finally:
+        if ranges.RemoteFile is TrackedRemote:
+            ranges.RemoteFile = original
 
 
 class InstallPathError(RuntimeError):
@@ -95,6 +216,11 @@ def mirror_query(source, current, cdk, timeout):
 
 def versions(preview, timeout, cancel, source=None):
     source = source or selected()
+    with nullcontext() if source == "mirrorchyan" else update_proxy.github_requests():
+        return _versions(preview,timeout,cancel,source)
+
+
+def _versions(preview, timeout, cancel, source):
     if source == "mirrorchyan":
         try:
             _, package, entry = source_config(source)
@@ -114,7 +240,7 @@ def versions(preview, timeout, cancel, source=None):
                                  timeout=timeout, exit_event=cancel)
 
 
-def download(version, timeout, cancel, source=None):
+def download(version, timeout, cancel, source=None, *, progress=None):
     # Cancelled workers can still be unwinding a socket read. Never let their
     # cleanup remove a subsequent attempt's ZIP or job.
     while not _download_lock.acquire(timeout=.1):
@@ -123,13 +249,17 @@ def download(version, timeout, cancel, source=None):
     try:
         if cancel.is_set():
             raise InterruptedError
-        return _download(version, timeout, cancel, source)
+        source = source or selected()
+        automatic = source not in ('github', 'mirrorchyan')
+        ranges = _range_progress(cancel, progress) if automatic and progress else nullcontext()
+        with update_proxy.github_requests(github=source != 'mirrorchyan',
+                                          wrap=progress.wrap if progress else None), ranges:
+            return _download(version, timeout, cancel, source)
     finally:
         _download_lock.release()
 
 
 def _download(version, timeout, cancel, source):
-    source = source or selected()
     if source not in ("mirrorchyan","github"):
         return pu.update_to_version(version, timeout=timeout, exit_event=cancel, start=False)
     try:
