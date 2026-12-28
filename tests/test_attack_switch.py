@@ -89,6 +89,105 @@ class AttackSwitchTests(unittest.TestCase):
         self.assertEqual(len(self.messages(actions.wc.WM_ACTIVATEAPP)),2)
         actions.send.assert_not_called()
 
+    def test_no_left_down_between_two_defenses_then_one_resume(self):
+        attack=actions.BasicAttack()
+        self.start_background_hold(attack)
+        args=(self.H,True,self.allowed,self.shape)
+        self.assertFalse(attack.update(*args,self.cfg,reaction=True))
+        self.now[0]+=.125
+        self.assertFalse(attack.update(*args,dict(self.cfg,wait_repeat=True)))
+        self.now[0]+=.045
+        self.assertFalse(attack.update(*args,self.cfg,reaction=True))
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONUP)),1)
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONDOWN)),1)
+        self.now[0]+=.13
+        self.assertTrue(self.update(attack))
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONDOWN)),2)
+        actions.send.assert_not_called()
+
+    def test_health_recovery_does_not_restart_the_refresh_burst(self):
+        attack=actions.BasicAttack()
+        self.start_background_hold(attack)
+        self.assertTrue(attack.update(self.H,True,self.allowed,self.shape,
+                                     dict(self.cfg,recover_hold=True),retry=True))
+        for _ in range(6):
+            self.now[0]+=.4
+            self.assertTrue(self.update(attack))
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONDOWN)),2)
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONUP)),1)
+        self.assertEqual(len(self.messages(actions.wc.WM_MBUTTONDOWN)),1)
+        actions.send.assert_not_called()
+
+    @staticmethod
+    def simple_battle():
+        from combat import SIMPLE_HUD
+        from tests.test_defense import hud
+        img=hud()
+        height,width=SIMPLE_HUD.shape
+        img[332:332+height,1209:1209+width]=SIMPLE_HUD[...,None]
+        return img
+
+    def test_worker_rechecks_a_long_stall_and_stops_retrying_on_freeze(self):
+        from worker import Worker
+        worker=Worker()
+        worker.configure(dict(actions.DEFAULTS,auto_combat=True,assume_combat=True,
+                              background=True,mouse_guard=False),True)
+        img=self.simple_battle()
+        def grab(_):
+            i=capture.call_count
+            self.now[0]=100+i/5
+            if i<65:img[120:520,240:400]=80*(i%2)
+            return img
+        with (mock.patch('worker.Capture') as cam,mock.patch('worker.Vision'),mock.patch('worker.w',self.w),
+              mock.patch('worker.is_game',return_value=True),mock.patch('worker.locate',return_value=self.H),
+              mock.patch('worker.read_only',return_value=False),mock.patch('worker.CLOCK',side_effect=lambda:self.now[0]),
+              mock.patch('worker.perform') as front,mock.patch('worker.background_input') as defense,
+              mock.patch.object(worker.exit,'wait',side_effect=lambda _:capture.call_count>=130)):
+            capture=cam.return_value.grab
+            capture.side_effect=grab
+            worker.loop()
+        records=[r['reason'] for r in worker.journal.snapshot() if r['kind']=='attack_feedback']
+        self.assertEqual(records,['retry_hold','reposted']*2+['scene_still'])
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONDOWN)),1+actions.BACKGROUND_REFRESH_LIMIT+2)
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONUP)),3)
+        self.assertEqual(len(self.messages(actions.wc.WM_MBUTTONDOWN)),1)
+        front.assert_not_called()
+        defense.assert_not_called()
+        actions.send.assert_not_called()
+
+    def test_daily_long_stall_reposts_single_holds_without_relocking(self):
+        from daily import Route
+        from daily_vision import Plan
+        route=mock.Mock(plan=Plan(auto_combat=True,assume_combat=True,background=True,mouse_guard=False),
+                        h=self.H,stamp=100.,epoch=0,job=None,attack=actions.BasicAttack())
+        img=self.simple_battle()
+        releases=[]
+        def grab(*_):
+            i=route.frame.call_count
+            if i>130:raise RuntimeError('end of clip')
+            self.now[0]=route.stamp=100+i/5
+            img[120:520,240:400]=80*(i%2)
+            return img
+        def post(h,msg,*args):
+            if msg==actions.wc.WM_LBUTTONUP:releases.append(self.now[0])
+        self.w.PostMessage.side_effect=post
+        route.frame.side_effect=grab
+        with (mock.patch('daily.clock',side_effect=lambda:self.now[0]),mock.patch('daily.w',self.w),
+              mock.patch('daily.perform') as front,mock.patch('daily.background_input') as defense):
+            with self.assertRaisesRegex(RuntimeError,'end of clip'):
+                Route.battle(route)
+        self.assertEqual(len(releases),3)
+        self.assertTrue(all(b-a>=8. for a,b in zip(releases,releases[1:])))
+        self.assertEqual(len(self.messages(actions.wc.WM_LBUTTONDOWN)),1+actions.BACKGROUND_REFRESH_LIMIT+3)
+        self.assertEqual(len(self.messages(actions.wc.WM_MBUTTONDOWN)),1)
+        self.assertEqual(sum('已重新投递后台普攻' in c.args[0] for c in route.note.call_args_list),3)
+        route.attack.release()
+        self.assertEqual(len(releases),4)
+        front.assert_not_called()
+        defense.assert_not_called()
+        actions.send.assert_not_called()
+        self.w.SetForegroundWindow.assert_not_called()
+
     def test_paused_background_attack_cannot_resume_on_focus_loss_or_stop(self):
         for stop in (False,True):
             self.w.reset_mock()

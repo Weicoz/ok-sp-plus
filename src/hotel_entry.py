@@ -7,11 +7,12 @@ if __name__ == '__main__':
     import sys
     sys.path.insert(1, str(ROOT))
 
-from daily import Daily, F2, PASS, Route
+from daily import Daily, F2, PASS, Route, Ledger, wait_observation
 import daily_vision as dv
 from screen import locate, read_only
 from affairs import interaction_key
 from vision import interaction_badge,interaction_label
+from ui_guard import UiOperation
 
 
 def hotel_tab(img, reader):
@@ -57,51 +58,100 @@ def at_desk(img, reader):
         return True
 
 
+class _Travel:
+    """Associate only the existing stable observations with the preceding send."""
+    def __init__(self,route):
+        self.route=route
+        self.op=None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self,typ,exc,tb):
+        self.finish('interrupted' if typ else 'unconfirmed')
+
+    def finish(self,result):
+        if self.op:
+            self.op.finish(result)
+            self.op=None
+
+    def send(self,step,reason,method,*args,**kwargs):
+        retry=self.op.op_id if self.op and self.op.step==step else None
+        self.finish('same_page' if retry else 'page_changed')
+        self.op=UiOperation('hotel',step,'button_retry' if retry else reason,
+                            getattr(self.route,'last_background',None),retry_of=retry)
+        with self.op.gesture():
+            method(*args,**kwargs)
+        # A legacy route without a dispatch hook cannot prove delivery.
+        if not self.op.dispatched:self.op.dispatch('unknown')
+
+    def wait(self,*args,**kwargs):
+        if not self.op:return wait_observation(self.route,*args,**kwargs)
+        with self.op.gesture():
+            return wait_observation(self.route,*args,**kwargs)
+
+
 def travel(route):
     state = route.page('world', 'menu', *PASS, *F2)
     if state in PASS:
         route.note('关闭行令，返回大世界')
         route.home()
         state = 'world'
-    if state != 'world' or not interaction(route.frame(), route.reader):
-        open_tile(route, state)
-    route.stable(lambda a: interaction(a, route.reader), f'请靠近显示 {interaction_label()} 希尔伯特旅馆的入口', timeout=30)
-    route.note(f'已核对 {interaction_label()} 希尔伯特旅馆，进入大厅')
-    route.send('F', delay=1.4)
-    route.stable(lambda a: at_desk(a, route.reader), '未确认旅馆大厅，未重复交互', timeout=12)
+    with _Travel(route) as trace:
+        if state != 'world' or not interaction(route.frame(), route.reader):
+            _open_tile(route,state,trace)
+        trace.wait(lambda a: interaction(a, route.reader),
+                   f'请靠近显示 {interaction_label()} 希尔伯特旅馆的入口',30,key='hotel_door')
+        trace.finish('prompt_verified')
+        route.note(f'已核对 {interaction_label()} 希尔伯特旅馆，进入大厅')
+        trace.send('enter_desk','prompt_verified',route.send,'F',delay=1.4)
+        trace.wait(lambda a: at_desk(a, route.reader),
+                   '未确认旅馆大厅，未重复交互',12,key='hotel_desk')
+        trace.finish('desk_verified')
     route.note('已进入希尔伯特旅馆大厅')
 
 
 def open_tile(route, state):
+    with _Travel(route) as trace:
+        _open_tile(route,state,trace)
+
+
+def _open_tile(route,state,trace):
     if state == 'menu':
-        point = route.stable(lambda a: dv.menu_point(a, 'f2', route.reader), '未确认待办事项入口')
-        route.click(*point)
+        point = wait_observation(route,lambda a: dv.menu_point(a, 'f2', route.reader), '未确认待办事项入口',7)
+        trace.send('todo','menu_verified',route.click,*point)
     elif state == 'world':
         route.note('打开待办事项')
-        route.send('todo')
+        trace.send('todo','world_confirmed',route.send,'todo')
     def check(a):
         if hotel_tile(a, route.reader):
             return ()
         return hotel_tab(a, route.reader)
-    point = route.stable(check, '未确认顶部希尔伯特旅馆标签')
+    point = trace.wait(check,'未确认顶部希尔伯特旅馆标签',7)
+    trace.finish('tab_visible' if point else 'tile_visible')
     for attempt in range(3):
         if not point:break
         route.note('已核对旅馆标签，切换到旅馆' if not attempt else '仍在原标签，重新核对后补点旅馆')
-        route.send('click',point,1.2,hotel_button=check)
+        trace.send('hotel_tab','tab_visible',route.send,'click',point,1.2,hotel_button=check)
         if attempt==2:break
-        fresh=route.stable(check,'未确认旅馆标签或入口卡片')
+        fresh=trace.wait(check,'未确认旅馆标签或入口卡片',7)
         if fresh!=point:break
-    tile = route.stable(lambda a: hotel_tile(a, route.reader), '未确认旅馆入口卡片')
+    tile = trace.wait(lambda a: hotel_tile(a, route.reader), '未确认旅馆入口卡片',7)
+    trace.finish('tile_visible')
     route.note('打开旅馆入口卡片')
     for attempt in range(3):
-        route.send('click',tile,1.4,hotel_button=lambda a:hotel_tile(a,route.reader))
+        trace.send('hotel_tile','tile_visible',route.send,'click',tile,1.4,hotel_button=lambda a:hotel_tile(a,route.reader))
         if dv.navigation(route.frame()) not in F2:break
         if attempt==2:break
-        fresh=route.stable(lambda a:hotel_tile(a,route.reader),'旅馆卡片已变化，停止补点')
+        fresh=trace.wait(lambda a:hotel_tile(a,route.reader),'旅馆卡片已变化，停止补点',7)
         if fresh!=tile:break
         route.note('旅馆入口卡片仍在，复核后补点')
     if dv.navigation(route.frame()) in F2:
-        raise RuntimeError('待办事项仍在，已停止点击入口')
+        # Never tap the travel card again after its bounded retries. A slow
+        # transfer can still finish while the same route is waiting.
+        trace.wait(lambda a: True if dv.navigation(a)=='world' else None,
+                   '待办事项仍在，已停止点击入口，仅等候传送',7,key='hotel_transfer')
+        trace.finish('world_confirmed')
     route.note('已离开待办事项，等待传送到旅馆入口')
 
 
@@ -111,6 +161,7 @@ def open_hotel(note):
         raise RuntimeError('请以管理员身份运行助手并保持游戏窗口可见')
     job = Daily()
     job.plan = dv.Plan(background=True, rewards=False, coffee=False, consumable=False)
+    job.book=Ledger(job.plan)
     job.progress.connect(note)
     route = Route(job, h)
     try:
@@ -124,6 +175,7 @@ def inspect_drops(note):
     if not h or read_only(h):raise RuntimeError('请确认游戏和权限')
     job=Daily()
     job.plan=dv.Plan(background=True,rewards=False,coffee=False,consumable=False)
+    job.book=Ledger(job.plan)
     r=Route(job,h)
     try:
         r.wait(.6)
@@ -148,6 +200,7 @@ def inspect_chest(note):
     if not h or read_only(h):raise RuntimeError('请确认游戏和权限')
     job=Daily()
     job.plan=dv.Plan(background=True,rewards=False,coffee=False,consumable=False)
+    job.book=Ledger(job.plan)
     route=Route(job,h)
     try:
         route.wait(.65)
@@ -199,8 +252,11 @@ def play_glory(note, *, preview_enabled=False):
     from screen import w
     app = QCoreApplication.instance() or QCoreApplication([])
     h = locate()
-    if not h or read_only(h) or w.IsIconic(h):
-        raise RuntimeError('请还原游戏窗口，并以管理员权限运行')
+    if not h or w.IsIconic(h):
+        raise RuntimeError('请先还原游戏窗口')
+    if read_only(h):
+        from entry import PERMISSION
+        raise RuntimeError(PERMISSION)
     worker = Worker()
     activity = time.monotonic()
     def update(message):

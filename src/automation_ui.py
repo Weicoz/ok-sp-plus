@@ -1,12 +1,15 @@
 """Optional local tools. Only the panel thread changes the queue or launches tasks."""
+from copy import copy
 from datetime import datetime
 import threading
 import time
 
 from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtWidgets import QApplication, QDateTimeEdit, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QDateTimeEdit, QLabel, QLineEdit, QMessageBox
 from qfluentwidgets import CheckBox, ComboBox, FluentIcon as Icon
+from shiboken6 import isValid as _qt_is_valid
 
+import i18n
 from game_mute import GameMute
 from key_bindings import KeyBindings
 from panel_kit import Button, caption, label, layout, scroll, surface, toggle
@@ -19,10 +22,10 @@ from server_profile import DEFAULT as DEFAULT_SERVER
 from combat_profiles import CombatProfiles
 from sessions import Sessions
 from account_queue import AccountQueue
-from screen import game_identity, locate
+from screen import game_identity, locate, read_only
 from notifications import Notifications
 from queue_handoff import Handoff
-from queue_ledger import RESOURCES
+from queue_ledger import RESOURCES, BY_BALANCE, VINE_LOSS_REVIEW
 from dev_tools import DeveloperTools
 
 
@@ -47,12 +50,15 @@ def row(parent,*widgets):
     box=surface('clear')
     bar=layout(box,True,gap=10)
     for item in widgets:bar.addWidget(item)
-    bar.addStretch()
+    if widgets and isinstance(widgets[-1],QLabel) and widgets[-1].wordWrap():
+        bar.setStretch(len(widgets)-1,1)
+    else:bar.addStretch()
     parent.addWidget(box)
 
 
 def week_label(days,anchor):
-    return '、'.join('周'+'一二三四五六日'[d] for d in (days or (anchor.weekday(),)))
+    sep = i18n.t('、')
+    return sep.join(i18n.t('周'+'一二三四五六日'[d]) for d in (days or (anchor.weekday(),)))
 
 
 class Audio:
@@ -62,6 +68,7 @@ class Audio:
         self.observer=SoundObserver(folder=folder)
         self.thread=None
         self.error=''
+        self._details_raw=''
         self.stop=threading.Event()
         self.silent=toggle(False,'后台静音')
         box=card(body,'后台静音','自动保存当前会话的选择。只静音后台游戏，切回游戏或退出助手时恢复原有声音状态。')
@@ -69,11 +76,17 @@ class Audio:
         box=card(body,'声音与战斗提示','仅在本会话的 runtime/automation/combat_audio.json 保存化解、闪避和对照样本的频谱特征与统计，不保存录音、不按键。关闭静音后再观察。')
         self.observe=toggle(False,'观察声音')
         row(box,self.observe,label('观察化解和闪避提示'),Button('secondary','清空声音样本',None,self.clear_samples))
-        self.details=label('',14,wrap=True)
+        self.details=label('',14,wrap=True,tr=False)
         box.addWidget(self.details)
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
+
+    def _retranslate(self):
+        if not _qt_is_valid(self.details):return
+        self.details.setText(i18n.translate_event(self._details_raw))
 
     def clear_samples(self):
-        if QMessageBox.question(self.page,'清空声音样本','删除本会话的声音特征和统计？',
+        if QMessageBox.question(self.page,i18n.t('清空声音样本'),i18n.t('删除本会话的声音特征和统计？'),
                                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)==QMessageBox.Yes:
             self.observe.setChecked(False)
             self.observer.clear_samples()
@@ -106,7 +119,8 @@ class Audio:
             self.thread=threading.Thread(target=self.capture,args=(pid,),daemon=True)
             self.thread.start()
         hint='请先关闭后台静音' if self.observe.isChecked() and not wanted else '等待游戏窗口' if wanted and not pid else self.error
-        self.details.setText(hint or self.observer.summary())
+        self._details_raw=hint or self.observer.summary()
+        self.details.setText(i18n.translate_event(self._details_raw))
 
     def close(self):
         self.stop.set()
@@ -117,6 +131,7 @@ class Audio:
 class Suite:
     def __init__(self,p):
         self.name = '已保存的任务队列'
+        self._last_msg=''
         self.command_result=None
         self.stop_reason=''
         self.p=p
@@ -132,6 +147,8 @@ class Suite:
         self.awaiting=0
         self.handoff=None
         self.stopping=False
+        self.vine_loss_exit=False
+        self.coffee_run=self.coffee_exit=None
         self.ledger=None
         self.recovering=False
         self.resume_transfer=False
@@ -147,6 +164,10 @@ class Suite:
         self.goals=TrainingGoals(p,workspace,server=self.server)
         self.bindings=KeyBindings(p,folder)
         self.profiles=CombatProfiles(p,folder)
+        from role_policy import Policies
+        from axis_page import AxisPage
+        self.policies=Policies(folder)
+        self.axis_page=AxisPage(self.policies)
         self.patrol=Patrol(p,folder/'routes')
         self.audio=Audio(folder)
         self.cooling=False
@@ -156,6 +177,7 @@ class Suite:
         p.worker.inventory.connect(self.goals.preview_inventory)
         p.worker.weekly_quota.connect(self.goals.preview_weekly)
         p.worker.objective.connect(self.progress)
+        p.worker.hotel_retry.connect(self.hotel_recheck)
         p.daily.progress.connect(self.progress)
         p.coffee.event.connect(self.progress)
         entries=[
@@ -165,6 +187,7 @@ class Suite:
             ('training','培养目标',Icon.FLAG,self.goals.page),
             ('bindings','游戏按键',Icon.SETTING,self.bindings.page),
             ('profiles','角色方案',Icon.PEOPLE,self.profiles.page),
+            ('axes','排轴',Icon.DOCUMENT,self.axis_page),
             ('audio','游戏声音',Icon.VOLUME,self.audio.page),
             ('patrol','巡游路线',Icon.FLAG,self.patrol.page),
             ('scripts','脚本',Icon.CODE,self.tools.scripts),
@@ -179,6 +202,12 @@ class Suite:
             p.content.addWidget(area)
         links=[(key,title,icon) for key,title,icon,_ in entries]
         self.links=[('自动化',links[:-3]),('开发',links[-3:])]
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
+
+    def _retranslate(self):
+        if not _qt_is_valid(self.saved):return
+        self.show_plan(self._last_msg)
 
     @property
     def temporary_plan(self):
@@ -202,13 +231,25 @@ class Suite:
     def schedule(self):
         area,body=page('计划任务')
         j=self.j
+        # The schedule selector and the unfinished run have separate lifetimes.
+        # Keep the route to recovery above the disabled editor on small screens.
+        self.recovery_bar=surface()
+        notice=layout(self.recovery_bar,True,margins=(18,12,18,12),gap=12)
+        self.recovery_text=label('',14,wrap=True,tr=False)
+        self.recovery_jump=Button('secondary',slot=self.open_recovery,tr=False)
+        notice.addWidget(self.recovery_text,1)
+        notice.addWidget(self.recovery_jump)
+        body.addWidget(self.recovery_bar)
+        self.schedule_area=area
         box=card(body,'任务队列','按顺序执行，任务之间须识别到大世界。每项最多排一次。修改后请保存，未保存的编辑不会生效。')
         self.editor=surface('clear')
         fields=layout(self.editor,gap=12)
         self.order=ComboBox()
-        for key in j.order:self.order.addItem(TASKS[key],userData=key)
+        for key in j.order:self.order.addItem(i18n.t(TASKS[key]),userData=key)
+        i18n.bind_combo_map(self.order,TASKS)
         self.choice=ComboBox()
-        for key,title in TASKS.items():self.choice.addItem(title,userData=key)
+        for key,title in TASKS.items():self.choice.addItem(i18n.t(title),userData=key)
+        i18n.bind_combo(self.choice,[(title,key) for key,title in TASKS.items()])
         def btn(text,fn):return Button('go' if fn==self.start else 'secondary',text,None,fn)
         row(box,self.choice,btn('加入队列',lambda:self.change('add')),btn('优先执行待办项',self.prioritize))
         self.insert_button=btn('仅本轮插入',self.insert_next)
@@ -216,7 +257,8 @@ class Suite:
         box.addWidget(self.editor)
         row(fields,self.order,btn('上移',lambda:self.change(-1)),btn('下移',lambda:self.change(1)),btn('移除',lambda:self.change('remove')))
         self.mode=ComboBox()
-        self.mode.addItems(list(MODES))
+        for m in MODES:self.mode.addItem(i18n.t(m),userData=m)
+        i18n.bind_combo(self.mode,[(m,m) for m in MODES])
         self.mode.setCurrentIndex(MODES.index(j.mode))
         self.when=QDateTimeEdit(QDateTime(j.anchor))
         self.when.setProperty('automation',True)
@@ -230,13 +272,14 @@ class Suite:
         self.days=[]
         for d,title in enumerate('一二三四五六日'):
             button=CheckBox('周'+title)
+            i18n.bind_attr(button,'setText','周'+title)
             button.setChecked(d in j.weekdays)
             self.days.append(button)
             daybar.addWidget(button)
         daybar.addStretch()
         fields.addWidget(self.weekly_days)
         self.weekly_days.setVisible(j.mode=='每周')
-        self.mode.currentTextChanged.connect(lambda mode:self.weekly_days.setVisible(mode=='每周'))
+        self.mode.currentIndexChanged.connect(lambda *_:self.weekly_days.setVisible(self.mode.currentData()=='每周'))
         self.rotate_at_time=toggle(bool(j.timed_rotation),'定时轮换账号')
         self.rotate_at_time.setEnabled(self.server.rotation_allowed)
         rotation_hint='到点执行「子会话」中的账号轮换，需要游戏已启动' if self.server.rotation_allowed else '国际服或绑定 UID 时不自动轮换账号'
@@ -247,24 +290,28 @@ class Suite:
         self.paid=toggle(j.paid,'允许按任务设置消费')
         row(fields,self.paid,label('允许按各任务设置消耗体力及补活跃物品'))
         self.skip_coffee=toggle(j.skip_coffee,'交接时跳过咖啡奖励')
-        row(fields,self.skip_coffee,label('咖啡交接时放弃未领取的奖励，跳过后无法补领',13,wrap=True))
+        row(fields,self.skip_coffee,label('咖啡仅在本次无消费局直接交接时放弃奖励。跳过后无法补领。',13,wrap=True))
+        self.skip_vine_loss=toggle(j.skip_vine_loss,'红藤失败后放弃奖励')
+        row(fields,self.skip_vine_loss,label('仅在队列交接时退出失败结算，退出后无法补领。关闭时保留奖励并暂停队列。',13,wrap=True))
         row(fields,btn('保存计划',self.save))
         fields.addWidget(caption('连续执行旅馆时请指定关卡并开启自动开战、自动过门和通关返回。红藤需开启自动进入牌桌。'))
         box=card(body,'资源与账单','历练与旅馆共用精力，咖啡和红藤共用空闲行程。各项上限按顺序执行，实际领取以游戏剩余余额为准。')
-        self.preview_cost=label('',14,wrap=True)
-        self.receipts=label('',14,wrap=True)
+        self.preview_cost=label('',14,wrap=True,tr=False)
+        self.receipts=label('',14,wrap=True,tr=False)
         box.addWidget(self.preview_cost)
         box.addWidget(self.receipts)
         self.charged=btn('已核实扣除',lambda:self.reconcile(True))
         self.uncharged=btn('已核实未扣除',lambda:self.reconcile(False))
         row(box,self.charged,self.uncharged)
         box=card(body,'运行与恢复','F8 停止并保留队列。中断后先核对账单，继续时默认不消费。完成的任务和已记录的局数不会重跑。')
-        self.saved=label('',14,wrap=True)
-        self.state=label('',14,wrap=True)
+        self.saved=label('',14,wrap=True,tr=False)
+        self.state=label('',14,wrap=True,tr=False)
         box.addWidget(self.saved)
         box.addWidget(self.state)
         row(box,btn('运行已保存队列',self.start),btn('本项结束后暂停',self.pause),btn('继续队列',self.resume))
-        row(box,btn('核对后跳过当前项',self.skip),btn('清空待执行项',self.clear))
+        self.skip_button=btn('核对后跳过当前项',self.skip)
+        self.clear_button=btn('清空待执行项',self.clear)
+        row(box,self.skip_button,self.clear_button)
         self.plans.build(body,card,row)
         self.show_plan()
         return area
@@ -275,51 +322,82 @@ class Suite:
         index=combo.currentIndex()
         if action=='add':
             key=self.choice.currentData()
-            if combo.findData(key)<0:combo.addItem(TASKS[key],userData=key)
+            if combo.findData(key)<0:combo.addItem(i18n.t(TASKS[key]),userData=key)
             combo.setCurrentIndex(combo.findData(key))
         elif action=='remove':
             if combo.count()>1:combo.removeItem(index)
         elif 0<=index+action<combo.count():
             key=combo.currentData()
             combo.removeItem(index)
-            combo.insertItem(index+action,TASKS[key],userData=key)
+            combo.insertItem(index+action,i18n.t(TASKS[key]),userData=key)
             combo.setCurrentIndex(index+action)
 
+    def open_recovery(self):
+        # Scrolling is the only action here. Never confirm a debit or resume.
+        target=self.receipts if self.j.accounts.pending else self.state
+        self.schedule_area.ensureWidgetVisible(target,0,130)
+
+    def refresh_recovery(self):
+        j=self.j
+        review=bool(j.accounts.pending)
+        stopped=not (self.running or j.blocked)
+        self.skip_button.setEnabled(stopped and bool(j.active) and not review)
+        self.clear_button.setEnabled(stopped and bool(j.pending) and not review)
+        self.recovery_bar.setVisible(stopped and bool(j.pending or review))
+        if not stopped or not (j.pending or review):return
+        if review:
+            text=i18n.t('有消费待核对。请先核对游戏余额，再确认是否扣除。')
+        else:
+            hint=('上次的「{task}」尚未完成。「不启用」只关闭定时启动，未完成的队列仍会保留。'
+                  if j.mode=='不启用' else '上次的「{task}」尚未完成。')
+            text=i18n.t(hint,task=i18n.t(TASKS[j.pending[0]]))
+        self.recovery_text.setText(text)
+        self.recovery_jump.setText(i18n.t('查看资源与账单' if review else '查看运行与恢复'))
+
     def show_plan(self,msg=''):
+        self._last_msg=msg
         j=self.j
         if not self.running:self.plans.finish_timed()
-        def names(keys):return ' → '.join(TASKS[key] for key in keys)
+        def names(keys):return ' → '.join(i18n.t(TASKS[key]) for key in keys)
         # pending keeps the active task until its result is recorded.
         waiting=[k for k in j.pending if k!=j.active] if self.running else []
         self.p.queue_pill.setVisible(bool(waiting))
         if waiting:
-            self.p.queue_pill.setText(f'排队 {len(waiting)}')
-            self.p.queue_pill.setToolTip('本轮待执行 · '+names(waiting))
-        self.saved.setText('已保存 · '+names(j.order)+' · '+j.mode+(' · 允许按设置消费' if j.paid else ' · 不消费'))
+            self.p.queue_pill.setText(i18n.t('排队 {count}',count=len(waiting)))
+            self.p.queue_pill.setToolTip(i18n.t('本轮待执行 · ')+names(waiting))
+        saved_text=i18n.t('已保存 · ')+names(j.order)+' · '+i18n.t(j.mode)+i18n.t(' · 允许按设置消费' if j.paid else ' · 不消费')
         if j.mode=='每周':
-            self.saved.setText(self.saved.text()+' · '+week_label(j.weekdays,j.anchor))
-        if j.timed_rotation:self.saved.setText(self.saved.text()+f' · 定时轮换 {len(j.timed_rotation)} 个账号')
+            saved_text+=' · '+week_label(j.weekdays,j.anchor)
+        if j.timed_rotation:saved_text+=' · '+i18n.t('定时轮换 {count} 个账号',count=len(j.timed_rotation))
         if j.rotation and not j.blocked:
-            self.saved.setText('账号方案 · '+names(j.run_order)+(' · 本次允许按方案消费' if self.running and self.spending else ' · 不消费'))
-        self.saved.setText(self.saved.text()+f' · {j.cycles.options["repeat"]} 轮')
+            saved_text=i18n.t('账号方案 · ')+names(j.run_order)+i18n.t(' · 本次允许按方案消费' if self.running and self.spending else ' · 不消费')
+        saved_text+=' · '+i18n.t('{count} 轮',count=j.cycles.options["repeat"])
+        self.saved.setText(saved_text)
         self.plans.refresh()
-        if j.blocked:msg='计划记录异常，已停用。请核对 runtime/automation/queue.json'
+        state_msg=i18n.translate_event(msg) if msg else ''
+        if j.blocked:state_msg=i18n.t('计划记录异常，已停用。请核对 runtime/automation/queue.json')
         elif j.pending:
             status='执行中' if self.running else '待核对' if j.active else '已暂停'
             if self.running and self.awaiting:
                 status='核对账号与任务页面' if j.rotation else '等待大世界'
-            msg+=f'\n第 {j.cycles.index}/{j.cycles.count} 轮 · '+status+' · '+' → '.join(TASKS[k]+('（本轮不消费）' if k in j.extra else '') for k in j.pending)
+            pending_names=' → '.join(i18n.t(TASKS[k])+(i18n.t('（本轮不消费）') if k in j.extra else '') for k in j.pending)
+            round_prefix=i18n.t('第 {index}/{count} 轮',index=j.cycles.index,count=j.cycles.count)
+            state_msg+=f'\n{round_prefix} · {i18n.t(status)} · {pending_names}'
+            if not self.running and not msg:
+                state_msg+='\n'+i18n.t(self.recovery_hint())
         if self.running and not self.spending and not (self.cli and self.cli.budget):
-            msg+=' · 本轮不消费'
+            state_msg+=i18n.t(' · 本轮不消费')
+        if hint:=self.shop_hint():state_msg+='\n'+i18n.t(hint)
         if hasattr(self,'rotation_ui'):
             ui=self.rotation_ui
             if j.rotation and not j.blocked:
-                msg=ui.head()+' · '+msg.strip()
-                ui.state.setText(msg)
+                state_msg=i18n.translate_event(ui.head())+' · '+state_msg.strip()
+                ui.set_state_text(state_msg,raw=False)
             if self.temporary_plan and not self.running:
-                if not j.rotation or j.blocked:ui.state.setText(msg)
+                if not j.rotation or j.blocked:ui.set_state_text(state_msg,raw=False)
                 ui.restore()
-        self.state.setText(msg.strip() or '等待启动')
+        self.state.setText(state_msg.strip() or i18n.t('等待启动'))
+        self.refresh_recovery()
         self.editor.setEnabled(not (j.pending or j.blocked or self.running))
         self.choice.setEnabled(not j.blocked)
         self.insert_button.setEnabled(bool(j.pending and not j.blocked and not j.rotation and not self.cli and not self.awaiting))
@@ -358,13 +436,13 @@ class Suite:
     def save(self):
         if self.j.pending or self.running:return
         anchor=self.when.dateTime().toPython().replace(second=0,microsecond=0,tzinfo=None)
-        days=tuple(d for d,b in enumerate(self.days) if b.isChecked()) if self.mode.currentText()=='每周' else ()
+        mode=self.mode.currentData()
+        days=tuple(d for d,b in enumerate(self.days) if b.isChecked()) if mode=='每周' else ()
         rotation=None
-        if self.rotate_at_time.isChecked() and self.mode.currentText()!=MODES[0]:
+        if self.rotate_at_time.isChecked() and mode!=MODES[0]:
             try:
-                mode=self.mode.currentText()
-                rotation=self.rotation_ui.schedule_snapshot(week_label(days,anchor) if mode=='每周' else mode,anchor,
-                    self.paid.isChecked(),self.skip_coffee.isChecked())
+                rotation=self.rotation_ui.schedule_snapshot(week_label(days,anchor) if mode=='每周' else i18n.t(mode),anchor,
+                    self.paid.isChecked(),self.skip_coffee.isChecked(),self.skip_vine_loss.isChecked())
             except (ValueError,OSError,KeyError,TypeError,RecursionError) as exc:
                 self.show_plan('未保存定时轮换 · '+str(exc))
                 return
@@ -372,11 +450,12 @@ class Suite:
         else:self.rotate_at_time.setChecked(False)
         self.j.timed_rotation=rotation
         self.j.order=[self.order.itemData(i) for i in range(self.order.count())]
-        self.j.mode=self.mode.currentText()
+        self.j.mode=mode
         self.j.anchor=anchor
         self.j.weekdays=days
         self.j.paid=self.paid.isChecked()
         self.j.skip_coffee=self.skip_coffee.isChecked()
+        self.j.skip_vine_loss=self.skip_vine_loss.isChecked()
         self.j.cycles.options=self.plans.options()
         self.j.timed_options=self.plans.temporary() if self.j.mode!=MODES[0] else {}
         if self.store(self.j.save):self.show_plan('计划已保存')
@@ -388,7 +467,7 @@ class Suite:
         return bool(self.handoff or p.running or p.entering or p.brewing or p.worker.preparing or self.patrol.active or getattr(getattr(p,'updates',None),'installing',False))
 
     def caps(self,key,enabled,cli=None):
-        from affairs import ACTIVITY_CAP,LEISURE_CAP
+        from affairs import ACTIVITY_CAP
         p=self.p
         override=cli.budget if cli and cli.task==key else None
         def cap(value):return override if override is not None else value if enabled else 0
@@ -396,20 +475,28 @@ class Suite:
             extras=enabled and p.daily_rewards.isChecked()
             return dict(energy=cap(p.daily_limit()),leisure=ACTIVITY_CAP if extras and p.daily_coffee.isChecked() else 0,
                         item=int(extras and p.daily_food.isChecked()))
-        if key=='hotel':return dict(energy=cap(p.hotel_budget.value() if p.buttons['hotel_claim'].isChecked() else 0))
-        if key=='vine':return dict(leisure=cap(LEISURE_CAP if p.vine_claim.isChecked() else 0))
-        return dict(leisure=cap(LEISURE_CAP-p.cafe_reserve.value() if p.cafe_claim.isChecked() else 0))
+        if key=='hotel':
+            mode=getattr(p,'hotel_choices',{}).get('hotel_mode')
+            if mode is not None and mode.currentData() in ('weekly','elite'):return dict(energy=0)
+            return dict(energy=cap(p.hotel_budget.value() if p.buttons['hotel_claim'].isChecked() else 0))
+        claim=p.vine_claim if key=='vine' else p.cafe_claim
+        return dict(leisure=cap(BY_BALANCE if claim.isChecked() else 0))
 
     def refresh_accounts(self):
         j=self.j
         totals={k:0 for k in RESOURCES}
-        for key in (j.run_order if not j.blocked else j.order):
-            caps=self.budgets.get(key,{}) if self.account_mode else self.caps(key,j.paid and not j.rotation)
-            for k,n in caps.items():totals[k]+=n
-        self.preview_cost.setText('各任务上限合计（非当前余额）   '+'   '.join(f'{RESOURCES[k]} {n}' for k,n in totals.items()))
+        managed=self.running and self.cli is not None
+        for key in (self.budgets if managed else j.run_order if not j.blocked else j.order):
+            caps=self.budgets.get(key,{}) if managed or self.account_mode else self.caps(key,j.paid and not j.rotation)
+            for k,n in caps.items():
+                if n==BY_BALANCE:totals[k]='按实际余额'
+                elif isinstance(totals[k],int):totals[k]+=n
+        costs='   '.join(f"{i18n.t(RESOURCES[k])} {i18n.t(n) if isinstance(n,str) else n}" for k,n in totals.items())
+        self.preview_cost.setText(i18n.t('各任务上限合计（非当前余额）')+'   '+costs)
         previous={r:sum(d.get(r,0) for d in j.cycles.used.values()) for r in RESOURCES}
-        carry='前面各轮已消费   '+'   '.join(f'{RESOURCES[r]} {n}' for r,n in previous.items())+'\n' if any(previous.values()) else ''
-        self.receipts.setText(carry+j.accounts.report(TASKS))
+        carry=i18n.t('前面各轮已消费')+'   '+'   '.join(f'{i18n.t(RESOURCES[r])} {n}' for r,n in previous.items())+'\n' if any(previous.values()) else ''
+        titles={k:i18n.t(v) for k,v in TASKS.items()}
+        self.receipts.setText(carry+j.accounts.report(titles,translate=i18n.t))
         for button in (self.charged,self.uncharged):
             button.setVisible(bool(j.accounts.pending))
             button.setEnabled(not (self.running or self.busy() or j.blocked))
@@ -419,8 +506,9 @@ class Suite:
         if self.busy() or self.running or not book.pending or self.j.blocked:return
         key,res,n=book.pending
         result='已扣除' if charged else '未扣除'
-        if QMessageBox.question(self.p,'人工核对账单',
-                f'{TASKS[key]} · {RESOURCES[res]} {n}。已在游戏内确认{result}？只更改本地记录，不点击游戏。',
+        if QMessageBox.question(self.p,i18n.t('人工核对账单'),
+                i18n.t('{task} · {resource} {amount}。已在游戏内确认{result}？只更改本地记录，不点击游戏。',
+                       task=i18n.t(TASKS[key]),resource=i18n.t(RESOURCES[res]),amount=n,result=i18n.t(result)),
                 QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
         def settle():
             if charged and self.j.cycles.history:
@@ -439,11 +527,58 @@ class Suite:
             self.recent.add(text)
             self.last_signal=time.monotonic()
 
+    def hotel_recheck(self,event):
+        """A fresh room observation can renew liveness without reporting progress."""
+        if (not self.running or self.j.active!='hotel' or self.stopping or self.awaiting
+                or self.j.blocked or not self.p.hotel_active):return
+        version,ledger,target,observed=event
+        worker=self.p.worker
+        if (not worker.live or not worker.thread.is_alive() or worker.exit.is_set()
+                or version!=worker.version or target!=worker.run_target
+                or worker.run_hotel is None or worker.run_hotel.bill is not None
+                or not 0<=time.monotonic()-observed<=10):return
+        h,identity=target
+        expected=self.rotation_ui.identity if self.account_mode else self.run_identity
+        if (not expected or identity!=expected or locate()!=h or game_identity(h)!=identity
+                or read_only(h)):return
+        with self.j.accounts.lock:
+            if (ledger is None or ledger is not self.ledger or ledger is not worker.ledger
+                    or ledger is not self.j.accounts.current or self.j.accounts.pending is not None):return
+            self.last_signal=max(self.last_signal,observed)
+
+    def resolve_command(self,args):
+        # Freeze the requested daily cap before queue accounting. A zero
+        # explicitly supplied by the caller always overrides the checkbox.
+        if not args or args.task!='daily' or hasattr(args,'budget_source'):return args
+        request=copy(args)
+        if args.budget_explicit:
+            request.budget_source='命令行 --budget'
+        elif args.exit and (problem:=self.p.manager_budget_problem()):
+            request.budget=0
+            request.budget_source=problem
+        elif args.exit and self.p.manager_daily_budget.isChecked():
+            request.budget=self.p.daily_limit()
+            request.budget_source='管家沿用助手设置' if request.budget else '管家沿用助手设置，清体力已关闭'
+        else:
+            request.budget=0
+            request.budget_source='管家默认，未指定预算' if args.exit else '命令行默认，未指定预算'
+        return request
+
+    def daily_budget_source(self):
+        if not self.running:return '助手设置'
+        if 'daily' in self.j.extra:return '队列插队，不消费'
+        if self.cli:
+            return self.cli.budget_source if self.cli.task=='daily' else '命令行队列，不消费'
+        if not self.spending:return '队列不消费'
+        return '任务队列与助手设置'
+
     def start(self,*,cli=None,rotation=None,spend=False):
         if getattr(self.p,'invalid_server',False):
             self.show_plan(self.p.config_warning)
             return False
-        if self.busy() or self.running or self.j.pending or self.j.blocked:
+        cli=self.resolve_command(cli)
+        resume=self.j.can_resume_managed(cli)
+        if self.busy() or self.running or (self.j.pending and not resume) or self.j.blocked or self.j.accounts.pending:
             self.show_plan('已有任务或未完成的队列')
             return False
         if getattr(self.p,'child_mode',False):
@@ -451,22 +586,35 @@ class Suite:
                 self.show_plan('多账号轮换请在独立桌面内运行')
                 return False
             return self.p.child_control.start('command' if cli else 'queue')
+        if rotation is None:
+            from game_start import before_queue
+            if before_queue(self,cli,spend):return True
         self.cli=cli
         single=cli.task if cli is not None and cli.task!='queue' else None
+        no_shop=getattr(cli,'no_shop',False)
         if rotation is not None:
             if not self.server.rotation_allowed:return False
             if cli or not self.store(lambda:self.j.begin_rotation(rotation)):return False
-        elif not self.store(lambda:self.j.begin(single)):return False
+        elif resume:
+            if no_shop and not self.j.no_shop:
+                self.j.no_shop=True
+                if not self.store(self.j.save):return False
+            self.p.note('管家 · 继续上次未完成的'+TASKS[single]+'，保留已核对进度，本次不消费')
+        elif not self.store(lambda:self.j.begin(single,managed_free=bool(single and cli.exit and cli.budget==0),
+                                                no_shop=no_shop)):
+            return False
         self.spending=spend if rotation else self.j.paid and cli is None
+        self.coffee_run=self.coffee_exit=None
         self.run_identity=None
-        self.recovering=False
+        self.recovering=resume and bool(self.j.active)
         self.resume_transfer=False
         self.running=True
         self.pause_after=False
         self.budgets={}
         if not self.configure_run():return False
         self.show_plan()
-        self.prepare_next(first=True)
+        if self.recovering and not self.hotel_target():self.launch(resume=True)
+        else:self.prepare_next(first=True)
         return True
 
     def configure_run(self):
@@ -488,6 +636,7 @@ class Suite:
             key=self.j.pending[0]
             wait=self.j.cycles.wait(key)
             if wait:
+                self.coffee_exit=None
                 self.cooling=True
                 self.p.refresh_power()
                 self.show_plan(f'间隔或冷却中 · {TASKS[key]} 还需等待 {wait} 秒')
@@ -513,12 +662,15 @@ class Suite:
         if not self.spending:return 0
         if task!=self.j.active:return configured
         cap=self.budgets.get(task,{}).get('energy' if task in ('daily','hotel') else 'leisure',0)
+        if configured==BY_BALANCE:return cap
+        if cap==BY_BALANCE:return configured
         return min(cap,configured)
 
     def unresolved(self,task):
         if self.handoff:return True
         if self.running:return False
-        if self.j.active!=task and not self.j.accounts.pending and not self.j.blocked:return False
+        if (self.j.active!=task and task not in self.j.pending
+                and not self.j.accounts.pending and not self.j.blocked):return False
         if self.j.blocked:
             reason='计划记录异常，请检查 runtime/automation/queue.json'
         elif self.j.accounts.pending:
@@ -530,35 +682,77 @@ class Suite:
             self.p.entry_note('未启动 · '+reason)
         elif task=='vine':
             text='红藤秘弈未启动 · '+reason
-            self.p.vine_status.setText(text)
-            self.p.status.setText(text)
-            self.p.summary.setText(text)
+            self.p.set_vine_status(text)
+            self.p.set_status(text)
             self.p.note(text)
         elif task=='coffee':
             text='咖啡工坊未启动 · '+reason
-            self.p.status.setText(text)
-            self.p.summary.setText(text)
+            self.p.set_status(text)
             self.p.note(text)
-            if hasattr(self.p,'fee_hint'):self.p.fee_hint.setText(text)
+            if hasattr(self.p,'fee_hint'):self.p.fee_hint.setText(i18n.translate_event(text))
         elif task=='hotel':
             text='希尔伯特旅馆未启动 · '+reason
-            self.p.hotel_status.setText(text)
-            self.p.status.setText(text)
-            self.p.summary.setText(text)
+            self.p.set_hotel_status(text)
+            self.p.set_status(text)
             self.p.note(text)
         else:
             self.p.switchTo(self.p.pages['schedule'])
         return True
 
+    def shop_hint(self):
+        j=self.j
+        if j.blocked or not j.pending or not j.no_shop:return ''
+        if 'vine' not in j.pending and not (j.cycles.index<j.cycles.count and 'vine' in j.run_order):return ''
+        if self.running:return '本次红藤将跳过桌边购买和刷新。'
+        return '恢复红藤时将跳过桌边购买和刷新。旧队列未记录购买设置时也会跳过。'
+
+    def recovery_hint(self):
+        """Explain only what the journal proves, independent of a manager exit code."""
+        j=self.j
+        if j.blocked:return '队列记录异常，请在计划任务中检查并修复'
+        if j.accounts.pending:return '有消费待核对，请到「计划任务 → 资源与账单」核实扣除情况'
+        if not (j.pending or j.active):return ''
+        if j.accounts.vine_loss_pending:return VINE_LOSS_REVIEW
+        if j.resumable_managed_task:
+            return '管家单项未完成。用零预算（--budget 0）再次启动同一项可保留进度，无需清空队列。'
+        if j.has_spending:
+            return '未完成的队列有消费记录或预算授权。请先核对「计划任务 → 资源与账单」，再到「运行与恢复」不消费续跑。'
+        if not j.active:
+            return '队列仍有待执行项。请到「计划任务 → 运行与恢复」继续队列。确认放弃整轮时才选「清空待执行项」。'
+        return '未完成的队列需手动处理。请到「计划任务 → 运行与恢复」继续队列或核对后跳过当前项。'
+
+    def validate_daily_command(self,args):
+        """Reject impossible plans before begin() leaves an authorized dispatch."""
+        from daily_vision import Plan, DEFAULT_GROUP, DEFAULT_NAME
+        p,goals=self.p,self.run_goals
+        fixed=p.daily_group.currentData(),p.daily_name.currentData()
+        mixed=goals.enabled and p.daily_spend.isChecked()
+        plan=Plan(launch=p.daily_launch.isChecked(),estate=args.dispatch or p.daily_estate.isChecked(),
+                  rewards=p.daily_rewards.isChecked(),budget=args.budget,
+                  group=DEFAULT_GROUP if mixed else fixed[0],name=DEFAULT_NAME if mixed else fixed[1],
+                  tier=p.daily_tier.currentIndex())
+        if plan.launch or plan.estate or plan.rewards or not (goals.enabled or goals.needs_recheck):return
+        # Training is the only requested activity. Check for an empty batch
+        # without creating a reservation or changing the live goal model.
+        preview=TrainingGoals(None,None,server=goals.server)
+        preview.enabled,preview.needs_recheck=goals.enabled,goals.needs_recheck
+        preview.role,preview.quota_week=goals.role,goals.quota_week
+        preview.goals=[copy(goal) for goal in goals.goals]
+        preview.apply(plan,fallback=fixed)
+
     def command_problem(self,args):
         if self.p.config_warning:return self.p.config_warning
-        if self.j.blocked:return '队列记录异常，请在计划任务中检查并修复'
-        if self.j.accounts.pending:return '上次消费尚未核对，请在计划任务中核对后再启动'
+        if self.j.blocked or self.j.accounts.pending:return self.recovery_hint()
         if self.running or self.busy():return '已有任务正在执行'
-        if self.j.pending or self.j.active:
-            return '请先在计划任务中继续或跳过未完成的队列 · '+ '、'.join(TASKS[k] for k in self.j.pending)
+        args=self.resolve_command(args)
+        if (self.j.pending or self.j.active) and not self.j.can_resume_managed(args):
+            note='「不启用」只关闭定时启动，未完成的队列仍会保留。' if self.j.mode=='不启用' else ''
+            return '上次队列 · '+'、'.join(TASKS[k] for k in self.j.pending)+' · '+note+self.recovery_hint()
         order=self.j.order if args.task=='queue' else [args.task]
         if not order:return '请先在计划任务中选择任务'
+        if 'daily' in order:
+            try:self.validate_daily_command(args)
+            except ValueError as exc:return str(exc)
         if args.exit and 'hotel' in order:
             required={'hotel_start':'跑向沙漏并开战','hotel_route':'选卡和过门',
                       'auto_combat':'自动战斗','hotel_return':'通关后返回大世界'}
@@ -571,6 +765,7 @@ class Suite:
         return ''
 
     def command(self,args):
+        args=self.resolve_command(args)
         self.command_result=self.command_problem(args) or None
         if self.command_result:
             self.p.note(self.command_result)
@@ -585,7 +780,13 @@ class Suite:
 
     def resume(self):
         if self.running or self.busy() or not self.j.pending or self.j.blocked or self.review_required():return
+        if self.j.accounts.vine_loss_pending:
+            self.show_plan(VINE_LOSS_REVIEW)
+            return
         if getattr(self.p,'child_mode',False):return self.p.child_control.start('resume')
+        if self.j.managed_free:
+            self.j.managed_free=''
+            if not self.store(self.j.save):return
         self.spending=False
         self.pause_after=False
         self.cli=None
@@ -594,6 +795,7 @@ class Suite:
         self.original_budgets={}
         self.recovering=bool(self.j.active)
         self.resume_transfer=self.j.exit_from in TASKS
+        self.coffee_run=self.coffee_exit=None
         self.run_identity=None
         if self.j.rotation:
             if not self.configure_run():return
@@ -613,11 +815,13 @@ class Suite:
         if self.running or self.busy() or self.j.blocked or self.review_required():return
         self.j.end_rotation()
         self.j.pending=[]
+        self.j.managed_free=''
+        self.j.no_shop=False
         self.j.extra=[]
         self.j.active=self.j.exit_from=''
         self.j.accounts.current=None
         if self.store(self.j.save):
-            self.rotation_ui.state.setText('已清空待执行项')
+            self.rotation_ui.set_state_text('已清空待执行项')
             self.show_plan('已清空待执行项')
 
     def pause(self):
@@ -628,6 +832,8 @@ class Suite:
 
     def interrupt(self,reason='队列已暂停'):
         self.command_result=self.stop_reason or reason
+        self.vine_loss_exit=False
+        self.coffee_run=self.coffee_exit=None
         self.stop_reason=''
         if self.handoff:self.handoff.stop.set()
         self.cooling=False
@@ -666,11 +872,25 @@ class Suite:
                 return dict(mode=mode,rounds=None,reserve=p.cafe_reserve.value())
             return dict(mode=mode,rounds=1)
         if key=='vine':
+            # Paid runs use the live balance or a CLI budget, not the unpaid round selector.
             return dict(mode=p.vine_mode.currentData(),
-                        rounds=caps.get('leisure',0)//5 or p.vine_rounds.value() or 1)
+                        rounds=None if caps.get('leisure') else (p.vine_rounds.value() or 1))
         return {}
 
+    def coffee_context(self):
+        """Bind an unpaid result to this live client and rotation entry only."""
+        if not self.running or self.j.skip_coffee is not True or not self.j.pending:return
+        if self.account_mode:
+            identity=self.rotation_ui.identity
+            uid=self.j.rotation['entries'][0]['uid']
+        else:
+            identity=self.run_identity
+            uid=''
+        if identity:return self.j,identity,uid,self.j.pending[0]
+
     def launch(self,resume=False):
+        self.vine_loss_exit=False
+        self.coffee_run=self.coffee_exit=None
         if self.account_mode:
             identity=self.rotation_ui.identity
             if not identity or locate()!=identity[0] or game_identity(identity[0])!=identity:
@@ -689,6 +909,7 @@ class Suite:
         caps=self.budgets.get(key,self.caps(key,False))
         if not self.store(lambda:self.j.accounts.open(key,caps,self.round_settings(key,caps))):return
         self.ledger=self.j.accounts.current
+        if key=='coffee':self.coffee_run=self.coffee_context()
         self.attempt=(key,time.monotonic(),self.ledger.row['spent'].copy())
         self.recent.clear()
         self.stopping=False
@@ -708,14 +929,30 @@ class Suite:
     def finish(self,key,text,stopped=False):
         if not self.running or self.j.active!=key:return
         self.recovering=False
-        if stopped or self.stopping or self.j.accounts.pending or not success(key,text):
+        # Only an unpaid, observed loss with a real successor is eligible.
+        # Do not classify standalone defeat, an abort or an old receipt as success.
+        j=self.j
+        loss_exit=bool(key=='vine' and j.skip_vine_loss is True and not self.pause_after
+                       and self.ledger and self.ledger.can_exit_vine_loss(text)
+                       and (len(j.pending)>1 or j.cycles.index<j.cycles.count
+                            or j.rotation and len(j.rotation['entries'])>1))
+        if stopped or self.stopping or j.accounts.pending or not (loss_exit or success(key,text)):
             self.interrupt('已暂停 · '+text)
             if self.j.accounts.pending:self.review_required()
             return
-        self.collect('完成')
+        skip_coffee=bool(key=='coffee' and self.coffee_run and not self.pause_after
+                         and self.coffee_run==self.coffee_context()
+                         and self.ledger and self.ledger is j.accounts.current
+                         and self.ledger.can_skip_coffee(text))
+        self.coffee_run=None
+        self.collect('跳过' if loss_exit else '完成')
         self.ledger=None
         cycle=self.j.cycles.index
         if not self.store(self.j.advance):return
+        self.vine_loss_exit=loss_exit
+        # advance() may have moved to the next account. Only the immediate
+        # handoff to this specific successor may finish the previous result.
+        self.coffee_exit=self.coffee_context() if skip_coffee and j.pending else None
         if self.account_mode and self.j.rotation['first']:
             if not self.configure_run():return
         elif self.j.cycles.index!=cycle:
@@ -739,10 +976,23 @@ class Suite:
         return self.run_identity==identity
 
     def transfer(self,h):
+        # A running handoff has already consumed its one-shot authorization.
+        # A read-only retry must never require a prior coffee run.
+        if not self.handoff and getattr(self,'coffee_exit',None) and (not h or QApplication.activeModalWidget()):
+            self.coffee_exit=None
         if self.running and self.awaiting and h and not self.account_mode and not self.same_client(h):
             self.interrupt('交接时游戏进程已变化，请核对后继续')
             return
         job=self.handoff
+        now=time.monotonic()
+        if (job and self.running and self.awaiting and now>=self.awaiting
+                and not self.account_mode and not job.account and not self.stopping and not self.pause_after
+                and not self.recovering and not self.j.active and not self.j.blocked and not self.j.accounts.pending
+                and h and h==job.h and self.run_identity and job.identity==self.run_identity
+                and not job.error and not job.stop.is_set() and job.recheck_until>now and not read_only(h)):
+            # Retain this exact exit transaction and its sent-button history.
+            # Also covers a verified result arriving just before this UI tick.
+            self.awaiting=job.recheck_until
         if job and not job.thread.is_alive():
             self.handoff=None
             if not self.running or not self.awaiting:return
@@ -771,9 +1021,14 @@ class Suite:
             if key=='vine' and not p.vine_enter.isChecked():
                 self.interrupt('请先开启红藤「自动进入牌桌」，再继续队列')
                 return
-            self.handoff=Handoff(h,self.j.exit_from,self.j.skip_coffee,self.hotel_target(),
+            skip_coffee=bool(getattr(self,'coffee_exit',None) and self.j.exit_from=='coffee' and not self.resume_transfer
+                             and not self.stopping and not self.pause_after and not self.j.accounts.pending
+                             and not self.j.blocked and self.coffee_exit==self.coffee_context())
+            self.coffee_exit=None
+            self.handoff=Handoff(h,self.j.exit_from,skip_coffee,self.hotel_target(),
                                  self.initial,p.buttons['background'].isChecked(),p.cursor_sync,mouse_guard=p.mouse_guard)
             self.handoff.resume_transfer=self.resume_transfer
+            self.handoff.skip_vine_loss=self.vine_loss_exit and self.j.skip_vine_loss
             self.handoff.verify_combat=bool(key=='hotel' and self.hotel_target()
                 and p.buttons['auto_combat'].isChecked())
             self.handoff.identity=self.run_identity
@@ -812,7 +1067,7 @@ class Suite:
     def tick(self,h):
         self.audio.tick(h)
         idle=not self.busy() and not self.running
-        for key in ('training','bindings','profiles','patrol'):
+        for key in ('training','bindings','profiles','axes','patrol'):
             self.p.pages[key].setEnabled(idle or (key=='patrol' and self.patrol.active))
         if not (getattr(self,'ready',False) or getattr(self.p,'executor',False)):return
         now=datetime.now()

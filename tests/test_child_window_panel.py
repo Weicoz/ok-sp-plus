@@ -50,6 +50,20 @@ class ChildWindowPanel(unittest.TestCase):
         self.assertFalse(json.loads(p.cfgpath.read_text(encoding='utf8'))['child_mode'])
         self.ask.assert_not_called()
 
+    def test_game_start_checks_only_after_cancelling_old_combat_setup(self):
+        p=self.panel()
+        with patch('app.game_start.defer') as defer:
+            def check(panel,*args):
+                self.assertFalse(panel.worker.preparing)
+                return True
+            defer.side_effect=check
+            for start in (p.toggle,p.toggle_coffee,p.toggle_hotel):
+                p.worker.preparing=True
+                start()
+                self.assertFalse(p.worker.preparing)
+                defer.assert_called_once()
+                defer.reset_mock()
+
     def test_busy_cannot_change_mode_but_preview_remains_accessible(self):
         p=self.panel()
         p.window_panel.interact['child'].click()

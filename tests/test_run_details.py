@@ -40,6 +40,102 @@ class Rooms(unittest.TestCase):
         self.assertEqual(timer.finish(24),{12:13})
 
 
+class SprintRooms(unittest.TestCase):
+    def setUp(self):
+        self.timer=RoomTimer()
+        self.sprint=SimpleNamespace(phase='room',done=0,owned=True,assigned=(1,12),fought=False)
+        self.hotel=SimpleNamespace(stage='',sprint=self.sprint,
+             route=SimpleNamespace(background=True,confirmed_room=None,observed_floor=None),
+             recovery=SimpleNamespace(phase=''),checkout=SimpleNamespace(phase=''))
+        self.reader=Mock()
+
+    def sample(self,t,phase='room',stage='',battle=False):
+        self.sprint.phase=phase
+        self.hotel.stage=stage
+        self.timer.sample(self.hotel,object(),battle,self.reader,t)
+        self.reader.words.assert_not_called()
+
+    def test_two_weekly_runs_accumulate_without_hall_or_summary_time(self):
+        for i,start in enumerate((10,150)):
+            self.sprint.done=i
+            self.sprint.fought=False
+            self.sample(start-3,'entry','lobby')
+            self.sample(start-2,stage='start')
+            self.sprint.fought=True
+            self.sample(start,battle=True)
+            self.sample(start+10,battle=True)
+            self.sample(start+13,stage='cards')
+            self.sample(start+15,stage='sprint')
+            self.sample(start+22,'paused','sprint')
+            self.sample(start+90,'score','lobby')
+        rooms=self.timer.finish(9999)
+        self.assertEqual(rooms,{1:30})
+        self.assertEqual(rooms.visits,{1:2})
+        self.assertFalse(self.timer.finish(10000))
+        with TemporaryDirectory() as folder:
+            report=RunDetails(Path(folder))
+            report.add(rooms=rooms)
+            self.assertEqual(report.rows[0][1:],['旅馆','第 1 间',2,30])
+
+    def test_new_receipt_cuts_gap_even_if_hall_frames_missed(self):
+        self.sprint.fought=True
+        for i in range(2):
+            self.sprint.done=i
+            self.sample(100*i+1,battle=True)
+            self.sample(100*i+4,battle=True)
+        self.assertEqual(self.timer.finish(500),{1:6})
+
+    def test_renewal_and_same_number_in_new_stay(self):
+        for i,start in enumerate((1,200)):
+            self.sprint.done=i
+            self.sprint.fought=True
+            self.sprint.assigned=(1,12)
+            self.sample(start,battle=True)
+            self.sample(start+6,battle=True)
+            self.hotel.recovery.phase='renew'
+            self.sample(start+8)
+            self.hotel.recovery.phase=''
+            self.sample(start+70,battle=True)
+            self.sample(start+73,battle=True)
+            self.sprint.assigned=None
+            self.sprint.fought=False
+            self.sample(start+75,battle=True)
+            self.sprint.assigned=(5,12)
+            self.sprint.fought=True
+            self.sample(start+76,battle=True)
+            self.sample(start+85,stage='sprint')
+        rooms=self.timer.finish(555)
+        self.assertEqual(rooms,{1:18,5:20})
+        self.assertEqual(rooms.visits,{1:2,5:2})
+
+    def test_entry_without_combat_is_not_a_completed_visit(self):
+        self.sample(0,stage='approach')
+        self.sample(2,stage='start')
+        self.sample(3,battle=True)  # A single unconfirmed HUD is insufficient.
+        self.sample(5,'entry','lobby')
+        self.assertEqual(self.timer.finish(50),{})
+
+    def test_door_shop_and_immediate_elite_battle_are_separate(self):
+        self.hotel.route.confirmed_room=(4,12)
+        self.hotel.route.observed_floor=4
+        self.sample(4,stage='shop_exit')
+        self.sample(7,stage='shop_exit')
+        self.sprint.assigned=None
+        self.sample(10,battle=True)
+        self.sprint.assigned=(5,12)
+        self.sprint.fought=True
+        self.sample(11,battle=True)
+        self.sample(28,stage='sprint')
+        self.assertEqual(self.timer.finish(900),{4:3,5:18})
+
+    def test_mock_sprint_preserves_full_mode(self):
+        self.hotel.sprint=Mock()
+        self.hotel.stage='doors'
+        self.hotel.route.observed_floor=4
+        for t in (1,2):self.timer.sample(self.hotel,object(),False,self.reader,t)
+        self.assertEqual(self.timer.finish(31),{4:30})
+
+
 class Reports(unittest.TestCase):
     def setUp(self):
         self.folder=Path(self.enterContext(TemporaryDirectory()))

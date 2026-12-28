@@ -31,6 +31,39 @@ class ConfigSafety(unittest.TestCase):
             p.window_monitor.stop()
             return p
 
+    def test_background_sprint_persists_and_is_always_free(self):
+        p=self.panel()
+        try:
+            for name in ('background','hotel_start','hotel_route','hotel_claim'):
+                p.buttons[name].setChecked(True)
+            p.hotel_budget.setValue(180)
+            def set_choice(name,value):
+                box=p.hotel_choices[name]
+                box.setCurrentIndex(box.findData(value))
+            set_choice('hotel_mode','weekly')
+            set_choice('hotel_runs',3)
+            set_choice('hotel_free','claim')
+            p.sync()
+            self.assertTrue(p.hotel_choices['hotel_runs'].isEnabled())
+            self.assertFalse(p.hotel_budget.isEnabled())
+            self.assertEqual(p.suite.caps('hotel',True),{'energy':0})
+            p.toggle_hotel()
+            self.assertTrue(p.worker.cfg['background'])
+            self.assertFalse(p.worker.cfg['hotel_claim'])
+            self.assertEqual(p.worker.cfg['hotel_budget'],0)
+            p.toggle_hotel()
+        finally:p.close()
+        p=self.panel()
+        try:
+            self.assertEqual([p.hotel_choices[k].currentData() for k in ('hotel_mode','hotel_runs','hotel_free')],
+                             ['weekly',3,'claim'])
+            p.hotel_choices['hotel_mode'].setCurrentIndex(0)
+            p.sync()
+            self.assertTrue(p.hotel_budget.isEnabled())
+            self.assertEqual(p.hotel_budget.value(),180)
+            self.assertFalse(p.hotel_choices['hotel_free'].isEnabled())
+        finally:p.close()
+
     def test_rotation_is_saved_and_hotel_only_overrides_it_temporarily(self):
         p=self.panel()
         try:
@@ -121,6 +154,23 @@ class ConfigSafety(unittest.TestCase):
             p.suite.rotation_ui.original=None
             p.close()
 
+    def test_manager_budget_opt_in_persists_and_reset_disables_it(self):
+        path=self.root/'settings-standard.json'
+        path.write_text('{"manager_daily_budget":"true","daily_spend":true}',encoding='utf8')
+        p=self.panel()
+        try:
+            self.assertFalse(p.manager_daily_budget.isChecked())
+            p.manager_daily_budget.setChecked(True)
+            self.assertTrue(json.loads(path.read_text(encoding='utf8'))['manager_daily_budget'])
+        finally:p.close()
+        p=self.panel()
+        try:
+            self.assertTrue(p.manager_daily_budget.isChecked())
+            p.tasks.reset['daily'].click()
+            self.assertFalse(p.manager_daily_budget.isChecked())
+            self.assertFalse(json.loads(path.read_text(encoding='utf8'))['manager_daily_budget'])
+        finally:p.close()
+
     def test_mute_invalid_type_defaults_off(self):
         path=self.root/'settings-standard.json'
         path.write_text('{"background_mute":"false"}',encoding='utf8')
@@ -132,7 +182,7 @@ class ConfigSafety(unittest.TestCase):
 
     def test_task_preferences_survive_restart_without_paid_actions(self):
         p=self.panel()
-        expected=dict(cafe_mode='peak',cafe_reserve=30,vine_mode='advance',vine_rounds=0,vine_retry=False)
+        expected=dict(cafe_mode='peak',cafe_reserve=350,vine_mode='advance',vine_rounds=0,vine_retry=False)
         try:
             p.cafe_claim.setChecked(True)
             p.vine_claim.setChecked(True)
@@ -155,7 +205,7 @@ class ConfigSafety(unittest.TestCase):
 
     def test_invalid_task_preferences_default_individually(self):
         path=self.root/'settings-standard.json'
-        data=dict(cafe_mode='bad',cafe_reserve=301,vine_mode='advance',vine_rounds=-1,vine_retry=1)
+        data=dict(cafe_mode='bad',cafe_reserve=-1,vine_mode='advance',vine_rounds=-1,vine_retry=1)
         path.write_text(json.dumps(data),encoding='utf8')
         p=self.panel()
         try:self.assertEqual(p.suite.plans.preferences(),dict(app.TASK_PREFERENCES,vine_mode='advance'))

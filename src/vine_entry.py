@@ -172,17 +172,19 @@ def reach_table(bot,state):
         if target is None:
             bot.wait(lambda a,g:entrance(g)=='world','未确认大世界，未发送菜单键',3)
             bot.report(label)
-            bot.b.interact('menu')
+            bot.ui_gesture('world','prompt_verified',lambda:bot.b.interact('menu'))
             bot.pause(.4)
         else:
             point,_=bot.wait(lambda a,g:target(g,bot.v),f'未确认「{label}」入口，请检查游戏是否响应',12)
+            bot.ui_finish('page_changed')
             bot.report(label)
             def current():
                 return target(gray720(bot.sample()),bot.v)
             def send(p,offset=False):
                 x,y=p
                 if offset and state=='game_menu':x,y=x-38,y-17
-                return bot.click(x,y,0,entry_check=lambda:same_entry(current(),p))
+                return bot.ui_click(state,'button_retry' if offset else 'prompt_verified',
+                                    x,y,0,entry_check=lambda:same_entry(current(),p))
             activate_entry(label,point,current,send,bot.pause,bot.report,retry=lambda p:send(p,True))
             bot.report(f'已尝试「{label}」，等待目标页面')
         state=expected

@@ -4,7 +4,9 @@ import re
 
 from PySide6.QtWidgets import QDialog, QLineEdit, QMessageBox, QVBoxLayout
 from qfluentwidgets import ComboBox
+from shiboken6 import isValid as _qt_is_valid
 
+import i18n
 from config_store import atomic_write_text
 from panel_kit import Button, caption, label, layout, surface, toggle
 from plan_tools import decode
@@ -34,10 +36,10 @@ class AccountQueue:
             box=layout(editor)
         box.addWidget(caption('同一游戏窗口按顺序运行。先在「计划任务」保存方案，再按游戏登录列表填写手机号前 3 位和后 4 位。UID 见游戏左下角。仅在本机保存。'))
         self.phone=QLineEdit()
-        self.phone.setPlaceholderText('138****1234 或 1381234')
+        i18n.bind_attr(self.phone,'setPlaceholderText','138****1234 或 1381234')
         self.phone.setMaxLength(11)
         self.uid=QLineEdit()
-        self.uid.setPlaceholderText('10 位 UID')
+        i18n.bind_attr(self.uid,'setPlaceholderText','10 位 UID')
         self.uid.setMaxLength(10)
         self.names=ComboBox()
         self.names.setMinimumWidth(145)
@@ -54,8 +56,11 @@ class AccountQueue:
             Button('secondary','查看队列与恢复',None,lambda:q.p.switchTo(q.p.pages['schedule'])))
         row(box,Button('secondary','所选账号的培养目标',None,self.edit_goals))
         box.addWidget(caption('每个 UID 独立保存目标和库存，未启用培养时按方案指定副本。可在「计划任务」定时轮换。从大世界或登录页开始，退出时保留登录记录。F8 暂停，继续时不消费。'))
-        self.state=label('',14,wrap=True)
+        self.state=label('',14,wrap=True,tr=False)
+        self._state_raw=''
         box.addWidget(self.state)
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)
         self.reload()
         try:
             data=decode(self.path)
@@ -64,9 +69,18 @@ class AccountQueue:
             self.rebuild(0)
         except FileNotFoundError:pass
         except (OSError,TypeError,ValueError,RecursionError):
-            self.state.setText('账号配置异常，请核对 runtime/automation/accounts.json')
+            self.set_state_text('账号配置异常，请核对 runtime/automation/accounts.json')
             panel.setEnabled(False)
-        if q.j.rotation and not q.j.blocked:self.state.setText('上次轮换未结束，请在「计划任务」核对后继续')
+        if q.j.rotation and not q.j.blocked:self.set_state_text('上次轮换未结束，请在「计划任务」核对后继续')
+
+    def set_state_text(self,text,*,raw=True):
+        self._state_raw=text if raw else self._state_raw
+        self.state.setText(i18n.translate_event(text) if raw else text)
+
+    def _retranslate(self):
+        if not _qt_is_valid(self.state):return
+        if self._state_raw:
+            self.state.setText(i18n.translate_event(self._state_raw))
 
     def reload(self):
         name=self.names.currentData()
@@ -84,7 +98,7 @@ class AccountQueue:
             self.uid.setText(item['uid'])
             index=self.names.findData(item['name'])
             self.names.setCurrentIndex(index)
-            if index<0:self.state.setText('原方案已移除，请另选方案并更新所选账号')
+            if index<0:self.set_state_text('原方案已移除，请另选方案并更新所选账号')
 
     def rebuild(self,i):
         self.list.clear()
@@ -123,8 +137,8 @@ class AccountQueue:
             atomic_write_text(self.path,json.dumps(items,ensure_ascii=False,indent=2))
             self.entries=items
             self.rebuild(i)
-            self.state.setText(f'已保存 {len(items)} 个账号 · 移除只影响本机轮换列表')
-        except (ValueError,OSError) as exc:self.state.setText(str(exc))
+            self.set_state_text(f'已保存 {len(items)} 个账号 · 移除只影响本机轮换列表')
+        except (ValueError,OSError) as exc:self.set_state_text(str(exc))
 
     def account_goals(self,uid):
         from training_goals import TrainingGoals
@@ -141,12 +155,12 @@ class AccountQueue:
             uid=self.entries[i]['uid']
             goals=self.account_goals(uid)
             dialog=QDialog(self.q.p)
-            dialog.setWindowTitle('轮换账号 · UID …'+uid[-4:]+' · 独立培养目标与库存')
+            dialog.setWindowTitle(i18n.t('轮换账号 · UID …{tail} · 独立培养目标与库存',tail=uid[-4:]))
             dialog.resize(980,680)
             QVBoxLayout(dialog).addWidget(goals.page)
             dialog.exec()
             dialog.deleteLater()
-        except (OSError,ValueError) as exc:self.state.setText(str(exc))
+        except (OSError,ValueError) as exc:self.set_state_text(str(exc))
 
     def snapshot(self):
         validate_accounts(self.entries)
@@ -162,18 +176,19 @@ class AccountQueue:
                 raise ValueError('旅馆轮换需要指定关卡、自动开战、过门和通关返回')
             if 'vine' in plan['order'] and not options['vine_enter']:
                 raise ValueError('红藤轮换需要开启自动进入牌桌')
-            title=' → '.join(TASKS[k] for k in plan['order'])
+            title=' → '.join(i18n.t(TASKS[k]) for k in plan['order'])
             preview.append(f"…{item['uid'][-4:]}  ·  {item['name']}  ·  {title} × {plan['cycles']['repeat']}")
         return entries,preview
 
-    def schedule_snapshot(self,mode,anchor,paid,skip_coffee):
+    def schedule_snapshot(self,mode,anchor,paid,skip_coffee,skip_vine_loss=False):
         self.q.plans.available()
         entries,preview=self.snapshot()
-        warning='各账号按各自的方案预算消费。' if paid else '不消费体力、空闲行程或补活跃物品。'
-        if skip_coffee:warning+='会跳过未领取的咖啡奖励。'
+        warning=i18n.t('各账号按各自的方案预算消费。' if paid else '不消费体力、空闲行程或补活跃物品。')
+        if skip_coffee:warning+=i18n.t('会跳过未领取的咖啡奖励。')
+        if skip_vine_loss:warning+=i18n.t('交接时将放弃红藤失败奖励。')
         prompt=(f'{mode} · {anchor:%Y-%m-%d %H:%M}\n'+'\n'.join(preview)+'\n\n'+warning+
-                '\n届时将退出当前账号并保留登录记录。需要游戏已启动。确认保存？')
-        if QMessageBox.question(self.q.p,'定时轮换账号',prompt,QMessageBox.Yes|QMessageBox.No,
+                '\n'+i18n.t('届时将退出当前账号并保留登录记录。需要游戏已启动。确认保存？'))
+        if QMessageBox.question(self.q.p,i18n.t('定时轮换账号'),prompt,QMessageBox.Yes|QMessageBox.No,
                                 QMessageBox.No)==QMessageBox.Yes:return entries
 
     def scheduled_start(self):
@@ -192,7 +207,7 @@ class AccountQueue:
             msg='定时轮换已跳过 · '+str(exc)
             q.p.note(msg)
             q.show_plan(msg)
-            self.state.setText(msg)
+            self.set_state_text(msg)
             return False
 
     def start(self):
@@ -201,12 +216,13 @@ class AccountQueue:
             q.plans.available()
             entries,preview=self.snapshot()
             spend=self.cost.isChecked()
-            warning='各账号分别按方案清体力、领奖和补活跃。' if spend else '本次不消费体力、空闲行程或补活跃物品。'
-            if q.j.skip_coffee:warning+='交接时将跳过未领的咖啡奖励。'
+            warning=i18n.t('各账号分别按方案清体力、领奖和补活跃。' if spend else '本次不消费体力、空闲行程或补活跃物品。')
+            if q.j.skip_coffee:warning+=i18n.t('交接时将跳过未领的咖啡奖励。')
+            if q.j.skip_vine_loss:warning+=i18n.t('交接时将放弃红藤失败奖励。')
             identity=screen.game_identity(screen.locate())
             if not identity:raise ValueError('请先启动游戏并确认目标窗口')
-            if QMessageBox.question(q.p,'开始多账号轮换','\n'.join(preview)+'\n\n'+warning+
-                    '\n将退出当前账号并保留登录记录，最后停在最后一个账号。继续？',
+            if QMessageBox.question(q.p,i18n.t('开始多账号轮换'),'\n'.join(preview)+'\n\n'+warning+
+                    '\n'+i18n.t('将退出当前账号并保留登录记录，最后停在最后一个账号。继续？'),
                     QMessageBox.Yes|QMessageBox.No,QMessageBox.No)!=QMessageBox.Yes:return
             q.plans.available()
             if screen.game_identity(screen.locate())!=identity or not self.bind(identity):
@@ -217,7 +233,7 @@ class AccountQueue:
             finally:
                 if not q.running:self.release()
         except (ValueError,OSError,KeyError,TypeError,RecursionError) as exc:
-            self.state.setText('未开始 · '+str(exc))
+            self.set_state_text('未开始 · '+str(exc))
 
     def apply(self):
         q=self.q

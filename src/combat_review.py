@@ -4,11 +4,20 @@ import math
 from bisect import bisect_right
 from collections import Counter
 from datetime import datetime
+from focus_review import focus_summary
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import QAbstractItemView, QApplication, QComboBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QTableWidget, QTableWidgetItem, QVBoxLayout
+from shiboken6 import isValid as _qt_is_valid
+import i18n
 KIND_LABELS = {'defense':'防御','trial_end':'挑战结束','trial_stats':'挑战统计','rotation': '打轴', 'input': '输入', 'state': '画面状态', 'error': '错误', 'skill_feedback': '技能复核', 'combat_focus': '焦点', 'configure': '配置', 'setup_cached': '设置缓存',
                'cancel_setup': '取消核对', 'hotel_move_skipped': '移动跳过', 'hotel_entry_skipped': '入住跳过', 'defense_skipped': '防御跳过', 'attack_resumed': '普攻恢复', 'background_attack': '后台普攻', 'hotel_cursor': '光标恢复'}
+KIND_LABELS.update(defense_feedback='防御复核', attack_feedback='普攻复核')
+FEEDBACK = dict(cleared='连续两帧未见提示', changed='提示切换', persistent='提示持续，效果未确认',
+                uncertain='提示不稳定', rearmed='出现新提示', interrupted='复核中断',
+                scene_still='画面变化不足，不补按', hold_uncertain='角色区域静止，未补按',
+                retry_hold='角色区域静止，尝试恢复', reposted='已重新投递普攻', retry_refused='普攻补按未发送',
+                capture_lost='画面中断，已停止复核')
 COLS = ('时间', '类型', '回合', '队伍', '槽位', '步骤', '按键', '详情')
 THEMES = {'dark': dict(bg='#17171e', panel='#1d1d26', alt='#20202a', head='#27272c', ink='#f3f4fa', dim='#a3a4b3', edge='#2a2a34', sel='#15283a'), 'light': dict(bg='#f8f9fc', panel='#ffffff', alt='#f3f5f9', head='#ebedf2', ink='#191c26', dim='#5f6574', edge='#dfe2ea', sel='#e2f1ff')}
 STYLE = """QDialog{background:%(bg)s;color:%(ink)s} QLabel{color:%(ink)s;background:transparent}
@@ -288,6 +297,11 @@ def describe_record(record):
         elif buff not in (None, '', [], {}):
             bits.append('增益 ' + _text(buff))
         return ' · '.join(str(x) for x in bits if x not in (None, '')) or '—'
+    if k in ('defense_feedback','attack_feedback'):
+        text = ('后台' if r.get('background') else '前台')+' · '+FEEDBACK.get(r.get('reason'), '未确认')
+        if r.get('input_seq') is not None:
+            text += f" · 首次输入 #{r['input_seq']} · {r.get('attempts',1)} 次 · {r.get('elapsed_ms',0)} ms"
+        return text
     if k == 'input':
         result = {'sent': '已发送', 'unknown': '结果未知', 'not_sent': '未发送'}.get(r.get('result'), r.get('result', ''))
         bits = [r.get('move'), r.get('label'), result, None if r.get('pressed') is None else ('已按下' if r['pressed'] else '未按下')]
@@ -301,6 +315,8 @@ def describe_record(record):
         return text + (f" · {r['elapsed_ms']} ms" if r.get('elapsed_ms') is not None else '')
     if k == 'defense':
         label = str(r.get('reason') or r.get('decision') or r.get('key') or '—')
+        if r.get('persistent_retry'):
+            label = f"提示持续 · 后台补按第 {r['persistent_retry']} 次"
         if 'sent' in r:
             label += ' · ' + ('已发送' if r['sent'] else '发送未确认')
         if r.get('age_ms') is not None:
@@ -319,31 +335,37 @@ def describe_record(record):
 class CombatReviewDialog(QDialog):
     def __init__(self, records, parent=None):
         super().__init__(parent)
-        self.setWindowTitle('战斗复盘 · 时间线'); self.setModal(False); self.setWindowModality(Qt.NonModal); self.resize(1040, 660)
+        i18n.bind_attr(self, 'setWindowTitle', '战斗复盘 · 时间线'); self.setModal(False); self.setWindowModality(Qt.NonModal); self.resize(1040, 660)
         self.setAttribute(Qt.WA_DeleteOnClose, True)
         self.rows = sort_records([r for r in records if isinstance(r, dict)])
         self.origin = _num(self.rows[0].get('time')) if self.rows else 0.0
         palette = self.parentWidget().palette() if self.parentWidget() is not None else QApplication.palette()
         self.setStyleSheet(STYLE % THEMES['dark' if palette.color(QPalette.Window).lightness() < 128 else 'light'])
         root = QVBoxLayout(self); root.setContentsMargins(14, 12, 14, 12); root.setSpacing(8)
-        head = QHBoxLayout(); title = QLabel('战斗时间线'); title.setObjectName('title'); self.count = QLabel(); self.count.setObjectName('dim')
+        head = QHBoxLayout(); title = QLabel(); i18n.bind_attr(title, 'setText', '战斗时间线'); title.setObjectName('title'); self.count = QLabel(); self.count.setObjectName('dim')
         head.addWidget(title); head.addStretch(1); head.addWidget(self.count); root.addLayout(head)
-        self.kind = self._combo([('全部类型', 'all')] + [(KIND_LABELS.get(k, k), k) for k in sorted({str(r.get('kind')) for r in self.rows if r.get('kind')})])
-        self.team = self._combo([('全部队伍', 'all')] + [(t, t) for t in sorted({str(r['team']) for r in self.rows if r.get('team') not in (None, '')})])
+        kind_entries = [('全部类型', 'all')] + [(KIND_LABELS.get(k, k), k) for k in sorted({str(r.get('kind')) for r in self.rows if r.get('kind')})]
+        team_entries = [('全部队伍', 'all')] + [(t, t) for t in sorted({str(r['team']) for r in self.rows if r.get('team') not in (None, '')})]
+        self.kind = self._combo(kind_entries)
+        i18n.bind_combo(self.kind, kind_entries)
+        self.team = self._combo(team_entries)
+        i18n.bind_combo(self.team, team_entries)
         self.round_box = self._combo([('全部回合', 'all')] + [(f'回合 {n}', n) for n in rounds(self.rows)])
-        self.search = QLineEdit(); self.search.setPlaceholderText('筛选原因 / 按键 / 标签…'); self.search.setClearButtonEnabled(True)
+        self.search = QLineEdit(); i18n.bind_attr(self.search, 'setPlaceholderText', '筛选原因 / 按键 / 标签…'); self.search.setClearButtonEnabled(True)
         bar = QHBoxLayout()
         for w in (self.kind, self.team, self.round_box): bar.addWidget(w)
         bar.addWidget(self.search, 1); root.addLayout(bar)
         rs = rounds(self.rows)
         self.left = self._combo([(f'回合 {n}', n) for n in rs] or [('无轮次数据', None)])
         self.right = self._combo([(f'回合 {n}', n) for n in rs] or [('无轮次数据', None)], 1 if len(rs) > 1 else 0)
+        cmp_left_lbl = QLabel(); i18n.bind_attr(cmp_left_lbl, 'setText', '分轮对比')
+        cmp_mid_lbl = QLabel(); i18n.bind_attr(cmp_mid_lbl, 'setText', '对比')
         cmp = QHBoxLayout()
-        for w in (QLabel('分轮对比'), self.left, QLabel('对比'), self.right): cmp.addWidget(w)
+        for w in (cmp_left_lbl, self.left, cmp_mid_lbl, self.right): cmp.addWidget(w)
         cmp.addStretch(1); root.addLayout(cmp)
         self.diff = QLabel(); self.diff.setObjectName('diff'); self.diff.setWordWrap(True); root.addWidget(self.diff)
         self.stats = QLabel(); self.stats.setTextFormat(Qt.PlainText); self.stats.setObjectName('diff'); self.stats.setWordWrap(True); root.addWidget(self.stats)
-        self.table = QTableWidget(0, len(COLS)); self.table.setHorizontalHeaderLabels(COLS)
+        self.table = QTableWidget(0, len(COLS)); self.table.setHorizontalHeaderLabels([i18n.t(c) for c in COLS])
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers); self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.verticalHeader().setVisible(False); self.table.setShowGrid(False); self.table.setAlternatingRowColors(True)
         header = self.table.horizontalHeader(); header.setSectionResizeMode(QHeaderView.ResizeToContents)
@@ -351,50 +373,76 @@ class CombatReviewDialog(QDialog):
         for combo in (self.kind, self.team, self.round_box): combo.currentIndexChanged.connect(self.refresh)
         self.search.textChanged.connect(self.refresh)
         self.left.currentIndexChanged.connect(self._update_diff); self.right.currentIndexChanged.connect(self._update_diff)
-        self.left.setEnabled(bool(rs)); self.right.setEnabled(bool(rs)); self._update_diff(); self.refresh()
+        self.left.setEnabled(bool(rs)); self.right.setEnabled(bool(rs))
+        self._i18n_cb = self._retranslate
+        i18n.on_change(self._i18n_cb)
+        self._retranslate()
     @staticmethod
     def _combo(items, current=0):
         box = QComboBox()
-        for text, data in items: box.addItem(text, data)
+        for text, data in items: box.addItem(i18n.t(text), data)
         if current: box.setCurrentIndex(current)
         return box
+    def _retranslate(self):
+        if not _qt_is_valid(self): return
+        self.table.setHorizontalHeaderLabels([i18n.t(c) for c in COLS])
+        for box in (self.round_box, self.left, self.right):
+            for idx in range(box.count()):
+                data = box.itemData(idx)
+                if data == 'all':
+                    box.setItemText(idx, i18n.t('全部回合'))
+                elif data is None:
+                    box.setItemText(idx, i18n.t('无轮次数据'))
+                else:
+                    box.setItemText(idx, i18n.t('回合 {n}', n=data))
+        self._update_diff()
+        self.refresh()
     def refresh(self, *_):
         rows = filter_records(self.rows, kind=self.kind.currentData(), team=self.team.currentData(), round_no=self.round_box.currentData(), text=self.search.text())
         # Filtering by keyword removes intermediate events and distorts durations.
         scope = filter_records(self.rows,team=self.team.currentData(),round_no=self.round_box.currentData())
         show_stats = any(r.get('kind') == 'rotation' for r in scope)
-        self.stats.setVisible(show_stats)
-        if show_stats:
-            self.stats.setText(describe_summary(review_summary(scope)))
-        self.stats.setToolTip('按队伍与回合统计，站场时间仅按连续日志估算。')
+        counts = Counter()
+        for segment in focus_summary(scope):
+            counts[segment['background']] += segment['defense_sent']
+        messages = [i18n.translate_event(describe_summary(review_summary(scope)))] if show_stats else []
+        if sum(counts.values()):
+            extra = i18n.t(' · 未知 {n}',n=counts[None]) if counts[None] else ''
+            messages.append(i18n.t('防御投递（含补按）  前台 {fg} · 后台 {bg}{extra}  ·  仅统计发送次数',fg=counts[False],bg=counts[True],extra=extra))
+        self.stats.setVisible(bool(messages))
+        self.stats.setText('\n'.join(messages))
+        self.stats.setToolTip(i18n.t('按队伍与回合统计，站场时间仅按连续日志估算。'))
         self.table.setRowCount(len(rows))
         for i, r in enumerate(rows):
             t, rnd = r.get('time'), r.get('round')
-            cells = (format_time(t), KIND_LABELS.get(r.get('kind'), str(r.get('kind', ''))), '' if rnd is None else str(rnd),
+            kind_key = r.get('kind')
+            kind_text = i18n.t(KIND_LABELS[kind_key]) if kind_key in KIND_LABELS else str(kind_key or '')
+            cells = (format_time(t), kind_text, '' if rnd is None else str(rnd),
                      str(r.get('team') or ''), '' if r.get('slot') is None else str(r.get('slot')), '' if r.get('step') is None else str(r.get('step')),
-                     str(r.get('key') if r.get('key') not in (None, '') else r.get('move') or ''), describe_record(r))
+                     str(r.get('key') if r.get('key') not in (None, '') else r.get('move') or ''), i18n.translate_event(describe_record(r)))
             for j, value in enumerate(cells):
                 item = QTableWidgetItem(value)
                 if j < len(cells) - 1: item.setTextAlignment(Qt.AlignCenter)
                 else: item.setToolTip(value)
                 if j == 0 and t is not None: item.setToolTip(str(t))
                 self.table.setItem(i, j, item)
-        if not self.rows: self.count.setText('暂无记录，完成一场战斗后再来看看吧')
-        elif not rows: self.count.setText('没有符合筛选条件的记录，请调整筛选条件')
-        else: self.count.setText(f'显示 {len(rows)} / {len(self.rows)} 条记录')
+        if not self.rows: self.count.setText(i18n.t('暂无记录，完成一场战斗后再来看看吧'))
+        elif not rows: self.count.setText(i18n.t('没有符合筛选条件的记录，请调整筛选条件'))
+        else: self.count.setText(i18n.t('显示 {shown} / {total} 条记录', shown=len(rows), total=len(self.rows)))
     def _update_diff(self, *_):
         left, right = self.left.currentData(), self.right.currentData()
-        if left is None or right is None: self.diff.setText(EMPTY_DIFF_HINT); return
+        if left is None or right is None: self.diff.setText(i18n.t(EMPTY_DIFF_HINT)); return
         data = compare_rounds(self.rows, left, right)
         def line(info):
             sends = info['sends']
             blocks = info['defense_keys']
-            return (f"回合 {info['round']}　E × {sends.get('E',0)}　长 E × {sends.get('holdE',0)}　"
-                    f"Q × {sends.get('Q',0)}　格挡 × {blocks.get('guard',0)}　"
-                    f"闪避 × {blocks.get('dodge',0)}")
+            return (i18n.t('回合 {n}', n=info['round']) + f"　E × {sends.get('E',0)}　" + i18n.t('长 E') + f" × {sends.get('holdE',0)}　"
+                    f"Q × {sends.get('Q',0)}　" + i18n.t('格挡') + f" × {blocks.get('guard',0)}　"
+                    + i18n.t('闪避') + f" × {blocks.get('dodge',0)}")
         self.diff.setText(line(data['left']) + '     /     ' + line(data['right']))
         d = data['delta']
-        self.diff.setToolTip(f"右侧比左侧多出的记录数　事件 {d['events']:+d} · E 亮 {d['e']:+d} · Q 亮 {d['q']:+d}")
+        self.diff.setToolTip(i18n.t('右侧比左侧多出的记录数　事件 {events:+d} · E 亮 {e:+d} · Q 亮 {q:+d}',
+                                    events=d['events'], e=d['e'], q=d['q']))
 
 
 def show_review(parent, journal):

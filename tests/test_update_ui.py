@@ -23,6 +23,33 @@ def spin(until, seconds=5):
 
 
 class UpdatesTest(unittest.TestCase):
+    def test_manual_github_proxy_survives_reopening_without_changing_source_or_key(self):
+        from pyappify import package_update as pu
+        info=dict(sources=['github','mirrorchyan'],chosen=True,selected='github',has_mirrorchyan_cdk=True)
+        with TemporaryDirectory() as folder, patch.object(pu,'get_update_sources',return_value=info), \
+             patch.object(pu,'find_app_dir',return_value=folder), \
+             patch.object(pu,'set_update_source') as source, patch.object(pu,'set_mirrorchyan_cdk') as key, \
+             patch.object(ui.QMessageBox,'warning') as warning:
+            dlg=ui.PackageSettings(self.panel)
+            self.assertTrue(dlg.proxy_address.isHidden())
+            dlg.proxy_mode.setCurrentIndex(dlg.proxy_mode.findData('manual'))
+            self.assertFalse(dlg.proxy_address.isHidden())
+            dlg.proxy_address.setText('http://test:pass@127.0.0.1:7890')
+            dlg.accept()
+            warning.assert_called_once()
+            self.assertNotIn('pass@',str(warning.call_args))
+            self.assertFalse((Path(folder)/ui.update_proxy.FILE).exists())
+            dlg.proxy_address.setText('http://127.0.0.1:7890')
+            dlg.accept()
+            self.assertEqual(dlg.result(),ui.QDialog.DialogCode.Accepted.value)
+            reopened=ui.PackageSettings(self.panel)
+            self.assertEqual(reopened.proxy_mode.currentData(),'manual')
+            self.assertEqual(reopened.proxy_address.text(),'http://127.0.0.1:7890')
+            self.assertEqual(reopened.source.currentData(),'github')
+            self.assertEqual(reopened.key.text(),'')
+            source.assert_not_called()
+            key.assert_not_called()
+
     @classmethod
     def setUpClass(cls):
         cls.qt = QApplication.instance() or QApplication([])
@@ -139,6 +166,70 @@ class UpdatesTest(unittest.TestCase):
                 else:
                     download.assert_not_called()
 
+    def test_launcher_does_not_start_a_download_for_missing_or_unusable_tags(self):
+        ui.pyappify.app_version='v0.2.28'
+        self.panel.history=SimpleNamespace(currentData=lambda:'v0.2.28')
+        with (patch.object(ui.pyappify,'is_package_install',return_value=True),
+              patch.object(self.u,'download') as download, patch.object(self.u,'check') as check,
+              patch.object(self.u,'select_version') as select):
+            for tag in ('v0.2.14','v0.2.25','../v0.2.29','v0.2.28','',None,'v2.0.0 --flag'):
+                self.u.launcher_version(tag)
+            select.assert_not_called()
+            check.assert_not_called()
+            download.assert_not_called()
+
+    def test_launcher_history_uses_the_existing_confirmation_and_respects_busy_state(self):
+        ui.pyappify.app_version='v0.2.28'
+        self.panel.history=SimpleNamespace(currentData=lambda:'v0.2.27')
+        with (patch.object(ui.pyappify,'is_package_install',return_value=True),
+              patch.object(self.u,'download') as download, patch.object(ui,'QMessageBox') as box,
+              patch.object(ui,'QCheckBox')):
+            self.panel.running=True
+            self.u.launcher_version('v0.2.27')
+            box.assert_not_called()
+            self.panel.running=False
+            box.return_value.clickedButton.return_value=None
+            self.u.launcher_version('v0.2.27')
+            box.return_value.exec.assert_called_once()
+            download.assert_not_called()
+
+    def test_launcher_update_only_offers_the_selected_release(self):
+        ui.pyappify.app_version='v0.2.28'
+        self.panel.preview_updates=ui.QCheckBox(self.panel)
+        entries=[dict(version=tag) for tag in ('v0.2.31','v0.2.29','v0.2.30.dev2')]
+        with (patch.object(ui.pyappify,'is_package_install',return_value=True),
+              patch.object(ui.update_sources,'versions',return_value=entries) as versions,
+              patch.object(self.u,'offer') as offer):
+            for tag in ('v0.2.29','v0.2.30.dev2'):
+                self.u.launcher_version(tag)
+                self.assertTrue(spin(lambda:self.u.check_job is None))
+                self.assertEqual(versions.call_args.args[0],'.dev' in tag)
+                self.assertEqual(self.u.offered['version'],tag)
+                self.assertEqual(list(self.u.available),[tag])
+            offer.reset_mock()
+            self.u.launcher_version('v0.2.33')
+            self.assertTrue(spin(lambda:self.u.check_job is None))
+            self.assertIsNone(self.u.offered)
+            self.assertIn('不可用',self.panel.update_status.text())
+            offer.assert_not_called()
+
+    def test_launcher_check_preferences_do_not_override_disabled_session(self):
+        self.panel.preview_updates=ui.QCheckBox(self.panel)
+        with patch.object(self.u,'check') as check:
+            self.u.startup('MANUAL_UPDATE')
+            check.assert_not_called()
+            self.assertFalse(self.panel.preview_updates.isChecked())
+            self.u.startup('AUTO_UPDATE_PRE_RELEASE')
+            self.assertTrue(self.panel.preview_updates.isChecked())
+            check.assert_called_once_with(quiet=True,include_preview=True)
+            check.reset_mock()
+            self.u.startup('AUTO_UPDATE')
+            check.assert_called_once_with(quiet=True)
+            check.reset_mock()
+            self.panel.auto_update=SimpleNamespace(isChecked=lambda:False)
+            self.u.startup('AUTO_UPDATE_PRE_RELEASE')
+            check.assert_not_called()
+
     def test_background_check_does_not_popup(self):
         with (patch.object(ui.update_sources,'versions',side_effect=ui.update_sources.MirrorUnavailable('超时')),
               patch.object(ui,'QMessageBox') as box):
@@ -208,6 +299,62 @@ class UpdatesTest(unittest.TestCase):
         self.assertIn("最新", self.panel.update_status.text())
         self.assertIsNone(self.u.offered)
 
+    def test_progress_dialog_tracks_bytes_speed_verification_and_cancel(self):
+        started = threading.Event()
+        finished = threading.Event()
+        def download(version, timeout, cancel, source, *, progress):
+            progress.begin(20_000_000)
+            progress.received(7_500_000)
+            started.set()
+            cancel.wait(5)
+            finished.set()
+            raise InterruptedError
+        with patch.object(ui.update_sources, 'download', download):
+            self.u.download('v0.2.29', source='github')
+            self.assertTrue(started.wait(2))
+            self.assertTrue(spin(lambda: self.u.speed.text().endswith('/s')))
+            self.assertEqual(self.u.percent.text(), '37%')
+            self.assertEqual(self.u.bar.value(), 37)
+            self.assertEqual(self.u.amount.text(), '7.50 MB / 20.00 MB')
+            self.u.meter.verifying()
+            self.u.refresh_progress()
+            self.assertIn('校验', self.u.label.text())
+            self.assertEqual(self.u.speed.text(), '')
+            self.u.cancel_button.click()
+            self.assertTrue(finished.wait(2))
+        self.assertFalse(self.u.progress_timer.isActive())
+        self.assertIsNone(self.u.meter)
+        self.assertIsNone(self.u.stage)
+        self.closed.assert_not_called()
+
+    def test_unknown_length_and_late_cancelled_update_cannot_affect_next_job(self):
+        def hold(version, timeout, cancel, source, *, progress):
+            cancel.wait(5)
+            raise InterruptedError
+        with patch.object(ui.update_sources, 'download', hold):
+            self.u.download('v0.2.28')
+            previous, old = self.u.job, self.u.meter
+            old.begin(60)
+            old.received(30)
+            self.u.refresh_progress()
+            self.assertEqual(self.u.percent.text(), '50%')
+            self.u.dialog.reject()
+            self.u.download('v0.2.29')
+            old.received(60)
+            self.u.on_downloaded(previous, ('v0.2.28', 'obsolete'), '')
+            self.assertIn('连接', self.u.amount.text())
+            self.assertEqual(self.u.speed.text(), '')
+            self.u.meter.begin()
+            self.u.meter.received(123_000)
+            self.u.refresh_progress()
+            self.assertEqual(self.u.percent.text(), '')
+            self.assertEqual(self.u.bar.maximum(), 0)
+            self.assertEqual(self.u.amount.text(), '已下载 123.00 KB')
+            self.assertIsNone(self.u.stage)
+            self.u.shutdown()
+        self.assertFalse(self.u.progress_timer.isActive())
+        self.assertFalse(self.u.dialog.isVisible())
+
     def test_cancelled_download_keeps_current_version(self):
         started = threading.Event()
 
@@ -233,6 +380,7 @@ class UpdatesTest(unittest.TestCase):
                 patch.object(self.panel, "isActiveWindow", return_value=True):
             self.u.download("v0.2.0")
             self.assertTrue(spin(lambda: self.u.stage is not None))
+            self.assertFalse(self.u.progress_timer.isActive())
             start.assert_not_called()
             self.panel.running = False
             self.assertTrue(spin(lambda: start.called))
@@ -247,6 +395,7 @@ class UpdatesTest(unittest.TestCase):
             self.assertTrue(spin(lambda: self.u.job is None))
         warning.assert_called_once()
         self.assertIn("timed out", self.panel.update_status.text())
+        self.assertFalse(self.u.progress_timer.isActive())
 
 
 if __name__ == "__main__":

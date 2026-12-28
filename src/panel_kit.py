@@ -1,5 +1,6 @@
 """Small Qt components shared by the OK-SP sidebar, toolbar and task browser."""
 from enum import Enum
+import i18n
 from PySide6.QtCore import Qt, QSize, QRectF
 from PySide6.QtGui import QColor, QFont, QPainter, QPixmap, QIcon, QPainterPath, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
@@ -113,13 +114,16 @@ class Wrapped(QLabel):
             self.setMinimumHeight(max(0,self.heightForWidth(self.width())))
 
 
-def label(text='', size=14, bold=False, ink='text', wrap=False, elide=False):
+def label(text='', size=14, bold=False, ink='text', wrap=False, elide=False, tr=True):
     w = Elided() if elide else Wrapped() if wrap else QLabel()
     w.setProperty('ink', ink)
     w.setFont(font(size, bold))
     w.setTextFormat(Qt.PlainText)
     w.setWordWrap(wrap)
-    w.setText(text)
+    if tr and text:
+        i18n.bind_attr(w, 'setText', text)
+    else:
+        w.setText(text)
     w.setAttribute(Qt.WA_TransparentForMouseEvents)
     if ink in ('count','chip'):
         w.setAlignment(Qt.AlignCenter)
@@ -130,8 +134,8 @@ def label(text='', size=14, bold=False, ink='text', wrap=False, elide=False):
     return w
 
 
-def caption(text=''):
-    return label(text, 13, ink='dim', wrap=True)
+def caption(text='', tr=True):
+    return label(text, 13, ink='dim', wrap=True, tr=tr)
 
 
 class RunIcon(Enum):
@@ -194,8 +198,10 @@ class Glyph(QLabel):
 
 
 class Button(QPushButton):
-    def __init__(self, kind, text='', icon=None, slot=None, height=34):
+    def __init__(self, kind, text='', icon=None, slot=None, height=34, tr=True):
         super().__init__(text)
+        if tr and text:
+            i18n.bind_attr(self, 'setText', text)
         self.setProperty('kind', kind)
         self.setFont(font(13))
         self.setFixedHeight(height)
@@ -224,7 +230,7 @@ class Button(QPushButton):
         self.update()
 
     def set_task_action(self,text,stopping):
-        self.setText(text)
+        i18n.bind_attr(self, 'setText', text)
         self.set_kind('stop' if stopping else 'go')
         self.symbol=RunIcon.STOP if stopping else RunIcon.PLAY
         self.tint='danger' if stopping else '#ffffff'
@@ -270,9 +276,10 @@ def toggle(checked, title):
     w.hBox.setSpacing(0)
     w.setChecked(checked)
     w.setFixedWidth(46)
-    w.setAccessibleName(title)
-    w.indicator.setAccessibleName(title)
-    w.setToolTip(title)
+    if title:
+        i18n.bind_attr(w, 'setAccessibleName', title)
+        i18n.bind_attr(w.indicator, 'setAccessibleName', title)
+        i18n.bind_attr(w, 'setToolTip', title)
     return w
 
 class WindowButton(Button):
@@ -321,42 +328,44 @@ class Shell(FramelessWindow):
         bar.setFixedHeight(54)
         main.addWidget(bar)
         run = layout(bar, True, (20,0,14,0), 10)
-        self.dot = label('●', 15)
-        self.client = label('SilverPalaceClient-Win64-Shipping.exe', 13, True)
-        self.connection = label('', 13, ink='dim')
-        self.method = label('WGC 优先', 12, ink='chip')
-        self.input_mode = label('', 12, ink='chip')
-        self.summary = label('', 12, ink='dim', elide=True)
+        self.dot = label('●', 15, tr=False)
+        self.client = label('SilverPalaceClient-Win64-Shipping.exe', 13, True, tr=False)
+        self.connection = label('', 13, ink='dim', tr=False)
+        self.method = label('WGC 优先', 12, ink='chip', tr=False)
+        self.input_mode = label('', 12, ink='chip', tr=False)
+        self.summary = label('', 12, ink='dim', elide=True, tr=False)
         self.capture_link = WindowButton('small',slot=self.open_window_panel,height=39)
-        self.capture_link.setAccessibleName('游戏窗口设置')
+        i18n.bind_attr(self.capture_link, 'setAccessibleName', '游戏窗口设置')
         strip=layout(self.capture_link,True,(10,0,9,0),9)
         for widget in (self.dot,self.client,self.connection,self.method,self.input_mode):
             strip.addWidget(widget,0,Qt.AlignVCenter)
         strip.addWidget(Glyph(Icon.CHEVRON_DOWN_MED,'dim',13))
-        self.capture_link.setToolTip('窗口采集与后台运行')
+        i18n.bind_attr(self.capture_link, 'setToolTip', '窗口采集与后台运行')
         run.addWidget(self.capture_link)
         self.summary.setAttribute(Qt.WA_TransparentForMouseEvents, False)
         run.addWidget(self.summary, 1)
-        self.elapsed_label = label('', 13, True)
-        self.queue_pill = label('', 12, True, 'chip')
+        self.elapsed_label = label('', 13, True, tr=False)
+        self.queue_pill = label('', 12, True, 'chip', tr=False)
         for widget in (self.elapsed_label, self.queue_pill):
             widget.setAttribute(Qt.WA_TransparentForMouseEvents, False)
             widget.hide()
             run.addWidget(widget)
         self.enable_background=Button('secondary','开启后台运行',height=34)
-        self.enable_background.setToolTip('切换为 PostMessage，重新核对游戏画面后继续，不切回游戏窗口')
+        i18n.bind_attr(self.enable_background, 'setToolTip', '切换为 PostMessage，重新核对游戏画面后继续，不切回游戏窗口')
         self.enable_background.hide()
         run.addWidget(self.enable_background)
-        self.start = Button('power', slot=self.power, height=36)
+        self.start = WindowButton('power', slot=self.power, height=36)
         self.start.setObjectName('runBarButton')
-        self.start.setFixedWidth(146)
+        self.start.setMinimumWidth(146)
         power = layout(self.start, True, (14,0,14,0), 7)
         self.power_icon = Glyph(RunIcon.POWER, '#ffffff', 18)
-        self.power_text = label('启动助手', 13, True)
+        self.power_text = label('启动助手', 13, True, tr=False)
         power.addWidget(self.power_icon)
         power.addWidget(self.power_text)
-        power.addWidget(label('F8', 12, True, 'hotkey'), 0, Qt.AlignVCenter)
+        power.addWidget(label('F8', 12, True, 'hotkey', tr=False), 0, Qt.AlignVCenter)
         run.addWidget(self.start)
+        self._i18n_shell_cb = self._on_i18n_shell_change
+        i18n.on_change(self._i18n_shell_cb)
         body = QHBoxLayout()
         body.setSpacing(0)
         main.addLayout(body, 1)
@@ -385,14 +394,13 @@ class Shell(FramelessWindow):
 
     def add_link(self, key, title, icon, action=None, *, footer=False):
         btn = Button('nav', height=37)
-        btn.setAccessibleName(title)
-        btn.setToolTip(title)
+        i18n.bind_attr(btn, 'setAccessibleName', title)
+        i18n.bind_attr(btn, 'setToolTip', title)
         row = layout(btn, True, (11,0,0,0), 10)
         btn.glyph = Glyph(icon, 'dim', 16)
-        btn.caption = label(title, 14)
+        btn.caption = label(title, 14, elide=True)
         row.addWidget(btn.glyph)
-        row.addWidget(btn.caption)
-        row.addStretch()
+        row.addWidget(btn.caption, 1)
         if action is None:
             btn.setCheckable(True)
             self.links[key] = btn
@@ -446,18 +454,25 @@ class Shell(FramelessWindow):
         self.fit_sidebar()
         if hasattr(self,'placement'):self.placement.timer.start(450)
 
+    def _on_i18n_shell_change(self):
+        if hasattr(self, 'start'):
+            self.start.updateGeometry()
+        if hasattr(self, 'fold_button'):
+            self.fit_sidebar()
+
     def fit_sidebar(self):
         compact = self.width() < 1090
         folded = compact or self.collapsed
-        self.sidebar.setFixedWidth(64 if folded else min(220, self.width()//6 + 17))
+        self.sidebar.setFixedWidth(64 if folded else min(240, max(190, self.width()//6 + 24)))
         for section in self.sections:
             section.setVisible(not folded)
         for button in self.nav_buttons:
             button.caption.setVisible(not folded)
             button.layout().setContentsMargins(14 if folded else 11,0,0,0)
         self.fold_button.setVisible(not compact)
-        self.fold_button.setToolTip('展开' if folded else '收起')
-        self.fold_button.setAccessibleName(self.fold_button.toolTip())
+        fold_key = '展开' if folded else '收起'
+        i18n.bind_attr(self.fold_button, 'setToolTip', fold_key)
+        i18n.bind_attr(self.fold_button, 'setAccessibleName', fold_key)
         self.client.setText('SilverPalace' if compact else 'SilverPalaceClient-Win64-Shipping.exe')
         self.client.setToolTip('SilverPalaceClient-Win64-Shipping.exe')
 

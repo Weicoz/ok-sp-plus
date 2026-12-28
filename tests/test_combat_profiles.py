@@ -191,7 +191,7 @@ class Page(TestCase):
         self.assertFalse(self.profiles.enabled)
         self.assertFalse((self.folder/FILE).exists())
         joined=self.texts()
-        for word in ('角色识别与战斗方案','默认关闭','不保存完整画面','保留全部',
+        for word in ('角色方案','默认关闭','不保存完整画面','保留全部',
                      '仅化解','仅闪避','二者关闭','保存模板','不改编队'):
             self.assertIn(word,joined)
         self.profiles.probe_button.click()

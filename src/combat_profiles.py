@@ -12,11 +12,13 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QSignalBlocker, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QButtonGroup, QLabel, QLineEdit, QWidget
 from qfluentwidgets import ComboBox, FluentIcon as Icon
+from shiboken6 import isValid as _qt_is_valid
 
+import i18n
 from config_store import atomic_write_text
 from silver_match import ROLES, portrait_hint
 from panel_kit import Button, caption, label, layout, rule, scroll, surface, toggle
@@ -123,6 +125,8 @@ class CombatProfiles(QObject):
         self._run_rules=None
         self._current=None
         self._suggested=''
+        self._status_raw='等待截取主控头像'
+        self._builtin_raw=''
         self.action='all'
         self._page=None
         self.captured.connect(self._show_capture)
@@ -350,20 +354,36 @@ class CombatProfiles(QObject):
             rid,sid=guess
             role=ROLES[rid]
             title=role['name']+' · '+role['skins'][sid]
-            self.status_label.setText('图鉴匹配到「'+title+'」，请核对后保存')
+            self._set_status('图鉴匹配到「'+title+'」，请核对后保存')
             if not self.name_edit.text().strip() and not any(p.name==title for p in self.profiles):
                 self._suggested=title
                 self.name_edit.setText(title)
         else:
-            self.status_label.setText('未匹配到明确的图鉴头像，请手动命名后保存')
+            self._set_status('未匹配到明确的图鉴头像，请手动命名后保存')
         self._refresh()
+
+    def _set_status(self,text):
+        self._status_raw=text
+        if self._page is not None and _qt_is_valid(self.status_label):
+            self.status_label.setText(i18n.translate_event(text))
+
+    def _set_builtin_status(self,text):
+        self._builtin_raw=text
+        if self._page is not None and _qt_is_valid(self.builtin_status):
+            self.builtin_status.setText(i18n.translate_event(text))
+
+    def _retranslate(self):
+        if self._page is None or not _qt_is_valid(self._page):return
+        self._refresh()
+        self.status_label.setText(i18n.translate_event(self._status_raw))
+        self.builtin_status.setText(i18n.translate_event(self._builtin_raw))
 
     def probe(self,*_):
         worker=getattr(self.panel,'worker',None)
         if worker is None:return
         worker.probe='portrait'
         if self._page is not None:
-            self.status_label.setText('正在截取主控头像，请保持游戏画面可见…')
+            self._set_status('正在截取主控头像，请保持游戏画面可见…')
 
     def summary(self):
         if not self.enabled:return '未启用 · 保持原化解/闪避设置'
@@ -376,7 +396,7 @@ class CombatProfiles(QObject):
         name=self.builtin.currentData()
         rules=self.export_rules()
         self.policy.setCurrentIndex(self.policy.findData(rules.get(name,'')))
-        self.builtin_status.setText('、'.join(f'{BUILTINS[n]}（{ACTIONS[a]}）'
+        self._set_builtin_status('、'.join(f'{BUILTINS[n]}（{ACTIONS[a]}）'
                                                  for n,a in rules.items()) or '未设置内置头像规则')
 
     def _save_builtin(self,*_):
@@ -386,7 +406,7 @@ class CombatProfiles(QObject):
         if action:rules[name]=action
         else:rules.pop(name,None)
         try:self.import_rules(rules,save=True)
-        except ValueError as exc:self.builtin_status.setText(str(exc))
+        except ValueError as exc:self._set_builtin_status(str(exc))
 
     def _set_enabled(self,checked):
         self.enabled=bool(checked)
@@ -400,10 +420,10 @@ class CombatProfiles(QObject):
         try:
             profile=self.save_template(self.name_edit.text(),self.action)
         except ValueError as exc:
-            self.status_label.setText(str(exc))
+            self._set_status(str(exc))
             return
         self.name_edit.clear()
-        self.status_label.setText(f'已保存模板「{profile.name}」 · {ACTIONS[profile.action]}')
+        self._set_status(f'已保存模板「{profile.name}」 · {ACTIONS[profile.action]}')
         self._refresh()
 
     def _change_action(self,name,action):
@@ -414,7 +434,7 @@ class CombatProfiles(QObject):
 
     def _delete_clicked(self,name):
         if self.delete_template(name):
-            self.status_label.setText(f'已删除模板「{name}」')
+            self._set_status(f'已删除模板「{name}」')
             self._refresh()
 
     @staticmethod
@@ -435,8 +455,8 @@ class CombatProfiles(QObject):
 
     def _refresh(self):
         if self._page is None:return
-        self.summary_label.setText(self.summary())
-        self.count_label.setText(f'{len(self.profiles)} 个模板')
+        self.summary_label.setText(i18n.translate_event(self.summary()))
+        self.count_label.setText(i18n.t('{count} 个模板',count=len(self.profiles)))
         self.save_button.setEnabled(self.current is not None)
 
     def _clear_templates(self):
@@ -464,15 +484,16 @@ class CombatProfiles(QObject):
             line.addWidget(thumb)
             line.addWidget(label(profile.name,13,True,elide=True),1)
             combo=ComboBox()
-            combo.setFixedWidth(122)
-            for key,title in ACTIONS.items():combo.addItem(title,userData=key)
+            combo.setMinimumWidth(122)
+            for key,title in ACTIONS.items():combo.addItem(i18n.t(title),userData=key)
+            i18n.bind_combo(combo,[(title,key) for key,title in ACTIONS.items()])
             combo.setCurrentIndex(list(ACTIONS).index(profile.action))
             combo.currentIndexChanged.connect(
                 lambda _=0,n=profile.name,c=combo:self._change_action(n,c.currentData()))
             line.addWidget(combo)
             remove=Button('small','删除',None,
                           lambda *_,n=profile.name:self._delete_clicked(n),30)
-            remove.setFixedWidth(64)
+            remove.setMinimumWidth(64)
             line.addWidget(remove)
             self.templates_layout.addWidget(widget)
 
@@ -480,7 +501,7 @@ class CombatProfiles(QObject):
         self._page=scroll()
         body=layout(self._page.widget(),margins=(22,19,22,24),gap=14)
         body.setAlignment(Qt.AlignTop)
-        body.addWidget(label('角色识别与战斗方案',24,True))
+        body.addWidget(label('角色方案',24,True))
         # Keep the local editor private. The task selector uses built-in teams only.
         body.addWidget(caption(
             '可选本地功能，默认关闭。只在本机保存 42×43 主控头像模板，不保存完整画面；'
@@ -498,26 +519,31 @@ class CombatProfiles(QObject):
         texts.addWidget(label('启用角色战斗方案',14,True))
         texts.addWidget(caption('按主控头像匹配角色，仅收窄当前化解和闪避方案。'))
         rule(box)
-        self.summary_label=label(self.summary(),13,True,wrap=True)
+        self.summary_label=label(i18n.translate_event(self.summary()),13,True,wrap=True,tr=False)
         box.addWidget(self.summary_label)
 
         panel=surface('inset')
         body.addWidget(panel)
         box=layout(panel,margins=(14,12,14,12),gap=10)
-        box.addWidget(label(f'内置头像 · {len(ROLES)} 位角色，{len(BUILTINS)-len(ROLES)} 套外观',14,True))
+        builtin_head=label('',14,True,tr=False)
+        i18n.bind_attr(builtin_head,'setText','内置头像 · {roles} 位角色，{skins} 套外观',
+                       roles=len(ROLES),skins=len(BUILTINS)-len(ROLES))
+        box.addWidget(builtin_head)
         box.addWidget(caption('无需截图。优先使用本机校准模板，其次是单独皮肤，最后是角色通用方案。选择「不指定」后保存可移除规则。'))
         row=layout(None,True,gap=10)
         box.addLayout(row)
         self.builtin=ComboBox()
-        for name,title in BUILTINS.items():self.builtin.addItem(title,userData=name)
+        for name,title in BUILTINS.items():self.builtin.addItem(i18n.t(title),userData=name)
+        i18n.bind_combo(self.builtin,[(title,name) for name,title in BUILTINS.items()])
         row.addWidget(self.builtin,1)
         self.policy=ComboBox()
-        self.policy.addItem('不指定',userData='')
-        for key,title in ACTIONS.items():self.policy.addItem(title,userData=key)
+        policy_entries=[('不指定','')]+[(title,key) for key,title in ACTIONS.items()]
+        for title,key in policy_entries:self.policy.addItem(i18n.t(title),userData=key)
+        i18n.bind_combo(self.policy,policy_entries)
         row.addWidget(self.policy)
         self.save_rule=Button('secondary','保存规则',Icon.ACCEPT,self._save_builtin,32)
         row.addWidget(self.save_rule)
-        self.builtin_status=label('',13,ink='dim',wrap=True)
+        self.builtin_status=label('',13,ink='dim',wrap=True,tr=False)
         box.addWidget(self.builtin_status)
         self.builtin.currentIndexChanged.connect(self._select_builtin)
         self._select_builtin()
@@ -528,7 +554,8 @@ class CombatProfiles(QObject):
         box.addWidget(label('截取主控头像',14,True))
         row=layout(None,True,gap=14)
         box.addLayout(row)
-        self.preview_label=QLabel('尚未截取主控头像')
+        self.preview_label=QLabel()
+        i18n.bind_attr(self.preview_label,'setText','尚未截取主控头像')
         self.preview_label.setAlignment(Qt.AlignCenter)
         self.preview_label.setFixedSize(168,172)
         self.preview_label.setStyleSheet(
@@ -540,14 +567,14 @@ class CombatProfiles(QObject):
         top_row=layout(None,True,gap=8)
         side.addLayout(top_row)
         self.probe_button=Button('go','截取主控头像',Icon.CAMERA,self.probe,36)
-        self.probe_button.setFixedWidth(160)
+        self.probe_button.setMinimumWidth(160)
         top_row.addWidget(self.probe_button)
         top_row.addStretch()
         side.addWidget(caption('截取主控头像，按 SilverWiki 角色与皮肤图鉴建议名称。保存后才应用方案。'))
         self.name_edit=QLineEdit()
-        self.name_edit.setPlaceholderText('角色名称（必填）')
+        i18n.bind_attr(self.name_edit,'setPlaceholderText','角色名称（必填）')
         self.name_edit.setMaxLength(MAX_NAME)
-        self.name_edit.setFixedWidth(230)
+        self.name_edit.setMinimumWidth(230)
         self.name_edit.returnPressed.connect(self._save_clicked)
         side.addWidget(self.name_edit)
         options=layout(None,True,gap=6)
@@ -557,7 +584,7 @@ class CombatProfiles(QObject):
         for key,title in ACTIONS.items():
             btn=Button('filter',title,height=30)
             btn.setCheckable(True)
-            btn.setAccessibleName(title)
+            i18n.bind_attr(btn,'setAccessibleName',title)
             btn.clicked.connect(lambda *_,k=key:self._choose_action(k))
             self.action_group.addButton(btn)
             self.action_buttons[key]=btn
@@ -569,14 +596,14 @@ class CombatProfiles(QObject):
         self.save_button=Button('secondary','保存模板',Icon.ACCEPT,self._save_clicked,36)
         bottom.addWidget(self.save_button)
         bottom.addStretch()
-        self.status_label=label('等待截取主控头像',13,ink='dim',wrap=True)
+        self.status_label=label(i18n.t(self._status_raw),13,ink='dim',wrap=True,tr=False)
         side.addWidget(self.status_label)
 
         head=layout(None,True,gap=10)
         body.addLayout(head)
         head.addWidget(label('校准模板',15,True))
         head.addStretch()
-        self.count_label=caption('')
+        self.count_label=caption('',tr=False)
         head.addWidget(self.count_label)
         templates_box=surface('inset')
         body.addWidget(templates_box)
@@ -587,4 +614,6 @@ class CombatProfiles(QObject):
         current=self.current
         if current is not None:
             self._render_preview(current)
-            self.status_label.setText('已截取主控头像，请命名后保存')
+            self._set_status('已截取主控头像，请命名后保存')
+        self._i18n_cb=self._retranslate
+        i18n.on_change(self._i18n_cb)

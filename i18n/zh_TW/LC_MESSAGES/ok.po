@@ -1,0 +1,22 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: OK-SP\n"
+"Language: zh_TW\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "每日任务"
+msgstr "每日任務"
+
+msgid "咖啡工坊"
+msgstr "咖啡工坊"
+
+msgid "希尔伯特旅馆"
+msgstr "希爾伯特旅館"
+
+msgid "红藤秘弈"
+msgstr "紅藤秘弈"
+
+msgid "已保存的任务队列"
+msgstr "已儲存的任務佇列"

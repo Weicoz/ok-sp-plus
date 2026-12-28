@@ -6,6 +6,7 @@ from qfluentwidgets import FluentIcon as Icon
 from entry import (GLOBAL_LAUNCHER,LAUNCHER,LAUNCHER_FILES,discover,launcher_channel,
                    official,official_error)
 from panel_kit import Button,Glyph,caption,colors,label,layout,surface
+import i18n
 
 
 def current_path(saved):
@@ -22,22 +23,23 @@ def load_preferences(p,cfg,legacy):
 
 
 def launcher_prefix(path):
-    return {LAUNCHER:'国服  ·  ',GLOBAL_LAUNCHER:'国际服  ·  '}.get(launcher_channel(path),'')
+    key={LAUNCHER:'国服  ·  ',GLOBAL_LAUNCHER:'国际服  ·  '}.get(launcher_channel(path),'')
+    return i18n.t(key) if key else ''
 
 
 def show_path(p):
     path=p.launcher_candidate
     if p.launcher_path and path!=p.launcher_path:
-        p.entry_path.setText('已保存的启动器无效，请重新选择。')
+        p.entry_path.setText(i18n.t('已保存的启动器无效，请重新选择。'))
     elif not path:
-        p.entry_path.setText('未找到唯一的启动器，请手动选择国服或国际服启动器。')
+        p.entry_path.setText(i18n.t('未找到唯一的启动器，请手动选择国服或国际服启动器。'))
     else:
-        source='自动识别  ·  ' if path!=p.launcher_path else ''
+        source=i18n.t('自动识别  ·  ') if path!=p.launcher_path else ''
         channel=launcher_channel(path)
         prefix=launcher_prefix(path)
         hint=''
         if channel and (channel==GLOBAL_LAUNCHER)!=p.server_profile.international:
-            hint='\n与当前区服设置不同，请在下方核对区服后再自动启动。'
+            hint=i18n.t('\n与当前区服设置不同，请在下方核对区服后再自动启动。')
         p.entry_path.setText(source+prefix+path+hint)
     p.entry_path.setToolTip(path)
 
@@ -45,7 +47,7 @@ def show_path(p):
 class LauncherDialog(QDialog):
     def __init__(self,parent,candidate,first):
         super().__init__(parent)
-        self.setWindowTitle('OK-SP  ·  游戏启动器')
+        i18n.bind_attr(self,'setWindowTitle','OK-SP  ·  游戏启动器')
         self.setWindowFlag(Qt.WindowContextHelpButtonHint,False)
         self.setObjectName('gameLauncher')
         self.setStyleSheet('#gameLauncher {background:'+colors()['canvas']+'}')
@@ -55,7 +57,7 @@ class LauncherDialog(QDialog):
         head.addWidget(Glyph(Icon.GAME,'manual',23))
         head.addWidget(label('选择《白银之城》官方启动器',19,True),1)
         body.addLayout(head)
-        body.addWidget(caption('国服和国际服均可选 Launcher.exe，也可选择下方对应的版本程序。游戏内请使用简体中文。'))
+        body.addWidget(caption('国服和国际服均可选 Launcher.exe 或下方对应的版本程序。游戏内建议使用简体中文。英文仅支持部分登录、剧情和任务界面。'))
         card=surface()
         body.addWidget(card)
         box=layout(card,margins=(15,13,15,14),gap=8)
@@ -88,16 +90,16 @@ class LauncherDialog(QDialog):
         self.attempted=path
         self.reason=official_error(path)
         self.path=path if not self.reason else ''
-        self.source.setText(launcher_prefix(self.path)+source if self.path else '请选择启动器')
-        self.location.setText(self.path or (self.reason if path else '没有找到可用的官方启动器。'))
+        self.source.setText(launcher_prefix(self.path)+i18n.t(source) if self.path else i18n.t('请选择启动器'))
+        self.location.setText(self.path or (i18n.t(self.reason) if path else i18n.t('没有找到可用的官方启动器。')))
         self.location.setToolTip(self.path)
         self.confirm.setEnabled(bool(self.path))
         self.error.hide()
         (self.confirm if self.path else self.browse).setDefault(True)
 
     def choose(self):
-        path,_=QFileDialog.getOpenFileName(self,'选择白银之城官方启动器',self.path,
-                                           '白银之城启动器 ('+' '.join(LAUNCHER_FILES)+')')
+        path,_=QFileDialog.getOpenFileName(self,i18n.t('选择白银之城官方启动器'),self.path,
+                                           i18n.t('白银之城启动器')+' ('+' '.join(LAUNCHER_FILES)+')')
         if not path:return
         self.set_candidate(path,'已选择启动器')
         if not self.path:self.invalid()
@@ -106,8 +108,8 @@ class LauncherDialog(QDialog):
         self.confirm.setEnabled(False)
         target=path if path is not None else (self.path or getattr(self,'attempted',''))
         reason=official_error(target)
-        self.error.setText('无法核对官方启动器文件：'+reason if reason
-                           else '无法核对官方启动器文件。请选择国服或国际服的官方启动器。')
+        self.error.setText(i18n.t('无法核对官方启动器文件：{reason}',reason=i18n.t(reason)) if reason
+                           else i18n.t('无法核对官方启动器文件。请选择国服或国际服的官方启动器。'))
         self.error.show()
 
     def save(self):

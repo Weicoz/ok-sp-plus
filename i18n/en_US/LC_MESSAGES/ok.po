@@ -1,0 +1,22 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: OK-SP\n"
+"Language: en_US\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+
+msgid "每日任务"
+msgstr "Daily Tasks"
+
+msgid "咖啡工坊"
+msgstr "Coffee Workshop"
+
+msgid "希尔伯特旅馆"
+msgstr "Hilbert Hotel"
+
+msgid "红藤秘弈"
+msgstr "Crimson Vine"
+
+msgid "已保存的任务队列"
+msgstr "Saved Task Queue"

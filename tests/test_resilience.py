@@ -5,6 +5,51 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import resilience
+from replay import Journal
+
+
+class PauseDiagnostics(TestCase):
+    def setUp(self):
+        self.enterContext(patch('resilience._PAUSES',Journal(120)))
+
+    def test_pause_interleaved_two_tasks_recheck_and_interruption(self):
+        a,b=resilience.PauseBackoff(),resilience.PauseBackoff()
+        with patch('resilience.perf_counter_ns',side_effect=[0,50_000,3010_000_000,3050_000_000]):
+            a.next('route',task='hotel')
+            with self.assertRaisesRegex(RuntimeError,'F8'):
+                b.next(('UID 1234567890',3),task='vine')
+                with b.waiting():
+                    a.recheck()
+                    raise RuntimeError('F8')
+        b.recheck()
+        rows=resilience.pause_events()
+        self.assertEqual([r['phase'] for r in rows],['paused','paused','recheck','interrupted'])
+        self.assertEqual([r['step'] for r in rows],['route','observation','route','observation'])
+        self.assertEqual([r['elapsed_ms'] for r in rows],[0,0,3010,3049])
+        self.assertEqual([r['pause_id'] for r in rows[:2]],[r['pause_id'] for r in rows[2:]])
+        self.assertNotIn('1234567890',str(rows))
+
+    def test_no_orphan_after_rollover_or_unknown_source(self):
+        a,b=resilience.PauseBackoff(),resilience.PauseBackoff()
+        a.next('route',task='hotel')
+        for _ in range(60):
+            b.next('route',task='worker')
+            b.recheck()
+        a.interrupt()
+        a.next('route',task='sensitive uid')
+        a.recheck()
+        rows=resilience.pause_events()
+        self.assertEqual(len(rows),118)
+        self.assertEqual({r['task'] for r in rows},{'worker'})
+        self.assertEqual(rows[0]['phase'],'paused')
+        self.assertEqual(rows[-1]['delay_ms'],8000)
+
+    def test_stopped_during_wait_never_records_recheck(self):
+        def task():raise RuntimeError('no frame')
+        with patch('resilience.wait_for_retry',return_value=False),patch('resilience.logging.warning'):
+            with self.assertRaises(RuntimeError):
+                resilience.run_with_retry(task,stop=threading.Event(),recover_stalls=True)
+        self.assertEqual([r['phase'] for r in resilience.pause_events()],['paused','interrupted'])
 
 
 class RetryPolicy(TestCase):
@@ -130,45 +175,54 @@ class EntryRetry(TestCase):
                    side_effect=lambda stop,delay:(waits.append(delay) or True)):
             task.run('',None)
         self.assertEqual(task.calls,2)
-        self.assertEqual(waits,[5.0])
+        self.assertEqual(waits,[3.0])
         self.assertEqual(finished,['OK'])
-        self.assertTrue(any('5 秒后自动继续' in text for text in progress))
+        self.assertTrue(any('3 秒后自动继续' in text for text in progress))
 
-    def test_entry_pauses_after_five_failures_with_reason_and_site(self):
+    def test_entry_recovers_after_seven_stalls_with_reason_and_site(self):
         from entry import Entry
         class AlwaysFail(Entry):
             def __init__(self):
                 super().__init__(); self.calls=0
             def loop(self,path,folder):
                 self.calls+=1
+                if self.calls==8:return '已恢复'
                 raise RuntimeError('临时识别失败')
-        task=AlwaysFail(); finished=[]
+        task=AlwaysFail(); finished=[]; progress=[]
+        task.progress.connect(progress.append)
         task.finished.connect(finished.append)
         with patch('entry.pythoncom.CoInitialize'),patch('entry.pythoncom.CoUninitialize'), \
              patch('entry.resilience.wait_for_retry',return_value=True), \
              patch('entry.resilience.logging.exception'),patch('entry.resilience.logging.error'):
             task.run('',None)
-        self.assertEqual(task.calls,5)
-        self.assertEqual(len(finished),1)
-        self.assertIn('连续重试 5 次仍失败，已暂停',finished[0])
-        self.assertIn('临时识别失败',finished[0])
-        self.assertIn('test_resilience.py',finished[0])
+        self.assertEqual(task.calls,8)
+        self.assertEqual(finished,['已恢复'])
+        retries=[msg for msg in progress if '后自动继续' in msg]
+        self.assertEqual(len(retries),7)
+        self.assertIn('8 秒后自动继续',retries[-1])
+        self.assertIn('临时识别失败',retries[-1])
+        self.assertIn('test_resilience.py',retries[-1])
 
 
 class CoffeeRetry(TestCase):
-    def test_coffee_pauses_after_five_consecutive_failures(self):
+    def test_coffee_rechecks_after_five_consecutive_failures_until_cancelled(self):
         from coffee import Coffee
         task=Coffee(); events=[]; finished=[]
         task.event.connect(events.append); task.finished.connect(finished.append)
+        waits=[]
+        def cancel(stop,delay):
+            waits.append(delay)
+            if len(waits)>=7:stop.set()
+            return not stop.is_set()
         with patch('coffee.pythoncom.CoInitializeEx'),patch('coffee.pythoncom.CoUninitialize'), \
              patch('coffee.locate',side_effect=RuntimeError('请先还原游戏窗口')), \
-             patch('coffee.resilience.wait_for_retry',return_value=True), \
+             patch('coffee.resilience.wait_for_retry',side_effect=cancel), \
              patch('coffee.logging.exception'):
             task.run(True,None)
-        self.assertTrue(any('1 秒后自动继续' in text for text in events))
-        self.assertTrue(any('连续重试 5 次仍失败，已暂停' in text for text in events))
-        self.assertEqual(len(finished),1)
-        self.assertIn('已暂停',finished[0])
+        self.assertEqual(waits,[3.,5.,8.,8.,8.,8.,8.])
+        self.assertTrue(any('3 秒后自动继续' in text for text in events))
+        self.assertFalse(any('已暂停' in text for text in events))
+        self.assertEqual(finished,['事务已停止'])
 
 
 if __name__=='__main__':unittest.main()

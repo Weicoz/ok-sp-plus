@@ -1,10 +1,13 @@
 """Follow the visible tracked objective. Analysis is local to the game client."""
 import re
+import time
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 import cv2
 import numpy as np
+import game_text
 from project_paths import ASSETS
+from resilience import PauseBackoff
 from vision import Seen, match, interaction_label, keycap_text
 
 with np.load(ASSETS / 'quest_hud.npz') as data:
@@ -19,7 +22,7 @@ def score(gray,k,rect):
     x,y,r,b=rect
     return cv2.minMaxLoc(cv2.matchTemplate(gray[y:b,x:r],T[k],cv2.TM_CCOEFF_NORMED))[1]
 
-def marker(gray):
+def marker(gray,*,unique=False):
     # Exclude minimap, sidebar, party ring and bottom hotbar. Prefer the nearest
     # in-view objective to arrows clamped to the left/right screen margin.
     response=cv2.matchTemplate(gray[62:590,145:1140],T['target'],cv2.TM_CCOEFF_NORMED)
@@ -31,6 +34,7 @@ def marker(gray):
         x,y=x+157,y+74
         if (x<255 and (y<233 or y>485)) or y>548:continue
         candidates.append((x,y))
+        if unique and len(candidates)>1:return ()
     return min(candidates,key=lambda p:abs(p[0]-640),default=())
 
 def cleaned(text):
@@ -38,7 +42,7 @@ def cleaned(text):
 
 def meter(text):
     if text in ('已到达','已抵达'):return 0
-    m=re.fullmatch(r'([0-9]{1,4})(?:m|M|米)',text)
+    m=re.fullmatch(r'([0-9]{1,4})\s*(?:m|M|米)',text)
     return int(m[1]) if m else None
 
 def complete(t):
@@ -54,7 +58,7 @@ class Objective:
     def name(self):
         return ' · '.join(t for t in [self.title,self.text] if t)
 
-def read_quest(v,img):
+def read_quest(v,img,*,strict=False):
     lines=v.words(img,54,151,472,247,.69,2.)
     def line(y,margin):
         return cleaned(''.join(t for t,x,cy in sorted(lines,key=lambda p:p[1]) if abs(cy-y)<margin))
@@ -62,6 +66,7 @@ def read_quest(v,img):
     distances=[meter(t) for t,x,y in v.words(img,57,206,139,229,.67,4.) if x<110]
     distances.extend(meter(t) for t,x,y in lines if x<110 and abs(y-216)<6)
     distance=next((d for d in distances if d is not None),None)
+    if strict and any(d is not None and d!=distance for d in distances):distance=None
     text=line(198,9)
     if len(text)<3:
         text=cleaned(''.join(t for t,_,_ in v.words(img,55,182,465,211,.72,3.)))
@@ -139,9 +144,22 @@ class Quest:
         self.stuck=0
         self.turns=0
         self.locked=False
+        self.nav_pauses=PauseBackoff()
+        self.nav_due=0.
+        self.nav_label=''
+        self.turn_origin=None
+        self.fight_pauses=PauseBackoff()
+        self.fight_due=0.
+        self.fight_label=''
+        self.fight_limit=self.recheck=None
         self.objective=None
+        # The trace consumes only numeric, frame-stamped readings. A cached
+        # objective or a reused combat counter cannot confirm a new movement.
+        self.measurement=None
+        self.objective_version=0
         self.pos=()
         self.scene=''
+        self.guide_prompt=None
         self.interacted={}
         self.last_combat=-10
         self.goal=''
@@ -149,7 +167,12 @@ class Quest:
         self.combat_hits=0
 
     def interrupt(self):
+        self.measurement=None
+        self.guide_prompt=None
         self.last=None
+        self.last_point=()
+        self.turn_origin=None
+        self.recheck=None
         self.hits=0
         self.last_at=0
         self.pos=()
@@ -157,28 +180,46 @@ class Quest:
         self.combat_hits=0
         self.last_combat=-10
 
-    def navigation(self,obj,point,background):
+    def navigation(self,obj,point,background,now=None):
+        now=time.monotonic() if now is None else now
+        if now<self.nav_due:return Seen(self.nav_label)
+        self.nav_pauses.recheck()
         prev=self.objective
         counters=lambda s:re.findall(r'\d+/\d+',s)
         if (prev is None or SequenceMatcher(None,prev.text,obj.text).ratio()<.70
                 or counters(prev.text)!=counters(obj.text)):
+            self.objective_version+=1
             self.best=None
             self.stuck=self.turns=0
             self.locked=False
+            self.turn_origin=None
+            self.nav_pauses.reset()
         self.objective=obj
         dist=obj.distance
+        self.measurement=(now,'marker',self.objective_version,dist,abs(point[0]-640) if point else None)
         name=obj.text+(f' · {dist} 米' if dist is not None else '')
         if dist==0:return Seen(name+' · 已到达，等待交互')
         if not point or dist is None:return Seen(name+' · 等待目标标记和距离')
-        if self.best is None or dist<self.best:
+        if not self.locked and (self.best is None or dist<self.best):
             self.best=dist
             self.stuck=0
-            self.locked=False
-        if self.stuck>=5 or self.turns>=8 or dist-self.best>=7:self.locked=True
-        if self.locked:return Seen(name+' · 距离未缩短，请手动绕过障碍')
         x,y=point
         p=(x*2,y*2)
         offset=x-640
+        if self.locked or self.stuck>=5 or self.turns>=8 or dist-self.best>=7:
+            # A return from pause still needs two new matching proposals via
+            # choose(). Keep the old limits until that move is actually sent.
+            centered=(self.turns>=8 and self.stuck<5 and self.turn_origin is not None and abs(offset)<=100
+                      and abs(self.turn_origin)-abs(offset)>=100 and dist<=self.best)
+            if not self.locked or not (dist<self.best or centered):
+                self.locked=True
+                self.last=None
+                self.last_point=()
+                self.hits=0
+                delay=self.nav_pauses.next('navigation',now,task='quest')
+                self.nav_due=now+delay
+                self.nav_label=self.nav_pauses.describe('跟随追踪',delay,name+' · 距离或朝向未改善')
+                return Seen(self.nav_label)
         if abs(offset)>155:
             if background and abs(offset)<=430:
                 action='right' if offset>0 else 'left'
@@ -192,17 +233,31 @@ class Quest:
         img=cv2.resize(frame,(1280,720),interpolation=cv2.INTER_AREA)
         gray=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
         self.scene=''
+        self.guide_prompt=None
         self.pos=()
         tracked=score(gray,'track',(8,135,85,209))>.60
         journal=score(gray,'j',(22,82,105,164))>.59
         outside=score(gray,'alt',(1178,32,1280,100))>.62 or score(gray,'hudkey',(170,0,295,80))>.68
         inside=max(score(gray,k,(0,0,115,99)) for k in ('inside','field'))>.71
         if tracked and journal and (outside or inside):
-            obj=read_quest(v,img)
+            self.fight_limit=self.recheck=None
+            self.fight_due=0.
+            self.fight_pauses.reset()
+            if now<self.nav_due:
+                self.scene=self.objective.name if self.objective else ''
+                return Seen(self.nav_label)
+            self.nav_pauses.recheck()
+            guided=game_text.opening_enabled(cfg)
+            obj=read_quest(v,img,strict=guided)
             self.scene=obj.name
             if len(obj.title)<2 or len(obj.text)<2:return Seen('任务文字不清 · 等待下一帧')
-            point=marker(gray)
+            goal=''
+            if guided and re.match('[a-zA-Z]',obj.text):
+                goal=game_text.opening_goal(obj.title,obj.text)
+                if not goal:return Seen('未核实主线目标 · 等待手动处理')
+            point=marker(gray,unique=guided)
             self.pos=point
+            if guided and (not point or obj.distance is None):return Seen('等待唯一任务标记和距离')
             if RISK.search(obj.text):return Seen(obj.text+' · 等待手动处理')
             custom=interaction_label()!='F'
             if custom:
@@ -215,6 +270,15 @@ class Quest:
                 x,y=prompt
                 options=v.words(img,x//2+73,y//2-23,x//2+269,y//2+23,.81,2.6)
                 text=cleaned(''.join(t for t,cx,cy in options if abs(cy-y//2)<11))
+                if guided:
+                    # Bind the observed objective, keycap and row to this frame.
+                    # A fresh scan replaces them before any guided input.
+                    if len(options)!=1 or not text:return Seen('未核实任务交互 · 等待手动处理')
+                    self.guide_prompt=(now,obj,point,text,prompt)
+                if goal:
+                    if obj.distance<=4 and abs(point[0]-640)<=160 and game_text.opening_prompt(goal,text):
+                        return Seen('任务交互 · '+text,'F',(x,y))
+                    return Seen('未核实任务交互 · 等待手动处理')
                 if interaction(obj,text,point,require_name=custom):
                     return Seen('任务交互 · '+text,'F',(x,y))
                 if not (cfg['navigate'] and obj.distance and obj.distance>6
@@ -222,7 +286,7 @@ class Quest:
                     return Seen(obj.text+' · 忽略无关交互 '+text)
             if complete(obj.text):
                 return Seen(obj.text+' · 等待任务更新或手动处理')
-            if not (WALK.search(obj.text) or TALK.search(obj.text)):
+            if not (goal or WALK.search(obj.text) or TALK.search(obj.text)):
                 return Seen(obj.text+' · 等待明确指引')
             if TALK.search(obj.text) and point and abs(point[0]-640)<150 and point[1]<190 and obj.distance is not None and obj.distance<=4:
                 if custom:return Seen('等待核对任务交互键 · '+interaction_label())
@@ -230,7 +294,7 @@ class Quest:
             if '休息至' in obj.text and obj.distance is not None and obj.distance<=2:
                 return Seen(obj.text+' · 等待床边的休息提示')
             if not cfg['navigate']:return Seen(obj.text+' · 自动移动已关闭')
-            return self.navigation(obj,point,bg)
+            return self.navigation(obj,point,bg,now)
         if not outside and not journal:
             pause=match(cv2.resize(gray[15:90,1115:1185],(140,150)),'pause')[0]
             arrows=match(cv2.resize(gray[15:90,1180:1270],(180,150)),'arrows')[0]
@@ -247,40 +311,72 @@ class Quest:
         return None
 
     def combat(self,small,v,now):
+        self.turn_origin=None
         gray=cv2.cvtColor(small[:230,:120],cv2.COLOR_BGR2GRAY)
         if score(gray,'enemy',(0,137,94,226))<.54:
             self.combat_hits=0
+            self.recheck=None
             return None
+        if now<self.fight_due:return Seen(self.fight_label)
+        self.fight_pauses.recheck()
         if now-self.last_combat>.65:
+            if now-self.last_combat>1.35:self.recheck=None
             self.last_combat=now
             text=''.join(t for t,_,_ in v.words(small,42,155,407,217,.75,2.))
             valid=re.search(r'(?:击败|消灭|打败|击退|击倒).{0,14}?(\d+)/(\d+)',text)
+            if valid:
+                self.measurement=(now,'counter',int(valid[2]),int(valid[1]),None)
             if not valid or int(valid[1])>=int(valid[2]):
                 self.goal=''
                 self.combat_hits=0
+                self.recheck=None
                 return None
             progress=valid[1]+'/'+valid[2]
+            if self.fight_limit:
+                # An unchanged, regressed or unrelated counter cannot renew
+                # the attack window. Confirm progress on two fresh OCR reads.
+                count,total=self.fight_limit
+                if int(valid[2])!=total or int(valid[1])<=count:return self._pause_combat(now)
+                if progress!=self.recheck:
+                    self.recheck=progress
+                    return Seen('战斗任务 · 重新核对进度 '+progress)
+                self.fight_limit=self.recheck=None
+                self.fight_pauses.reset()
             if self.goal!=progress:
                 self.since=now
                 self.combat_hits=0
             self.goal=progress
+        if self.fight_limit:return Seen('战斗任务 · 等待核对进度')
         if not self.goal:return None
         self.scene='战斗任务 · '+self.goal
         self.combat_hits+=1
-        if now-self.since>15:return Seen('战斗任务无进展 · 请手动接管')
+        if now-self.since>15:
+            self.fight_limit=tuple(map(int,self.goal.split('/')))
+            return self._pause_combat(now)
         if self.combat_hits>1 and now>=self.until:
             return Seen(self.scene+' · 普攻','attack')
         return Seen(self.scene)
+
+    def _pause_combat(self,now):
+        self.combat_hits=0
+        self.recheck=None
+        delay=self.fight_pauses.next('combat',now,task='quest')
+        self.fight_due=now+delay
+        self.fight_label=self.fight_pauses.describe('跟随追踪',delay,'战斗任务无进展')
+        return Seen(self.fight_label)
 
     def choose(self,seen,now):
         if not seen.action:
             self.last=None
             self.hits=0
             return None
-        identity=(seen.action,seen.label if seen.action not in MOVES else self.objective.text)
+        identity=(seen.action,seen.label if seen.action not in MOVES else self.objective.name)
+        if seen.action=='F' and self.guide_prompt:identity+=(self.guide_prompt[1].name,)
+        if self.locked and seen.action in MOVES:
+            identity+=(self.objective.distance,)
         stable=not seen.point or not self.last_point or max(abs(a-b) for a,b in zip(seen.point,self.last_point))<200
         self.last_point=seen.point
-        if self.last==identity and stable and now-self.last_at<1.35:
+        if self.last==identity and stable and 0<now-self.last_at<1.35:
             self.hits+=1
         else:self.hits=1
         self.last=identity
@@ -295,8 +391,18 @@ class Quest:
             self.until=now+.22
             return
         if move in MOVES:
-            if move in ('turn_left','turn_right'):self.turns+=1
+            if self.locked:
+                # A successful camera correction cannot buy more walk time.
+                if self.objective.distance<self.best:self.stuck=0
+                self.best=self.objective.distance
+                self.locked=False
+                self.turns=0
+                self.nav_pauses.reset()
+            if move in ('turn_left','turn_right'):
+                self.turn_origin=seen.point[0]//2-640 if seen.point else None
+                self.turns+=1
             else:
+                self.turn_origin=None
                 self.turns=0
                 self.stuck+=1
             self.until=now+.10

@@ -19,6 +19,7 @@ class TestAffairsLedger(unittest.TestCase):
 
     def cafe(self,plan,cap=0):
         task=Affairs(Mock(),Mock(),Mock(),plan,Mock())
+        task.bridge.stop.wait.return_value=False
         task.ledger=self.ledger('daily' if plan.daily_activity else 'coffee',cap)
         task.read_bill=Mock(return_value=Bill(42,5,5,10,10000,True))
         return task
@@ -97,6 +98,19 @@ class TestAffairsLedger(unittest.TestCase):
                      patch('affairs.balance',return_value=32),patch('affairs.digits',return_value='10000'):
                     self.assertEqual(t.collect(),32)
                 self.assertEqual(events,[(864,('leisure',10),0,0),(469,None,10,0 if exact else 1)])
+
+    def test_overflow_can_drop_to_the_cap_on_a_verified_receipt(self):
+        from tests.test_leisure_hud import frame
+        task=self.cafe(Plan('peak',1,20),20)
+        task.read_bill.return_value=Bill(320,10,10,20,20000,True)
+        task.hud_frame=Mock(return_value=frame((1084,28),(1126,24),(1227,32)))
+        task.v.words.return_value=[('300/300',1187,41)]
+        with (patch('affairs.click720') as click, patch('affairs.screen_name',return_value='receipt'),
+              patch('affairs.digits',return_value='20000')):
+            self.assertEqual(task.collect(),300)
+        self.assertEqual(task.ledger.spent('leisure'),20)
+        self.assertIsNone(task.ledger.pending)
+        self.assertEqual(sum(c.args[1]==864 for c in click.call_args_list),1)
 
     def test_old_coffee_claim_is_neither_paid_nor_discarded_on_queue_entry(self):
         for budget in (0,20):

@@ -1,9 +1,10 @@
 """Filterable task list. Navigation never sends commands to the game."""
 from dataclasses import dataclass
+import i18n
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QStackedWidget, QSizePolicy, QHBoxLayout
 from qfluentwidgets import FluentIcon as Icon
-from panel_kit import (Button, Glyph, RunIcon, label, caption, surface, layout, scroll, rule,
+from panel_kit import (Button, WindowButton, Glyph, RunIcon, label, caption, surface, layout, scroll, rule,
                        toggle, font)
 
 @dataclass(frozen=True)
@@ -41,11 +42,11 @@ class TaskGroup:
         stack = layout(self.box)
         header = Button('group', height=45)
         title, icon, tint = FILTERS[group]
-        header.setAccessibleName(title)
+        i18n.bind_attr(header, 'setAccessibleName', title)
         bar = layout(header, True, (15,0,16,0), 10)
         bar.addWidget(Glyph(icon, tint, 18))
         bar.addWidget(label(title, 14, True))
-        self.count = label('', 12, ink='chip')
+        self.count = label('', 12, ink='chip', tr=False)
         bar.addWidget(self.count, 0, Qt.AlignVCenter)
         bar.addStretch()
         self.arrow = Glyph(Icon.UP, 'dim', 10)
@@ -96,18 +97,21 @@ class Tasks(QWidget):
             items = self.matches(key)
             if not items:
                 continue
-            b = Button('filter', height=31)
+            b = WindowButton('filter', height=31)
             b.setCheckable(True)
-            b.setAccessibleName(name)
-            b.setFixedWidth(86+len(name)*12)
+            i18n.bind_attr(b, 'setAccessibleName', name)
+            b.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Fixed)
+            b.setMinimumWidth(72)
             row = layout(b, True, (10,0,10,0), 7)
             row.addWidget(Glyph(icon, tint, 17))
             b.caption = label(name, 13)
             row.addWidget(b.caption)
-            row.addWidget(label(str(len(items)), 11, ink='count'), 0, Qt.AlignVCenter)
+            row.addWidget(label(str(len(items)), 11, ink='count', tr=False), 0, Qt.AlignVCenter)
             b.clicked.connect(lambda checked, k=key: self.filter(k))
             buttons.addWidget(b)
             self.filters[key] = b
+        self._i18n_cb = self._on_locale_change
+        i18n.on_change(self._i18n_cb)
         body = QHBoxLayout()
         body.setSpacing(15)
         main.addLayout(body, 1)
@@ -129,8 +133,8 @@ class Tasks(QWidget):
     def add_row(self, key, t, cfg):
         item = Button('task', height=60)
         item.setCheckable(True)
-        item.setAccessibleName(t.name)
-        item.setToolTip(t.hint)
+        i18n.bind_attr(item, 'setAccessibleName', t.name)
+        i18n.bind_attr(item, 'setToolTip', t.hint)
         item.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         row = layout(item, True, (15,0,12,0), 13)
         row.addWidget(Glyph(t.icon, t.group, 23))
@@ -184,7 +188,7 @@ class Tasks(QWidget):
         tabs.addStretch()
         if reset is not None:
             restore = Button('flat', '重置配置', Icon.RETURN, reset, 30)
-            restore.setToolTip('恢复本任务的默认参数，保留任务总开关')
+            i18n.bind_attr(restore, 'setToolTip', '恢复本任务的默认参数，保留任务总开关')
             tabs.addWidget(restore)
             self.reset[key] = restore
         body.addLayout(tabs)
@@ -223,15 +227,36 @@ class Tasks(QWidget):
         self.select(key)
         # Paid runs require the named action in the details pane.
         if key=='daily' and self.p.daily_uses_items() and not self.p.entering:
-            self.p.entry_note('尚未启动，核对预算后点右上角「运行任务」')
+            if not self.blocked_by_queue(key):
+                self.p.entry_note('尚未启动，核对预算后点右上角「运行任务」')
             return
         if key=='vine' and self.p.vine_claim.isChecked() and not self.p.brewing:
-            notice='已开启领奖，将消耗空闲行程至不足 5 点'
-            self.p.vine_status.setText(notice+'。确认后点击右上角「自动闯关」。')
+            if self.blocked_by_queue(key):return
+            notice='已开启领奖，将消耗空闲行程至不足 5 点。确认后点击右上角「自动闯关」。'
+            if hasattr(self.p, 'set_vine_status'):
+                self.p.set_vine_status(notice)
+            else:
+                self.p.vine_status.setText(i18n.translate_event(notice))
             return
         if key=='coffee' and self.p.cafe_claim.isChecked() and not self.p.brewing:
+            if not self.blocked_by_queue(key):
+                self.p.fee_hint.setText(i18n.t('尚未启动，核对领奖和保留体力后点右上角「开始制作」'))
             return
         self.actions[key].click()
+
+    def blocked_by_queue(self, key):
+        suite=getattr(self.p,'suite',None)
+        return bool(suite is not None and not getattr(suite,'running',False)
+                    and hasattr(suite,'unresolved') and suite.unresolved(key))
+
+    def _on_locale_change(self):
+        for b in self.filters.values():
+            if b.layout():
+                b.layout().invalidate()
+                b.setMinimumWidth(max(72, b.layout().sizeHint().width()))
+            b.updateGeometry()
+        if self.actions and all(k in self.actions for k in self.quick) and all(k in self.actions for k in self.p.buttons if k in self.spec):
+            self.refresh()
 
     def refresh(self):
         p = self.p
@@ -243,15 +268,15 @@ class Tasks(QWidget):
             stop = action.symbol is RunIcon.STOP
             button.symbol = RunIcon.STOP if stop else Icon.VIEW if paid else RunIcon.PLAY
             button.refresh()
-            name = ('停止' if stop else '查看消耗预算' if paid else action.text())
-            if k=='vine' and paid and not stop:name='查看领奖设置'
-            if k=='coffee' and paid and not stop:name='查看保留体力设置'
-            button.setToolTip(self.spec[k].name+' · '+name)
+            name = (i18n.t('停止') if stop else i18n.t('查看消耗预算') if paid else action.text())
+            if k=='vine' and paid and not stop:name=i18n.t('查看领奖设置')
+            if k=='coffee' and paid and not stop:name=i18n.t('查看保留体力设置')
+            button.setToolTip(i18n.t(self.spec[k].name)+' · '+name)
             button.setAccessibleName(button.toolTip())
         for k, action in self.actions.items():
             if k not in self.quick:
                 switch = p.buttons[k]
                 action.setEnabled(switch.isEnabled())
-                action.setText('关闭任务' if switch.isChecked() else '启用任务')
+                i18n.bind_attr(action, 'setText', '关闭任务' if switch.isChecked() else '启用任务')
         for btn in self.reset.values():
             btn.setEnabled(not (p.brewing or p.entering or p.hotel_active))

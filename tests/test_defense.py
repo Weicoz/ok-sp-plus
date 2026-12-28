@@ -380,6 +380,56 @@ class DefenseSetup(unittest.TestCase):
         self.assertIsNone(s.observe(img,10))
         with self.assertRaisesRegex(RuntimeError,'收起操作模式'):s.observe(img,11)
 
+    def test_closed_dropdown_waits_for_same_row_then_tries_arrow_once(self):
+        from simple_combat import SettingsUnchanged
+        from resilience import recoverable
+        s=Setup()
+        closed=settings(795,'off')
+        first=s.propose(closed)
+        self.assertEqual(first,Step('展开辅助化解','click',1087,319))
+        s.record(first,0)
+        self.assertIsNone(s.observe(closed,.8))
+        self.assertIsNone(s.observe(closed,1.6))
+        retry=s.observe(closed,1.9)
+        self.assertEqual(retry,Step('展开辅助化解','click',1221,319))
+        self.assertEqual(s.propose(closed),retry)
+        s.record(retry,2)
+        self.assertIsNone(s.observe(closed,3.9))
+        with self.assertRaises(SettingsUnchanged) as error:s.observe(closed,4.1)
+        self.assertFalse(recoverable(error.exception))
+
+    def test_dropdown_requires_matching_option_before_next_action(self):
+        s=Setup()
+        s.record(s.propose(settings(795,'off')),0)
+        # A scroll, page change, missing selection mark or false 'all on'
+        # reading must not advance the settings sequence.
+        for img in (settings(795,'on'),settings(795,'off',top=True),exit_frame('menu'),
+                    settings(795,'off',opened=True,selected='on'),
+                    settings(795,'off',opened=True)):
+            self.assertIsNone(s.propose(img))
+        opened=settings(795,'off',opened=True,selected='off')
+        self.assertIsNone(s.observe(opened,.7))
+        selected=s.observe(opened,1)
+        self.assertEqual(selected,Step('开启辅助化解','click',1087,377))
+        s.record(selected,1)
+        self.assertEqual(s.propose(settings(795,'on')).label,VERIFIED)
+
+    def test_classic_dropdown_replays_original_y_without_switching_rows(self):
+        s=Setup()
+        img=settings(795,'off',top=True)
+        def stamp(name,x,y):paste(img,cv2.cvtColor(T[name],cv2.COLOR_GRAY2BGR),x,y)
+        stamp('classic',1087,364)
+        first=s.propose(img)
+        self.assertEqual(first,Step('展开操作模式','click',1087,364))
+        s.record(first,0)
+        self.assertEqual(s.propose(img),Step('展开操作模式','click',1221,364))
+        stamp('open',1221,364)
+        stamp('classic',1087,422)
+        stamp('simple',1087,471)
+        self.assertIsNone(s.propose(img))
+        stamp('selected',1220,422)
+        self.assertEqual(s.propose(img),Step('选择简化模式','click',1087,471))
+
     def test_off_to_on_and_never_turn_off(self):
         for tab in (726,795):
             s=Setup()

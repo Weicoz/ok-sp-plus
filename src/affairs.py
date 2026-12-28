@@ -1,6 +1,7 @@
 """Window-only navigation for 城中动向 / 万能事务. All coordinates below are 720p."""
 from project_paths import ASSETS
 from contextlib import contextmanager
+import difflib
 import time
 import re
 from dataclasses import dataclass,replace
@@ -12,6 +13,9 @@ from order_lookup import LookupObservation,OrderLookup
 from vision import ANCHORS,locate,named_target,interaction_badge,interaction_label
 from combat import active
 from viewport import task_frame
+from queue_ledger import BY_BALANCE
+from resilience import PauseBackoff
+from ui_guard import UiOperation
 
 with np.load(ASSETS / 'affairs_hud.npz') as archive:
     T = {k:archive[k] for k in archive}
@@ -40,6 +44,7 @@ def visible_point(g,key,threshold=.80,region=None,bank=T,*,dimmed=False):
         region = (max(0,x-5),max(0,y-5),x+w+5,y+h+5)
     x,y,r,b = region
     roi = g[y:b,x:r]
+    if roi.shape[0]<h or roi.shape[1]<w:return None
     _,value,_,(u,v) = cv2.minMaxLoc(cv2.matchTemplate(roi,t,cv2.TM_CCOEFF_NORMED))
     # Correlation alone also matches a disabled or dimmed control behind a modal.
     if value < threshold:
@@ -124,6 +129,24 @@ def service_screen(g,reader=None):
     return ''
 
 
+def coffee_result_frame(layout,native,hud,g=None):
+    """Read the same centred result card in the task and during queue handoff."""
+    if not layout.tall_hud:return hud
+    if g is None:g=gray720(hud)
+    if visible(g,'complete') and visible(g,'claim'):
+        # Only the chest, shares and silver form a centred card. The fee,
+        # action row and any dimmed confirmation dialog stay in HUD space.
+        candidate=layout.centered_regions(native,hud,((522,284,758,518),))
+        fixed=gray720(candidate)
+        if service_screen(fixed)=='claim' and visible(fixed,'fee',.76,(803,607,885,640)):
+            return candidate
+    elif visible(g,'score_continue',.82) and (visible(g,'complete') or visible(g,'failed',.88)):
+        candidate=layout.centered_regions(native,hud,((594,306,686,349),(420,414,546,456)))
+        if service_screen(gray720(candidate)) in ('score','failed_score'):
+            return candidate
+    return hud
+
+
 def can_skip_exit(g):
     return (service_screen(g)=='claim' and visible(g,'skip_exit',.86)
             and visible(g,'retry',.82,(548,630,742,693)))
@@ -176,6 +199,8 @@ def counter_ahead(g):
 
 class CoffeeInputBusy(core.AbortRequested):
     """A verified press could not begin while the user was active."""
+    def __init__(self,message):
+        super().__init__(message,final=False)
 
 
 class _SelectionInterrupted(core.BotError):
@@ -565,6 +590,25 @@ class CafeHubBlocked(core.BotError):
     """The optional daily cafe detour stayed on its free navigation page."""
 
 
+class CafePeakUnavailable(core.BotError):
+    """A verified menu persisted before any order or payment."""
+    final=True
+
+
+class CafeDailyBlocked(core.BotError):
+    """A daily cafe result that this live run cannot safely continue."""
+    final=True
+
+
+def peak_blocked_menu(g):
+    # An undimmed workshop header distinguishes a disabled button from a modal.
+    return service_screen(g)=='daily' or disabled_peak(g)
+
+
+def disabled_peak(g):
+    return visible(g,'cafe') and visible(g,'peak') and visible(g,'peak_start',dimmed=True)
+
+
 class LeisureLedgerError(RuntimeError):
     """Never retry a debit or resume on a failed journal write."""
     final=True
@@ -588,37 +632,39 @@ def leisure_charge(ledger,amount,*,protect_receipt=False):
         raise LeisureLedgerError(f'空闲行程账单待核对，禁止重复领取 · {exc}') from exc
 
 
-def round_checkpoint(ledger,number):
+def round_checkpoint(ledger,number,*,vine_loss=False):
     if ledger is None:return
     try:
-        ledger.checkpoint(f'完成第{number}局')
+        step=f'完成第{number}局'
+        if vine_loss:ledger.checkpoint(step,vine_loss=True)
+        else:ledger.checkpoint(step)
     except Exception as exc:
         raise LeisureLedgerError(f'队列局数记录失败，已停止 · {exc}') from exc
 
 
 COFFEE_ESTIMATE=20
 ACTIVITY_CAP=30
-LEISURE_CAP=300
 
 
 @dataclass(frozen=True)
 class Plan:
     mode: str
     rounds: int | None  # None for balance-driven runs. Keep explicit CLI limits.
-    budget: int
+    budget: int | str  # BY_BALANCE for manual/queue claims, 0 disables claims.
     daily_activity: bool=False
     retry_cursor: bool=False
     reserve: int=0
     quick_finish: bool=False
 
     def __post_init__(self):
-        if type(self.reserve)!=int or not 0<=self.reserve<=LEISURE_CAP:
+        if type(self.reserve)!=int or self.reserve<0:
             raise ValueError('保留体力超出范围')
         if self.daily_activity and ((self.mode,self.rounds,self.reserve)!=('peak',1,0)
                 or self.budget not in (10,ACTIVITY_CAP)):
             raise ValueError(f'城中漫游只允许一局峰值营业，最多 {ACTIVITY_CAP} 点')
-        if (self.mode not in ('daily','peak') or type(self.budget)!=int or not 0<=self.budget<=LEISURE_CAP
-                or self.rounds is not None and (type(self.rounds)!=int or not 1<=self.rounds<=15 or self.budget==1)):
+        valid_budget=(type(self.budget)==int and self.budget>=0) or (self.budget==BY_BALANCE and self.rounds is None)
+        if (self.mode not in ('daily','peak') or not valid_budget
+                or self.rounds is not None and (type(self.rounds)!=int or self.rounds<1 or self.budget==1)):
             raise ValueError('营业设置超出范围')
 
 
@@ -647,10 +693,105 @@ def fraction(text):
     return a,b
 
 
+def _leisure_marker(g,key,region):
+    x,y,r,b=region
+    patch=T[key]
+    h,w=patch.shape
+    roi=g[y:b,x:r]
+    if roi.shape[0]<h or roi.shape[1]<w:return None
+    scores=cv2.matchTemplate(roi,patch,cv2.TM_CCOEFF_NORMED)
+    _,peak,_,(i,j)=cv2.minMaxLoc(scores)
+    if peak<.85 or roi[j:j+h,i:i+w].std()<max(4,.43*patch.std()):return None
+    # Multiple separate matches mean the selected number could belong to another counter.
+    scores[max(0,j-h//2):j+h//2+1,max(0,i-w//2):i+w//2+1]=0
+    if scores.max()>=.85:return False
+    return x+i,y+j
+
+
+def _leisure_counter(text):
+    # The denominator is the regeneration limit, not an upper bound on
+    # inventory. Reject clipped or padded readings before converting to int.
+    if not isinstance(text,str):return None
+    m=re.fullmatch(r'(0|[1-9][0-9]*)\s*[/／]\s*([1-9][0-9]*)',text.strip())
+    if m:return int(m[1]),int(m[2])
+
+
+def _leisure_anchored(v,img,menu=False):
+    # Menu and reward screens place the same counter at different offsets.
+    # Never include the left ticket in OCR: its edge can add a leading "1"
+    # to BOTH readings of an above-cap value.
+    g=gray720(img)
+    icon=_leisure_marker(g,'leisure',(1020,12,1195,66))
+    plus=_leisure_marker(g,'plus',(1100,15,1270,65))
+    if icon is False or plus is False:return True,None
+    if icon is None or plus is None:return False,None
+    info=_leisure_marker(g,'info',(975,12,1100,64))
+    if info is False or (info and (not 28<=icon[0]-info[0]<=50 or abs(info[1]-icon[1])>9)):
+        return True,None
+    if not 65<=plus[0]-icon[0]<=135 or abs(plus[1]-icon[1])>12:return True,None
+    h,w=T['leisure'].shape
+    left,top,right=icon[0]+w-1,icon[1],plus[0]
+    # Keep the first digit intact. On the 720p HUD it touches the last
+    # column of the ticket's template, especially in a two-digit balance.
+    crops=((2,4.),(0,3.5),(-2,4.))
+    expected=None
+    if right+T['plus'].shape[1]>1208:
+        if menu:return True,None
+        # A separate glyph beside the amount must be the add button. With
+        # a mistaken X, keep the stronger three-crop settlement check.
+        rows=v.words(img,1128,26,1247,54,.85,4)
+        if len(rows)>1:
+            if len(rows)!=2 or rows[1][0] not in ('X','+','＋'):return True,None
+            ph,pw=T['plus'].shape
+            if abs(rows[1][1]-right-pw/2)>4 or abs(rows[1][2]-plus[1]-ph/2)>4:return True,None
+            if abs(rows[0][1]-(left+right)/2)>10 or abs(rows[0][2]-top-h/2)>8:return True,None
+            if rows[1][0]=='X':
+                expected=_leisure_counter(rows[0][0])
+                if expected is None:return True,None
+    pair=None
+    for inset,scale in crops:
+        rows=v.words(img,left,top+inset,right,top+h-inset,.85,scale)
+        if len(rows)>1:return True,None
+        reading=_leisure_counter(rows[0][0]) if rows else None
+        if expected and reading!=expected:return True,None
+        if reading is None:continue
+        if pair and reading!=pair:return True,None
+        if pair and not expected:return True,pair[0]
+        pair=reading
+    return True,expected[0] if expected else None
+
+
 def balance(v,img,menu=False):
-    pair = fraction(digits(v,img,(1080,23,1150,56) if menu else (1150,26,1225,54)))
-    if pair and pair[1]==300:
-        return pair[0]
+    if isinstance(img,np.ndarray) and img.shape[:2]==(720,1280):
+        anchored,amount=_leisure_anchored(v,img,menu)
+        if anchored:return amount
+    # Only this field is variable-width. Do not relax share/round fractions.
+    rect=(1080,23,1150,56) if menu else (1150,26,1225,54)
+    # Try the wide crop first. A clipped 1050/1250 can still look like 050/125.
+    x,y,r,b=rect
+    counter=_leisure_counter
+    tokens=v.words(img,x-22,y,r+22,b,.85,4)
+    if not tokens:
+        pair=counter(digits(v,img,rect))
+        if pair and pair[0]>pair[1]:
+            fresh=v.words(img,x-22,y,r+22,b,.85,3)
+            if len(fresh)!=1 or counter(fresh[0][0])!=pair:return None
+    else:
+        # On the hero and reward screens OCR can merge the add button into
+        # the wide crop ("59/300+"). Never strip arbitrary surrounding text.
+        text=tokens[0][0]
+        if not isinstance(text,str):return None
+        separate=len(tokens)==2 and tokens[1][0] in ('+','＋')
+        if len(tokens)>1 and not separate:return None
+        if separate or text.rstrip().endswith(('+','＋')):
+            pair=counter(text if separate else text.rstrip()[:-1])
+            if not pair or pair!=counter(digits(v,img,rect)):return None
+        else:
+            pair=counter(text)
+            # As with the anchored path, require two matching reads before
+            # accepting overflow. A clipped leading digit must not pass.
+            if pair and pair[0]>pair[1] and counter(digits(v,img,rect))!=pair:return None
+    return pair[0] if pair else None
 
 
 def ticket_cost(v,img,g,start,end):
@@ -727,14 +868,30 @@ def coffee_revenue(reader,frame):
     return scores[0] if len(scores)==1 else None
 
 
+PAUSE_SCALES=(1.0,1.5,2.5,3.0)
+# Shape-confusable reads such as 继 -> 维 must not fail an otherwise proven page.
+OCR_FUZZY=.75
+
+
+def fuzzy_word(text,target,ratio=OCR_FUZZY):
+    return len(text)==len(target) and difflib.SequenceMatcher(None,text,target).ratio()>=ratio
+
+
 def coffee_pause_exit(reader,frame):
     img=color720(frame)
-    title=reader.words(img,24,20,211,110,.83,1.5)
-    if len(title)!=1 or title[0][0]!='暂停中':return None
-    buttons=reader.words(img,79,566,226,681,.83,2)
-    if not any(t=='继续制作' and 580<=y<=611 for t,x,y in buttons):return None
-    return next(((x,y) for t,x,y in buttons
-                 if t=='退出经营' and 103<=x<=150 and 642<=y<=670),None)
+    # A single fixed upscale can read 继 as 维 and would reject a valid page.
+    if not any(len(title)==1 and fuzzy_word(title[0][0],'暂停中',.6)
+               for title in (reader.words(img,24,20,211,110,.83,s) for s in PAUSE_SCALES)):
+        return None
+    # 继续制作 still separates this page from other 暂停中 pages that also offer
+    # 退出经营. Match it fuzzily, or the 继 -> 维 misread rejects a real pause.
+    for scale in PAUSE_SCALES:
+        buttons=reader.words(img,79,566,226,681,.83,scale)
+        if not any(fuzzy_word(t,'继续制作') and 580<=y<=611 for t,x,y in buttons):continue
+        hit=next(((x,y) for t,x,y in buttons
+                  if fuzzy_word(t,'退出经营') and 103<=x<=150 and 642<=y<=670),None)
+        if hit:return hit
+    return None
 
 
 def coffee_end_confirm(reader,frame):
@@ -789,15 +946,30 @@ class CoffeeOrders:
 
 class Affairs:
     """Advance only after verifying the destination of each input."""
-    def __init__(self,bridge,bot,report,plan,reader):
+    def __init__(self,bridge,bot,report,plan,reader,*,capture_hud=None):
         self.plan = plan
         self.quick_verified=False
         self.v = reader
         self.spent = self.done = self.coins = self.failures = 0
+        self.consecutive_failures=0
         self.bridge = bridge
+        self._window=(getattr(bridge,'h',None),getattr(bridge,'owner',None))
+        self._uid=''
         self.bot = bot
         self.report = report
         self.last_frame=None
+        self._capture_hud=capture_hud
+
+    def hud_frame(self):
+        # The recipe matcher needs 2730x1536. Enlarging a bill to that size
+        # before returning to 720p can erase the "1" in a balance like 81/300.
+        # A legacy screen provider has only grab(), already at recipe scale.
+        return self._capture_hud() if self._capture_hud is not None else self.bridge.grab()
+
+    def order_frame(self,frame):
+        if self._capture_hud is None:return frame
+        cfg=self.bridge.config
+        return core.normalize_frame(frame,cfg.baseline,cfg.aspect_tolerance)
 
     @property
     def manual(self):
@@ -810,15 +982,22 @@ class Affairs:
         last = None
         while time.monotonic()<deadline:
             try:
-                frame = self.bridge.grab()
+                frame = self.hud_frame()
             except (StaleFrame,CaptureUnavailable):
                 last = None
                 self.pause(.15)
                 continue
-            self.last_frame = frame
-            g = gray720(frame)
+            self.last_frame = color720(frame)
+            g = gray720(self.last_frame)
             name,point = cafe_entry(g,self.v)
             if not name:name = service_screen(g,self.v)
+            if (not name and self.plan and self.plan.mode=='peak'
+                    and ('peak' in allowed or starting) and disabled_peak(g)):
+                if last==('disabled_peak',None) and time.monotonic()-start>=1.:
+                    raise CafePeakUnavailable('峰值营业的开始按钮不可用')
+                last=('disabled_peak',None)
+                self.pause(.15)
+                continue
             if name=='settling' and 'skip_pending' in allowed:
                 point=coffee_skip_prompt(frame,g,self.v)
                 if point:name='skip_pending'
@@ -839,7 +1018,8 @@ class Affairs:
                     if world(g) or (not active(g) and all(world_key(g,k) for k in ('mini_alt','mini_tab','mini_h'))):
                         name = 'world'
             if not name and allow_session:
-                obs = self.bot.analyzer.analyze(frame)
+                order_frame=self.order_frame(frame)
+                obs = self.bot.analyzer.analyze(order_frame)
                 if obs.step:
                     name = 'playing'
                     # Two different steps across a transition do not confirm an order.
@@ -850,7 +1030,7 @@ class Affairs:
                             self.pause(.08)
                             continue
                         point=(point,obs.clicks,obs.marker_states)
-                elif self.plan is None and self.bot.analyzer.detect_entry(frame).is_menu:
+                elif self.plan is None and self.bot.analyzer.detect_entry(order_frame).is_menu:
                     name = 'menu'
             if not name and 'return_ui' in allowed:
                 from return_navigation import available
@@ -859,6 +1039,8 @@ class Affairs:
             observed = (name,None if name=='approach' else point)
             # Keep the full loading timeout, but fail early on a persistent source menu.
             if starting and name in ('daily','peak') and observed==last and time.monotonic()-start>=4:
+                if self.plan and self.plan.daily_activity and name=='peak':
+                    raise CafePeakUnavailable('峰值营业未能开始')
                 raise core.BotError('仍停在营业菜单，请检查「开始制作」是否可用，未计入局数')
             stable=observed==last
             if name=='skip_pending' and last and last[0]==name:
@@ -887,9 +1069,65 @@ class Affairs:
         if self.bridge.stop.wait(delay):
             raise core.AbortRequested('已停止咖啡工坊')
 
+    def check_window(self):
+        bridge=self.bridge
+        if (getattr(bridge,'h',None),getattr(bridge,'owner',None))!=self._window:
+            raise core.AbortRequested('咖啡工坊窗口发生变化，未继续操作')
+        # Bridge.check also checks the live HWND/PID, F8 and the original deadline.
+        bridge.check()
+
+    def check_account(self,img):
+        from account_vision import read_uid
+        uid=read_uid(img,self.v)
+        if uid:
+            if self._uid and self._uid!=uid:
+                raise core.AbortRequested('咖啡工坊账号发生变化，未继续操作')
+            self._uid=uid
+
+    def require_daily_ready(self):
+        """Keep the original window, permission and pending-ledger guards."""
+        ledger=getattr(self,'ledger',None)
+        if ledger is not None and getattr(ledger,'pending',None) is not None:
+            raise CafeDailyBlocked('日常账单待核对，未领取或跳过咖啡奖励')
+        self.check_window()
+        h=(self._window or (None,None))[0]
+        if isinstance(h,int) and h:
+            from screen import read_only
+            if read_only(h):
+                raise core.AbortRequested('游戏权限发生变化，未继续操作')
+
+    def rescan_after_pause(self,backoff,reason):
+        from screen import read_only
+        self.check_window()
+        delay=backoff.next(reason,task='coffee')
+        self.report(backoff.describe('咖啡工坊',delay,reason))
+        with backoff.waiting():
+            self.pause(delay)
+            self.check_window()
+            if isinstance(self._window[0],int) and read_only(self._window[0]):
+                raise core.AbortRequested('游戏权限发生变化，未继续操作')
+
+    def wait_progress(self,allowed,timeout,reason,*args,**kwargs):
+        """Keep the original phase, order and input limits while waiting for new evidence."""
+        backoff=PauseBackoff()
+        while True:
+            try:
+                result=self.wait(allowed,timeout,reason,*args,**kwargs)
+            except CafePageTimeout:
+                if ('return_ui' in allowed and self.last_frame is not None
+                        and service_screen(gray720(self.last_frame))=='settling'):
+                    raise core.AbortRequested('咖啡入口已有未核对的结算弹窗，请手动确认')
+                if self.last_frame is not None and self.v is not None:
+                    self.check_account(color720(self.last_frame))
+                self.rescan_after_pause(backoff,reason)
+                timeout=min(timeout,2.5)
+                continue
+            if self._uid and result[1] is not None:self.check_account(color720(result[1]))
+            return result
+
     def entry_target(self,source):
         from vine_entry import menu_target,affairs_target
-        frame=self.bridge.grab()
+        frame=self.hud_frame()
         g=gray720(frame)
         if source in _MENU_ACTIONS:
             page,_,point=_MENU_ACTIONS[source]
@@ -900,7 +1138,7 @@ class Affairs:
         if source in ('daily','peak'):
             if service_screen(g)!=source or (source=='daily' and not visible(g,'lesson')):
                 return False
-            if not self.bot.analyzer.detect_entry(frame).is_menu:
+            if not self.bot.analyzer.detect_entry(self.order_frame(frame)).is_menu:
                 return False
             if self.plan.budget:
                 available=balance(self.v,color720(frame),menu=True)
@@ -955,14 +1193,15 @@ class Affairs:
         from vine_entry import Approach,activate_entry
         allowed={'world','game_menu','city','affairs','map','approach','counter',
                  'daily','peak','menu','playing','claim','receipt','failed'}
-        if self.manual:allowed.update(('score','failed_score','skip_pending'))
-        stage,frame=self.wait(allowed | {'return_ui'},30 if self.manual else 8,
+        if self.manual or (self.plan is not None and self.plan.daily_activity):
+            allowed.update(('score','failed_score','skip_pending'))
+        stage,frame=self.wait_progress(allowed | {'return_ui'},30 if self.manual else 8,
                               '未确认咖啡工坊进度，请检查游戏画面或弹窗',True)
         if stage=='return_ui':
             from return_navigation import recover
             def click(point,check):
                 return click720(self.bridge,*point,entry_check=check)
-            recover(self.bridge.grab,click,lambda:self.bridge.interact('menu'),self.pause,self.report,reader=self.v)
+            recover(self.hud_frame,click,lambda:self.bridge.interact('menu'),self.pause,self.report,reader=self.v)
             stage,frame=self.wait({'world','game_menu'},8,'返回后未确认咖啡工坊起点')
         if self.manual:
             # A settlement already present on entry may predate this queue or a crash.
@@ -1028,7 +1267,7 @@ class Affairs:
             raise core.BotError('跳过奖励与当前设置冲突，未操作')
 
         def target():
-            frame=self.bridge.grab()
+            frame=self.hud_frame()
             g=gray720(frame)
             if action=='score':
                 # Blank space above the button row, away from replay and claim.
@@ -1058,22 +1297,35 @@ class Affairs:
             if action=='score':return  # Some score screens close automatically.
             raise core.BotError(f'「{label}」已变化，未操作')
         self.report(f'制作复核 · {label} · 首次点击')
-        if click720(self.bridge,*current,entry_check=unchanged) is False or not self.manual:
-            return
-        # Recheck within the capture backend's 1.6 s still-frame limit.
-        for _ in range(3):
-            self.pause(.30)
-            try:
-                if not unchanged():return
-            except (StaleFrame,CaptureUnavailable):
-                return
+        with UiOperation('coffee',action,'prompt_verified',getattr(self.bridge,'last_background',None)) as op:
+            with op.gesture():
+                sent=click720(self.bridge,*current,entry_check=unchanged,settlement=True)
+            if not op.dispatched:op.dispatch('not_sent' if sent is False else 'unknown')
+            # Daily activity can lose the same score dismissal in either input
+            # mode. Only the verified blank space may be retried for this job.
+            if sent is False or not (self.manual or action=='score' and self.plan is not None
+                                     and self.plan.daily_activity):return
+            # Recheck within the capture backend's 1.6 s still-frame limit.
+            for _ in range(3):
+                self.pause(.30)
+                try:
+                    if not unchanged():
+                        op.finish('page_changed')
+                        return
+                except (StaleFrame,CaptureUnavailable):
+                    op.finish('unavailable')
+                    return
+            op.finish('no_response')
         self.report(f'制作复核 · {label}仍在原位，补点一次')
-        click720(self.bridge,*current,entry_check=unchanged,
-                 retry_check=unchanged if self.plan.retry_cursor else None)
+        with UiOperation('coffee',action,'button_retry',getattr(self.bridge,'last_background',None),
+                         retry_of=op.op_id) as retry, retry.gesture():
+            sent=click720(self.bridge,*current,entry_check=unchanged,settlement=True,
+                          retry_check=unchanged if self.plan.retry_cursor else None)
+            if not retry.dispatched:retry.dispatch('not_sent' if sent is False else 'unknown')
 
     def continue_score(self):
         self.result_click('score',(640,554))
-        return self.wait({'claim','receipt','failed'},15,'已确认营业评分，未进入奖励页，未操作奖励')
+        return self.wait_progress({'claim','receipt','failed'},15,'已确认营业评分，未进入奖励页，未操作奖励')
 
     def skip_and_exit(self,stage):
         """Leave an unclaimed result. Never use the reward or replay buttons."""
@@ -1090,6 +1342,11 @@ class Affairs:
 
     def open_service(self,stage,frame):
         from vine_entry import activate_entry
+        if (self.plan is not None and self.plan.daily_activity
+                and stage in ('score','failed_score','claim','receipt','failed','skip_pending')):
+            # Daily activity never advances or discards an unverified result here.
+            # run() decides whether this live run owns the peak attempt.
+            return stage
         if stage in ('score','failed_score'):
             stage,frame=self.continue_score()
         if stage=='failed' and not self.manual:
@@ -1123,7 +1380,14 @@ class Affairs:
             return stage
         if stage!=self.plan.mode:
             self.menu_action('to_'+self.plan.mode)
-            stage,frame = self.wait({self.plan.mode},6,'未能切换营业模式')
+            try:
+                stage,frame = self.wait({self.plan.mode},6,'未能切换营业模式')
+            except CafePageTimeout as exc:
+                if self.plan.mode=='peak' and peak_blocked_menu(gray720(self.hud_frame())):
+                    self.pause(.2)
+                    if peak_blocked_menu(gray720(self.hud_frame())):
+                        raise CafePeakUnavailable('峰值营业未解锁或入口无响应') from exc
+                raise
         if stage=='daily' and not visible(gray720(frame),'lesson'):
             if not visible(gray720(frame),'last_row'):
                 raise core.BotError('没有找到末关「理论与实践」')
@@ -1142,7 +1406,12 @@ class Affairs:
                 return 'insufficient'
             if available is None or available-self.plan.reserve < self.minimum:
                 raise core.BotError('空闲行程不足或余额无法识别，未开局')
-        if not self.bot.analyzer.detect_entry(frame).is_menu:
+        if not self.bot.analyzer.detect_entry(self.order_frame(frame)).is_menu:
+            if self.plan.daily_activity and stage=='peak':
+                self.pause(.25)
+                fresh=self.hud_frame()
+                if screen_name(gray720(fresh))=='peak' and not self.bot.analyzer.detect_entry(self.order_frame(fresh)).is_menu:
+                    raise CafePeakUnavailable('峰值营业的开始按钮不可用')
             raise core.BotError('开始制作按钮未通过复核')
         self.report(('理论与实践' if stage=='daily' else '峰值营业')+' · 开始制作')
         from vine_entry import activate_entry
@@ -1167,65 +1436,133 @@ class Affairs:
         return COFFEE_ESTIMATE if self.plan.rounds is None else self.minimum
 
     def read_bill(self,previous=None):
+        from screen import CaptureUnavailable,StaleFrame
+        backoff=PauseBackoff()
         last = None
+        original=None
         deadline = time.monotonic()+5
-        while time.monotonic()<deadline:
-            frame = color720(self.bridge.grab())
-            current = bill(self.v,frame,self.plan.mode)
+        while True:
+            if time.monotonic()>=deadline:
+                self.rescan_after_pause(backoff,'未确认份数、银币与空闲行程消耗，仅核对原结算')
+                deadline=time.monotonic()+2.5
+                last=None
+            try:
+                frame = color720(self.hud_frame())
+                current = bill(self.v,frame,self.plan.mode)
+                if not current and screen_name(gray720(frame)) not in ('','claim','settling'):
+                    raise LeisureLedgerError('咖啡结算页已变化，未继续操作')
+            except (CaptureUnavailable,StaleFrame):
+                current=None
+            if current and previous is None:
+                if original is None:
+                    original=current
+                    self.check_account(frame)
+                elif current!=original:
+                    raise LeisureLedgerError('咖啡结算账单已变化，未领取奖励')
             if current and current==last:
+                self.check_account(frame)
                 if previous is None or (current.maximum==previous.maximum
                         and current.count==previous.count-1 and current.balance==previous.balance):
                     return current
+                if current!=previous:
+                    raise LeisureLedgerError('份数调整后账单与预期不符，未领取奖励')
             last = current
-            self.bridge.stop.wait(.085)
-        raise LeisureLedgerError('未确认份数、银币与空闲行程消耗，请手动查看结算')
+            self.pause(.085)
 
     def collect(self):
         if not self.plan or not self.plan.budget:
             raise core.BotError('领取奖励已关闭')
-        charge = self.read_bill()
+        if self.plan.daily_activity:
+            self.require_daily_ready()
+        with UiOperation('coffee','bill','balance_check',getattr(self.bridge,'last_background',None)) as op:
+            op.dispatch('read_only')
+            charge=self.read_bill()
+            op.finish('verified')
         if self.plan.daily_activity and (self.done or self.spent or charge.balance<10 or charge.cost<10):
             raise core.BotError('本轮已领取或峰值营业不足 10 点，未确认领取')
-        allowed = min(charge.balance-self.plan.reserve,self.plan.budget-self.spent)
+        allowed = charge.balance-self.plan.reserve
+        if self.plan.budget!=BY_BALANCE:
+            allowed=min(allowed,self.plan.budget-self.spent)
         while charge.cost>allowed:
             if (self.plan.mode!='peak' or not charge.adjustable or charge.count<2
                     or allowed<2 or charge.maximum>100):
                 raise LeisureLedgerError('扣除保留体力后余额或剩余预算不足，已保留结算页')
-            click720(self.bridge,530,350,entry_check=lambda: self.same_bill(charge))
-            self.bridge.stop.wait(.22)
-            charge = self.read_bill(charge)
+            with UiOperation('coffee','multiplier','payment_verified',getattr(self.bridge,'last_background',None)) as op:
+                with op.gesture():
+                    sent=click720(self.bridge,530,350,entry_check=lambda: self.same_bill(charge))
+                if not op.dispatched:op.dispatch('not_sent' if sent is False else 'unknown')
+                self.pause(.22)
+                charge=self.read_bill(charge)
+                op.finish('verified')
         if self.plan.daily_activity and not (10<=charge.cost<=allowed and
                 charge.cost==charge.count*2 and charge.coins==charge.cost*1000):
             raise core.BotError('补活跃份数、消耗与银币不符，未确认领取')
         self.report(f'领取 {charge.count} 份 · 消耗 {charge.cost} 空闲行程')
         ledger=getattr(self,'ledger',None)
-        with leisure_charge(ledger,charge.cost,protect_receipt=True):
-            after=self.pay_and_verify(charge)
+        with leisure_charge(ledger,charge.cost,protect_receipt=True), \
+                UiOperation('coffee','claim','payment_verified',getattr(self.bridge,'last_background',None)) as op:
+            with op.gesture():
+                after=self.pay_and_verify(charge)
+            if not op.dispatched:op.dispatch('unknown')
+            op.finish('receipt_confirmed')
         self.done += 1
         self.spent += charge.cost
         self.coins += charge.coins
         if self.manual:round_checkpoint(ledger,self.done)
         self.report(f'已核对 {charge.coins} 银币 · 空闲行程剩余 {after}')
-        click720(self.bridge,469,660,entry_check=lambda: screen_name(gray720(self.bridge.grab()))=='receipt')
+        click720(self.bridge,469,660,entry_check=lambda: screen_name(gray720(self.hud_frame()))=='receipt')
         return after
 
     def same_bill(self,charge):
-        img=color720(self.bridge.grab())
-        return screen_name(gray720(img))=='claim' and bill(self.v,img,self.plan.mode)==charge
+        return self.matches_bill(color720(self.hud_frame()),charge)
+
+    def matches_bill(self,img,charge):
+        self.check_account(img)
+        if screen_name(gray720(img))!='claim':return False
+        current=bill(self.v,img,self.plan.mode)
+        if current and current!=charge:
+            raise LeisureLedgerError('咖啡结算账单已变化，未继续操作')
+        return current==charge
 
     def pay_and_verify(self,charge):
-        click720(self.bridge,864,660,entry_check=lambda: self.same_bill(charge))
+        from screen import CaptureUnavailable,StaleFrame
+        self.check_window()
+        prior=getattr(self.bridge,'payment_check',None)
+        self.bridge.payment_check=lambda img:self.matches_bill(img,charge)
+        try:
+            click720(self.bridge,864,660,entry_check=lambda: self.same_bill(charge))
+        finally:
+            self.bridge.payment_check=prior
         # Never retry a debit. Require the receipt, actual reward and new balance.
+        backoff=PauseBackoff()
         expires = time.monotonic()+9
-        while time.monotonic()<expires:
-            img = color720(self.bridge.grab())
-            if screen_name(gray720(img))=='receipt':
+        while True:
+            if time.monotonic()>=expires:
+                self.rescan_after_pause(backoff,'领取已请求，仅等候原账单回执，不重复付款')
+                expires=time.monotonic()+2.5
+            self.check_window()
+            try:
+                img = color720(self.hud_frame())
+            except (CaptureUnavailable,StaleFrame):
+                self.pause(.16)
+                continue
+            if self._uid:self.check_account(img)
+            page=screen_name(gray720(img))
+            if page=='receipt':
                 coins = digits(self.v,img,(592,384,685,421))
                 after = balance(self.v,img)
                 if coins==str(charge.coins) and after==charge.balance-charge.cost:
                     return after
-            self.bridge.stop.wait(.16)
-        raise core.BotError('领取已点击一次，未确认到账，请手动查看，未重试')
+                if ((coins and coins!=str(charge.coins))
+                        or after not in (None,charge.balance,charge.balance-charge.cost)):
+                    raise LeisureLedgerError('回执金额与原账单不符，未重复领取')
+            elif page=='claim':
+                current=bill(self.v,img,self.plan.mode)
+                if current and current!=charge:
+                    raise LeisureLedgerError('领取账单已变化，未重复领取')
+            elif page not in ('','settling') or selection_page(gray720(img)):
+                raise LeisureLedgerError('咖啡结算页已离开，未重复领取')
+            self.pause(.16)
 
     def replay(self,frame):
         """Continue only an unpaid plan with another round remaining."""
@@ -1245,7 +1582,14 @@ class Affairs:
             self.start_menu(stage,frame)
 
     def end_service(self,score):
-        frame=self.bridge.grab()
+        from screen import CaptureUnavailable,StaleFrame
+        backoff=PauseBackoff()
+        while True:
+            try:
+                frame=self.bridge.grab()
+                break
+            except (CaptureUnavailable,StaleFrame):
+                self.rescan_after_pause(backoff,'快速结算 · 等待制作画面刷新')
         if selection_page(gray720(frame))!='step1' or coffee_revenue(self.v,frame)!=score:
             raise core.AbortRequested('快速结算 · 制作画面已变化，未退出经营')
         self.report('快速结算 · 已核实 5 单，打开营业暂停菜单')
@@ -1256,11 +1600,27 @@ class Affairs:
     def quick_click(self,detector,label):
         from screen import CaptureUnavailable,StaleFrame
         from vine_entry import same_entry
+        backoff=PauseBackoff()
         def target():
-            return detector(self.v,self.bridge.grab())
+            frame=self.bridge.grab()
+            if backoff.count:self.check_account(color720(frame))
+            point=detector(self.v,frame)
+            if point is None:
+                g=gray720(frame)
+                page=service_screen(g)
+                if page in ('score','failed_score','failed','receipt','claim'):
+                    raise _SettlementVisible
+                if page in ('daily','peak','counter') or (backoff.count and (
+                        selection_page(g) or detector is coffee_end_confirm and coffee_pause_exit(self.v,frame))):
+                    raise core.AbortRequested('快速结算 · 已取消或离开原页面，未继续操作')
+            return point
         deadline=time.monotonic()+5
         last=None
-        while time.monotonic()<deadline:
+        while True:
+            if time.monotonic()>=deadline:
+                self.rescan_after_pause(backoff,f'快速结算 · 等待「{label}」，不重发上一步')
+                deadline=time.monotonic()+2.5
+                last=None
             self.pause(.12)
             try:point=target()
             except (CaptureUnavailable,StaleFrame):point=None
@@ -1269,7 +1629,6 @@ class Affairs:
                 click720(self.bridge,*point,entry_check=lambda:same_entry(target(),point))
                 return
             last=point
-        raise core.AbortRequested(f'快速结算 · 未确认「{label}」，已停止')
 
     def brew(self,orders):
         if orders is None:return self.bot._run_session()
@@ -1279,6 +1638,19 @@ class Affairs:
         finally:
             self.bot.analyzer.order_observer=None
 
+    def recapture_settlement(self):
+        """Read the already visible result once more; never click or pay here."""
+        self.require_daily_ready()
+        try:
+            state,frame=self.wait({'score','failed_score','claim','receipt','failed'},4,
+                                  '制作中断后未确认营业评分或待领取页，未领取')
+        except CafePageTimeout as timeout:
+            raise CafeDailyBlocked('制作中断后未确认营业评分或待领取页，未领取或跳过') from timeout
+        self.require_daily_ready()
+        if self.v is not None:
+            self.check_account(color720(frame))
+        return state,frame
+
     def finish_session(self):
         orders=CoffeeOrders(self) if self.quick_verified else None
         results={'score','failed_score','claim','receipt','failed'}
@@ -1286,20 +1658,28 @@ class Affairs:
             try:
                 self.brew(orders)
             except _QuickFinishReady as ready:
-                self.end_service(ready.args[0])
+                try:self.end_service(ready.args[0])
+                except _SettlementVisible:
+                    self.report('快速结算 · 已进入结算页，停止点击并核对结果')
             except _SelectionInterrupted as exc:
                 if self.plan is None:raise
                 self.report(f'制作复核 · {exc}，暂停点击，等待选中、换单或结算')
                 self.bot.analyzer.clear_recorded_order_row()
-                state,frame=self.wait(results|{'playing'},4,f'{exc}，4 秒内未确认进展，请检查游戏窗口',
+                state,frame=self.wait_progress(results|{'playing'},4,f'{exc}，未确认进展，等候选中、换单或结算',
                                       True,stalled=exc.order)
                 if state!='playing':break
                 self.report('制作复核 · 已确认订单进度，继续当前局')
                 continue
             except _SettlementVisible:
                 self.report('制作复核 · 选材料时已到结算，停止补点并核对结果')
+            except core.StepTimeout as exc:
+                if self.plan is None or not self.plan.daily_activity:raise
+                self.report(f'制作复核 · {exc}，停止点击，短时复核已出现的结算页')
+                self.bot.analyzer.clear_recorded_order_row()
+                state,frame=self.recapture_settlement()
+                break
             try:
-                state,frame=self.wait(results,12,'未能确认营业结算，已停止')
+                state,frame=self.wait_progress(results,12,'未能确认营业结算，仅核对当前局')
             except core.BotError:
                 self.settlement_diagnostics()
                 raise
@@ -1312,16 +1692,16 @@ class Affairs:
             if self.manual:round_checkpoint(getattr(self,'ledger',None),self.done)
             self.report(f'制作复核 · 第 {self.done} 局营业失败，未领取奖励')
             if self.plan.daily_activity:
-                raise core.BotError('峰值营业失败，已保留结算页，未领取奖励')
+                raise CafeDailyBlocked('峰值营业失败，已保留结算页，未领取奖励')
         return state,frame
 
     def settlement_diagnostics(self):
         """Leave enough evidence to identify an unrecognised results layout."""
         try:
             try:
-                frame=self.bridge.grab()
+                frame=self.hud_frame()
             except Exception as exc:
-                # Stopping the task can make bridge.grab() raise immediately.
+                # Stopping the task can make the next capture fail immediately.
                 # Keep the last frame that wait() actually saw for diagnosis.
                 frame=getattr(self,'last_frame',None)
                 if frame is None:raise
@@ -1342,7 +1722,8 @@ class Affairs:
         entry=self.enter()
         if entry in ('claim','receipt'):
             return '未确认「跳过并退出」，保留当前奖励，未开局'
-        first=self.done+1 if getattr(self,'ledger',None) is not None else 1
+        first=self.done+1
+        state=None
         for number in range(first,self.plan.rounds+1):
             self.bridge.deadline = time.monotonic()+720
             self.report(f'第 {number}/{self.plan.rounds} 局 · 不领取奖励')
@@ -1364,7 +1745,13 @@ class Affairs:
                 self.open_service(state,frame)
         result=f'已结束 {self.done} 局，其中营业失败 {self.failures} 局' if self.failures else f'已完成 {self.done} 局'
         if self.spent:return result+f' · 续跑未领取奖励，累计消耗 {self.spent} 点空闲行程'
-        return result+' · 未领取奖励，消耗 0 点空闲行程'
+        message=result+' · 未领取奖励，消耗 0 点空闲行程'
+        ledger=getattr(self,'ledger',None)
+        if ledger is not None and state=='claim' and not self.failures:
+            # The pending exit belongs to this completed session, not a saved
+            # round count or an unpaid screen encountered on restart.
+            ledger.unpaid_coffee=(self.done,message)
+        return message
 
     def run(self):
         if self.plan is None:
@@ -1376,23 +1763,30 @@ class Affairs:
         if self.manual and ledger is not None:
             self.done=ledger.rounds
             self.spent=ledger.spent('leisure')
-            if self.plan.rounds is not None and self.done>=self.plan.rounds:
-                return f'已完成 {self.done} 局 · 队列已记录，未重复开局'
-        if self.plan.rounds is None and self.plan.budget-self.spent<self.start_cost:
+        if self.manual and self.plan.rounds is not None and self.done>=self.plan.rounds:
+            source='队列已记录' if ledger is not None else '本次已记录'
+            return f'已完成 {self.done} 局 · {source}，未重复开局'
+        def within_budget():
+            return self.plan.budget==BY_BALANCE or self.plan.budget-self.spent>=self.start_cost
+        if self.plan.rounds is None and not within_budget():
             return '咖啡工坊 · 保留体力后不足预计消耗，未开局'
         if self.plan.budget==0:
             return self.run_unpaid()
-        consecutive_failures=0
+        daily=bool(self.plan.daily_activity)
+        if daily:
+            self.require_daily_ready()
         while ((self.plan.rounds is None or self.done<self.plan.rounds)
-               and self.plan.budget-self.spent>=self.start_cost):
+               and within_budget()):
             self.bridge.deadline = time.monotonic()+720
             stage = self.enter()
             if stage=='insufficient' and self.plan.rounds is None:
                 if not self.done:return '咖啡工坊 · 保留体力后不足预计消耗，未开局'
                 break
-            if self.plan.daily_activity:
+            if daily:
                 if stage=='insufficient':return '未消耗空闲行程'
-                if stage!='peak':raise core.BotError('未确认本次峰值营业开局，未领取')
+                if stage=='failed':raise CafeDailyBlocked('峰值营业失败，已保留结算页，未领取奖励')
+                if stage=='playing':raise CafeDailyBlocked('未确认本次峰值营业开局，未接手已有订单')
+                if stage!='peak':raise CafeDailyBlocked('未确认本次峰值营业开局，未领取或跳过已有结算')
             if stage=='receipt':
                 return '已在领取后的页面，未重复操作'
             if stage!='claim':
@@ -1402,8 +1796,8 @@ class Affairs:
                 state,_=self.finish_session()
                 if state=='failed':
                     if self.plan.rounds is None:
-                        consecutive_failures+=1
-                        if consecutive_failures>=2:
+                        self.consecutive_failures+=1
+                        if self.consecutive_failures>=2:
                             self.report('连续两局营业失败，保留结算页，未消耗空闲行程')
                             break
                         self.report('本局未扣费，重新核对菜单余额后再试一次')
@@ -1411,11 +1805,11 @@ class Affairs:
                     continue
                 if state!='claim':return '已在领取后的页面，未重复操作'
             after = self.collect()
-            consecutive_failures=0
+            self.consecutive_failures=0
             if (self.done==self.plan.rounds or after-self.plan.reserve<self.start_cost
-                    or self.plan.budget-self.spent<self.start_cost):
+                    or not within_budget()):
                 break
-            self.wait({'daily','peak'},10,'已领取，未能返回营业菜单')
+            self.wait_progress({'daily','peak'},10,'已领取，未能返回营业菜单')
             self.bot.analyzer.clear_recorded_order_row()
         result=f'已核对 {self.done-self.failures} 局'
         if self.failures:result+=f' · 营业失败 {self.failures} 局'

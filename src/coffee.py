@@ -3,12 +3,15 @@ import logging,threading,time
 import numpy as np
 import resilience
 from project_paths import ROOT
+from entry import PERMISSION
 from screen import Capture,CaptureUnavailable,StaleFrame,w,locate,read_only,is_game,cv2,win32api,win32process,win32con,redact_preview_uid
 from actions import InputAttempt,down,perform,background_input,send,VIRTUAL
 from vine_entry import marker,world
+from vine_vision import align_rules_panel
+from ui_guard import note_gesture
 from viewport import Viewport, task_frame, physical_shape, client_point
 from vision import Seen,Vision
-from affairs import Affairs,CafeBot,CoffeeInputBusy,gray720,selection_page,visible,service_screen
+from affairs import Affairs,CafeBot,CoffeeInputBusy,gray720,selection_page,coffee_result_frame
 from vine import (Vine,VinePlan,ResumablePageChange,delayed_click_check,
                   RECHECK_DELAY,RECHECK_NOTE,RESUME_NOTE)
 from spcoffee import coffee_bot as core
@@ -52,7 +55,8 @@ class Bridge:
         self.next_preview=0
         self.deadline=None
         self.held=None
-        self.owner=win32process.GetWindowThreadProcessId(h)
+        # PID/handle reuse cannot transfer an interrupted order or its budget.
+        self.owner=(win32process.GetWindowThreadProcessId(h),is_game(h,return_identity=True))
         self.dims=None
         self.last_frame=None
         self.last_background=None
@@ -64,6 +68,7 @@ class Bridge:
         self.coffee_click=False
         self.coffee_panel=False
         self.card_retry=None  # Optional predicate for a late card toggle.
+        self.vine_press_check=None  # A final visual check after moving onto a card.
 
     def valid(self):
         return (not stop_requested(self.stop)
@@ -75,7 +80,8 @@ class Bridge:
         if self.deadline and time.monotonic()>=self.deadline:
             raise core.AbortRequested('本次事务超时，已停止')
         if w.IsIconic(self.h):raise core.AbortRequested('游戏已最小化，已暂停事务',final=False)
-        if not is_game(self.h) or self.owner!=win32process.GetWindowThreadProcessId(self.h):
+        identity=is_game(self.h,return_identity=True)
+        if not identity or self.owner!=(win32process.GetWindowThreadProcessId(self.h),identity):
             raise core.AbortRequested('游戏窗口已关闭或更换，已停止事务')
         return w.GetForegroundWindow()!=self.h
 
@@ -101,6 +107,8 @@ class Bridge:
         self.dims=layout
         native=img
         img=layout.frame(img)
+        if self.vine_report is not None and layout.tall_hud:
+            img=align_rules_panel(native,img)
         # A focus switch still needs the authorizing frame in message-only mode.
         if self.coffee_click or self.cursor_sync or self.vine_report is not None:
             self.last_frame=img
@@ -114,7 +122,7 @@ class Bridge:
         # general HUD mapping otherwise samples the 雪顶 label as its marker.
         # Keep the unmodified HUD frame for delayed_click_check and previews.
         self.coffee_panel=False
-        if self.coffee_click and layout.vertical and len(layout.logical)==6:
+        if self.coffee_click and layout.tall_hud:
             g=gray720(img)
             h,w=img.shape[:2]
             if selection_page(g):
@@ -122,17 +130,8 @@ class Bridge:
                 left,bottom=round(w*CARD_LEFT/2560),round(h*CARD_BOTTOM/1440)
                 img=img.copy()
                 img[:bottom,left:]=native[:bottom,left:]
-            elif visible(g,'score_continue',.82) and (visible(g,'complete') or visible(g,'failed',.88)):
-                # Score and order count are centre-anchored. Both cross the
-                # bands compressed by Viewport; title and footer do not.
-                offset=layout.physical[2]-layout.logical[2]
-                candidate=img.copy()
-                for x,y,r,b in ((594,306,686,349),(420,414,546,456)):
-                    x,r=round(x*w/1280),round(r*w/1280)
-                    y,b=round(y*h/720),round(b*h/720)
-                    candidate[y:b,x:r]=native[y+offset:b+offset,x:r]
-                if service_screen(gray720(candidate)) in ('score','failed_score'):
-                    img=candidate
+            else:
+                img=coffee_result_frame(layout,native,img,g)
         return img
 
     def grab(self):
@@ -147,7 +146,7 @@ class Bridge:
             out.append(cv2.resize(box,(r.w,r.h),interpolation=cv2.INTER_AREA))
         return tuple(out)
 
-    def click(self,point,*,retry_check=None,entry_check=None):
+    def click(self,point,*,retry_check=None,entry_check=None,settlement=False):
         x,y=point
         pixel=(round(x*2560/self.config.baseline[0]),round(y*1440/self.config.baseline[1]))
         if self.coffee_panel and pixel[0]>=CARD_LEFT and pixel[1]<CARD_BOTTOM:
@@ -155,7 +154,7 @@ class Bridge:
             height=self.dims.logical[-1]
             logical_y=np.interp(pixel[1]*height/1440,self.dims.physical,self.dims.logical)
             pixel=(pixel[0],round(logical_y*1440/height))
-        result=self._input('click',pixel,retry_check=retry_check,entry_check=entry_check)
+        result=self._input('click',pixel,retry_check=retry_check,entry_check=entry_check,settlement=settlement)
         self.stop.wait(.100 if self.coffee_click else .05)
         return result
 
@@ -210,12 +209,13 @@ class Bridge:
             previous=(bg,old)
         raise CoffeeInputBusy('点击位置仍被遮挡或输入忙，未点击')
 
-    def _input(self,move,pixel=(),*,retry_check=None,entry_check=None):
+    def _input(self,move,pixel=(),*,retry_check=None,entry_check=None,settlement=False):
         bg=self.check()
         # The predicate authorizes this one gesture and never a subsequent one.
         coffee_retry=self.coffee_click and move=='click' and retry_check is not None
         vine=self.vine_report is not None
         entry=(self.coffee_click or vine) and move=='click' and entry_check is not None
+        vine_press=self.vine_press_check if vine and entry else None
         recoveries=0
         interrupted_moves=0
         recovery_end=None
@@ -225,8 +225,12 @@ class Bridge:
         # capture updates last_frame, including while waiting for mouse idle.
         before=self.last_frame
         coffee=self.coffee_click and not vine
+        coffee_payment=coffee and move=='click' and self.payment_check is not None
+        if (coffee_payment or settlement) and not entry:
+            raise core.AbortRequested('咖啡账单缺少本次核验，未点击领取')
         issue=''
         skip_retry=False
+        checked_at_pointer=False
         recovering=False
         def note(text):
             if self.vine_report:self.vine_report(text)
@@ -242,9 +246,19 @@ class Bridge:
                 skip_retry=not missing_frame
                 return False
             return not skip_retry
+        def verify_vine_press():
+            nonlocal skip_retry,checked_at_pointer
+            checked_at_pointer=True
+            started=time.monotonic()
+            try:verified=vine_press()
+            except (StaleFrame,CaptureUnavailable):verified=False
+            # A delayed capture or changed hand invalidates this gesture.
+            # Never retry the press from a later cursor or focus state.
+            skip_retry=not verified or time.monotonic()-started>.35
+            return not skip_retry
         def refreshed(switched=False):
             nonlocal issue,skip_retry,recovering
-            if entry and not switched and bg and (self.cursor_sync or vine):
+            if coffee_payment or entry and not switched and bg and (self.cursor_sync or vine):
                 return verify_entry()
             if coffee_retry:
                 # User activity may have delayed us while the first click took effect.
@@ -318,6 +332,7 @@ class Bridge:
         notified=False
         while True:
             attempt=InputAttempt()
+            if vine_press is not None:attempt.before_press=verify_vine_press
             if vine or entry or (coffee and not coffee_retry):opts['attempt']=attempt
             if switching:
                 if not notified:
@@ -331,14 +346,16 @@ class Bridge:
                     if attempt.switched:continue
                     break
             missing_frame=False
-            # Uncovered foreground clicks go straight to SendInput. Validate
-            # before moving the cursor, just like the background callback.
-            if vine and entry and not bg and not verify_entry():
+            # Foreground SendInput and message-only coffee clicks have no
+            # cursor callback. A score page can close before either press.
+            direct_result=settlement and (not bg or not opts['cursor_sync'])
+            if (coffee_payment or direct_result or vine and entry and not bg) and not verify_entry():
                 sent=False
             else:
                 if pixel:self.bg_clicked |= bg
                 method=background_input if bg else perform
                 sent=method(self.h,move,seen,opts,self.valid,self.dims)
+            if vine or coffee:note_gesture(bg,sent,attempt)
             if vine and pixel:
                 vine_log.info('红藤点击 mode=%s capture=%s point=%s pressed=%s sent=%s '
                               'switched=%s busy=%s check=%s elapsed_ms=%d',
@@ -347,7 +364,7 @@ class Bridge:
                               'no_frame' if missing_frame else 'refused' if skip_retry else 'ok' if sent else 'interrupted',
                               round((time.monotonic()-since)*1000))
             if sent:return
-            if skip_retry:return False
+            if skip_retry or checked_at_pointer:return False
             if issue:break
             current=self.check()
             if entry:
@@ -438,7 +455,7 @@ class Bridge:
     def key_up(self,key):
         mode,self.held=self.held,None
         if mode is True:
-            if w.IsWindow(self.h) and self.owner==win32process.GetWindowThreadProcessId(self.h):
+            if w.IsWindow(self.h) and self.owner[0]==win32process.GetWindowThreadProcessId(self.h):
                 w.PostMessage(self.h,win32con.WM_KEYUP,32,0xC0390001)
         elif mode is False:
             send('Space',True)
@@ -454,8 +471,9 @@ class Bridge:
     def close(self):
         try:
             self.key_up('space')
-            if (self.bg_clicked and is_game(self.h) and w.GetForegroundWindow()!=self.h
-                    and self.owner==win32process.GetWindowThreadProcessId(self.h)):
+            if (self.bg_clicked and w.GetForegroundWindow()!=self.h and self.owner[1]
+                    and is_game(self.h,return_identity=True)==self.owner[1]
+                    and self.owner[0]==win32process.GetWindowThreadProcessId(self.h)):
                 w.PostMessage(self.h,win32con.WM_ACTIVATE,win32con.WA_INACTIVE,0)
         except w.error:
             logging.debug('Game window closed during cleanup')
@@ -505,11 +523,14 @@ class Coffee(QObject):
             if vine_task:capture=Capture(sticky_fallback=True)
             ledger=self.ledger
             vine_state={}
+            cafe_state={}
+            owner=None
             def attempt():
+                nonlocal owner
                 h=locate()
                 if not h:raise core.BotError('请先还原游戏窗口')
                 if read_only(h) and not (isinstance(plan,VinePlan) and plan.advice):
-                    raise core.BotError('游戏权限较高，请用管理员快捷方式重开助手')
+                    raise core.AbortRequested(PERMISSION)
                 if not background:
                     self.event.emit("请在 5 秒内切回游戏")
                     for _ in range(100):
@@ -520,29 +541,52 @@ class Coffee(QObject):
                 sync=plan.cursor_sync if isinstance(plan,VinePlan) else cursor_sync
                 bridge=Bridge(h,cfg,self.stop,background,self.preview.emit,cursor_sync=sync,
                               mouse_guard=mouse_guard,capture=capture)
-                v=None
+                v=task=None
                 try:
+                    if owner is not None and owner!=(h,bridge.owner):
+                        raise core.AbortRequested('游戏窗口发生变化，未将当前事务转交给其他窗口')
+                    owner=(h,bridge.owner)
+                    if ledger is not None and ledger.pending is not None:
+                        raise core.AbortRequested('有待核对的空闲行程账单，未重复操作')
                     if vine_task:
                         bridge.vine_reader=Vision()
                         v=Vine(bridge,self.event.emit,plan,bridge.vine_reader)
                         v.ledger=ledger
                         if vine_state:
                             for key,value in vine_state.items():setattr(v,key,value)
-                            v.resume_keep=bool(vine_state.get('round'))
+                            deal=vine_state.get('deal_stage')
+                            v.resume_keep=bool(v.started>v.done and
+                                               (deal=='playing' or not deal and vine_state.get('round')))
                         return v.run()
                     # Only the coffee paths use the slower click cadence.
                     bridge.coffee_click=True
                     bot=CafeBot(cfg,retry_cursor=plan.retry_cursor if plan and not plan.daily_activity else None)
                     bot.screen=bot.input=bridge
-                    task=Affairs(bridge,bot,self.event.emit,plan,Vision())
+                    task=Affairs(bridge,bot,self.event.emit,plan,Vision(),capture_hud=bridge.raw)
                     task.ledger=ledger
+                    for name,value in cafe_state.items():setattr(task,name,value)
                     return task.run()
                 finally:
+                    if task is not None:
+                        # Without a queue ledger these counters still belong to
+                        # the current request, even if the capture is reopened.
+                        for name in ('done','spent','coins','failures','consecutive_failures'):
+                            value=getattr(task,name,None)
+                            if type(value)==int:cafe_state[name]=value
+                        # An observed account must still match on the next
+                        # visible HUD, even when capture reopens in a menu.
+                        uid=getattr(task,'_uid',None)
+                        if type(uid) is str and uid:cafe_state['_uid']=uid
                     if v is not None:
                         try:
                             vine_state.clear()
                             for key in ('current_level','difficulty','owned','upgrades','played',
-                                        'rhythm_runs','round','seen','marks','levels','last_play'):
+                                        'rhythm_runs','round','seen','used_cards','pending_draw',
+                                        'marks','levels','pending_levels','last_play',
+                                        'skipped_seals','unscored','pending_growth','read_levels',
+                                        '_paired_ranks','_moon_openers',
+                                        'started','done','spent','shop_entered','deal_stage','completed_result'):
+                                if not hasattr(v,key):continue
                                 value=getattr(v,key,None)
                                 if isinstance(value,(set,dict)) or hasattr(value,'copy'):
                                     value=value.copy()
@@ -551,6 +595,7 @@ class Coffee(QObject):
                     try:bridge.close()
                     except Exception: logging.exception('Coffee bridge close')
             budget=resilience.RetryBudget()
+            pauses=resilience.PauseBackoff()
             while not self.stop.is_set():
                 try:
                     message=attempt()
@@ -561,6 +606,23 @@ class Coffee(QObject):
                     else:
                         message='事务停止 · '+str(exc)
                     if not resilience.should_retry(exc,self.stop):break
+                    if ledger is not None and ledger.pending is not None:
+                        message='空闲行程扣费结果待核对，未重复操作'
+                        break
+                    if resilience.recoverable(exc,self.stop) and not isinstance(exc,core.ConfigError):
+                        delay=pauses.next(resilience.failure_site(exc) or type(exc),
+                                          task='vine' if vine_task else 'coffee')
+                        reason=resilience.failure_reason(exc)
+                        notice=pauses.describe('红藤秘弈' if vine_task else '咖啡工坊',delay,reason)
+                        self.event.emit(notice)
+                        logging.warning('%s',notice)
+                        if not resilience.wait_for_retry(self.stop,delay) or self.stop.is_set():
+                            pauses.interrupt()
+                            message='事务已停止'
+                            break
+                        pauses.recheck()
+                        self.event.emit('自动继续事务 · 正在重新识别当前画面')
+                        continue
                     if not budget.fail(exc):
                         message=resilience.retry_exhausted_message('事务',budget.max_attempts,exc)
                         logging.error('%s；同一位置连续 %d 次',message,budget.same_site)

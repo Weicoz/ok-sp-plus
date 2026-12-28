@@ -84,3 +84,19 @@ def summarize(rows):
             'errors':len(errors),
             'unknown_inputs':sum(1 for r in inputs if r.get('result')=='unknown'),
             'last_state':states[-1] if states else None}
+
+
+def summarize_ui(rows):
+    """Counts by observed mode. Delivery and subsequent feedback are distinct."""
+    groups={}
+    for row in rows:
+        mode={True:'background',False:'foreground',None:'unknown'}[row['background']]
+        group=groups.setdefault(mode,{'decisions':0,'delivered':0,'feedback':{}})
+        phase=row['phase']
+        if phase=='decision':group['decisions']+=1
+        elif phase=='dispatch' and row['reason']=='sent':group['delivered']+=1
+        elif phase=='feedback':
+            reason=row['reason']
+            counts=group['feedback']
+            counts[reason]=counts.get(reason,0)+1
+    return groups

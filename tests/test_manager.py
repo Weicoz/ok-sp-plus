@@ -332,11 +332,11 @@ class ManagerTests(unittest.TestCase):
         flow.stop=Mock()
         flow.stop.wait.return_value=False
         identity=(20,7)
-        with (patch('daily.w') as windows,patch('daily.owner',return_value=identity),
+        with (patch('game_exit.w') as windows,patch('game_exit.owner',return_value=identity),
               patch('daily.game_exit.snapshot',return_value=(Mock(),1,[])) as snapshot,
               patch('daily.game_exit.cleanup',return_value='') as cleanup,
-              patch('daily.down',return_value=False) as down,patch('daily.is_game',return_value=True),
-              patch('daily.read_only',return_value=False)):
+              patch('daily.down',return_value=False) as down,patch('game_exit.is_game',return_value=True),
+              patch('game_exit.read_only',return_value=False)):
             flow.finish(20,identity,'结束')
             flow.plan=app.DailyPlan(exit_after=True)
             flow.finish(20,(20,8),'结束')

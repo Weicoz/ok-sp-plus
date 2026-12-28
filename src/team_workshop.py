@@ -111,6 +111,8 @@ class Workshop:
     def build(self,body,journal=None):
         from PySide6.QtWidgets import QFileDialog
         from qfluentwidgets import ComboBox,SpinBox
+        from shiboken6 import isValid as _qt_is_valid
+        import i18n
         from panel_kit import Button,caption,label,layout,surface,toggle
         from silver_match import ROLES
 
@@ -125,7 +127,9 @@ class Workshop:
             return line
         self.enable=toggle(bool(self.active),'启用本地打轴')
         self.team=ComboBox()
-        for key,(name,_) in TEAMS.items():self.team.addItem(name,userData=key)
+        team_entries=[(name,key) for key,(name,_) in TEAMS.items()]
+        for title,key in team_entries:self.team.addItem(i18n.t(title),userData=key)
+        i18n.bind_combo(self.team,team_entries)
         row(self.enable,label('本地打轴 · 试验',14,True),self.team)
         box.addWidget(caption('关闭游戏内简化战斗，选择「自动循环（测试）」。'
                               '使用默认 1–4、E、Q 键。灰姑娘队可调整站位，侦探队请按下方顺序编队。'))
@@ -136,45 +140,63 @@ class Workshop:
             self.sound_toggle,label('声音辅助',13))
         box.addWidget(caption('声音辅助需开启「游戏声音 → 观察声音」且样本通过验证，仅辅助判断红黄光。'))
         self.mode=ComboBox()
-        for text in ('固定轴','动态轮换','本地 JSON 轴'):self.mode.addItem(text)
-        self.axis_label=label('',12)
+        mode_entries=[('固定轴','fixed'),('动态轮换','adaptive'),('本地 JSON 轴','axis')]
+        for title,key in mode_entries:self.mode.addItem(i18n.t(title),userData=key)
+        i18n.bind_combo(self.mode,mode_entries)
+        self.axis_label=label('',12,tr=False)
+        self._axis_raw='未载入'
         row(self.mode,Button('secondary','载入步骤',None,lambda:change('axis'),32),self.axis_label)
         self.roles=[]
+        role_entries=[('E 和 Q','EQ'),('仅 E','E'),('仅 Q','Q'),('仅普攻','')]
         for i in range(4):
-            name=label('',13)
+            name=label('',13,tr=False)
             name.setMinimumWidth(104)
             choice=ComboBox()
-            for key,title in [('EQ','E 和 Q'),('E','仅 E'),('Q','仅 Q'),('','仅普攻')]:
-                choice.addItem(title,userData=key)
+            for title,key in role_entries:choice.addItem(i18n.t(title),userData=key)
+            i18n.bind_combo(choice,role_entries)
             self.roles.append((name,choice))
         for i in (0,2):row(*self.roles[i],*self.roles[i+1])
         self.buffs=[]
         for _ in self.roles:
             duration=SpinBox()
             duration.setRange(0,60)
-            duration.setFixedWidth(128)
+            duration.setMinimumWidth(128)
             duration.setSuffix(' s')
             self.buffs.append(duration)
         row(label('Q 增益估时 · 按上方顺序',12),*self.buffs)
         box.addWidget(caption('0 表示不估时。动态轮换优先增益和可用技能，不沿用固定轴的蓄力与连击。'))
         self.grace=SpinBox()
-        self.grace.setFixedWidth(145)
+        self.grace.setMinimumWidth(145)
         self.grace.setRange(0,1200)
         self.grace.setSingleStep(100)
         self.grace.setSuffix(' ms')
         self.fast=toggle(False,'辅助提前换人')
         row(label('防御后补放时限',13),self.grace,self.fast,label('辅助技能处理完后提前换人',13))
-        self.summary=caption('')
+        self.summary=caption('',tr=False)
+        self._summary_raw=''
         box.addWidget(self.summary)
-        self.status=caption('')
+        self.status=caption('',tr=False)
+        self._status_raw=''
+        def set_axis(text):
+            self._axis_raw=text
+            self.axis_label.setText(i18n.translate_event(text))
+        def set_status(text):
+            self._status_raw=text
+            self.status.setText(i18n.translate_event(text))
+        def retranslate():
+            if not _qt_is_valid(panel):return
+            self.summary.setText(i18n.translate_event(self._summary_raw))
+            self.axis_label.setText(i18n.translate_event(self._axis_raw))
+            self.status.setText(i18n.translate_event(self._status_raw))
         def show(plan):
-            self.summary.setText('固定轴 · '+{
+            self._summary_raw='固定轴 · '+{
                 'cinderella':'厄什栗起手，库拉蒂与队友铺垫，厄什栗爆发后由馨西亚接回。',
                 'detective':'仅雾宁与汀思黎两人轮换，依照子弹和势能安排蓄力。下排两人仅用于编队核对。',
                 'longwind':'四人轮换，雾宁首次短驻场保留蓄力，第二次驻场按势能释放。'
-            }[plan['team']])
+            }[plan['team']]
+            self.summary.setText(i18n.translate_event(self._summary_raw))
             self.axis=plan.get('axis')
-            self.axis_label.setText(f"{len(self.axis['steps'])} 步" if self.axis else '未载入')
+            set_axis(f"{len(self.axis['steps'])} 步" if self.axis else '未载入')
             self.mode.setCurrentIndex(2 if self.axis else int(plan.get('adaptive',False)))
             self.grace.setValue(plan['grace_ms'])
             self.fast.setChecked(plan['fast_support'])
@@ -186,7 +208,7 @@ class Workshop:
             key=self.team.currentData()
             self.enable.setChecked(key==self.active)
             show(self.plans[key])
-            self.status.setText(self.error or ('已启用 · '+TEAMS[self.active][0] if self.active else '默认关闭。保存后下次启动助手任务生效。'))
+            set_status(self.error or ('已启用 · '+TEAMS[self.active][0] if self.active else '默认关闭。保存后下次启动助手任务生效。'))
         def draft():
             key=self.team.currentData()
             extra={}
@@ -201,34 +223,34 @@ class Workshop:
                 if action=='save':
                     self.save(draft(),self.enable.isChecked(),auto_match=self.match_toggle.isChecked(),
                               instances=self.instance_toggle.isChecked(),sound=self.sound_toggle.isChecked())
-                    self.status.setText(('已启用 · '+TEAMS[self.active][0] if self.active else '已关闭自动打轴')+'，下次启动助手任务生效')
+                    set_status(('已启用 · '+TEAMS[self.active][0] if self.active else '已关闭自动打轴')+'，下次启动助手任务生效')
                 elif action=='axis':
-                    file,_=QFileDialog.getOpenFileName(panel,'载入本地步骤','','JSON (*.json)')
+                    file,_=QFileDialog.getOpenFileName(panel,i18n.t('载入本地步骤'),'','JSON (*.json)')
                     if not file:return
                     from local_axis import parse_axis
                     data=read_json(file)
                     parse_axis(data,TEAMS[self.team.currentData()][1])
                     self.axis=data
-                    self.axis_label.setText(f"{len(data['steps'])} 步")
+                    set_axis(f"{len(data['steps'])} 步")
                     self.mode.setCurrentIndex(2)
                     self.enable.setChecked(False)
-                    self.status.setText('仅预览，核对步骤后开启并保存。')
+                    set_status('仅预览，核对步骤后开启并保存。')
                 elif action=='import':
-                    file,_=QFileDialog.getOpenFileName(panel,'导入队伍方案','','JSON (*.json)')
+                    file,_=QFileDialog.getOpenFileName(panel,i18n.t('导入队伍方案'),'','JSON (*.json)')
                     if not file:return
                     plan=validate(read_json(file))
                     self.team.setCurrentIndex(list(TEAMS).index(plan['team']))
                     show(plan)
                     self.enable.setChecked(False)
-                    self.status.setText('仅预览，现有配置未改变。核对后开启并保存。')
+                    set_status('仅预览，现有配置未改变。核对后开启并保存。')
                 else:
-                    file,_=QFileDialog.getSaveFileName(panel,'导出队伍方案',self.team.currentData()+'.json','JSON (*.json)')
+                    file,_=QFileDialog.getSaveFileName(panel,i18n.t('导出队伍方案'),self.team.currentData()+'.json','JSON (*.json)')
                     if file:
                         if self.path and Path(file).resolve()==self.path.resolve():raise ValueError('请选择其他文件名')
                         write_json(file,draft())
-                        self.status.setText('已导出队伍方案，不含账号及启用状态')
+                        set_status('已导出队伍方案，不含账号及启用状态')
             except (ValueError,OSError,RecursionError) as exc:
-                self.status.setText('操作失败 · '+str(exc))
+                set_status('操作失败 · '+str(exc))
         self.save_button=Button('go','保存方案',None,lambda:change('save'),32)
         buttons=row(self.save_button,Button('secondary','导入',None,lambda:change('import'),32),
             Button('secondary','导出',None,lambda:change('export'),32))
@@ -237,6 +259,8 @@ class Workshop:
             buttons.insertWidget(3,Button('secondary','战斗复盘',None,
                 lambda:show_review(panel,journal),32))
         box.addWidget(self.status)
+        self._i18n_cb=retranslate
+        i18n.on_change(self._i18n_cb)
         self.team.setCurrentIndex(list(TEAMS).index(self.active or 'cinderella'))
         self.team.currentIndexChanged.connect(selection)
         selection()

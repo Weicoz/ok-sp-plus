@@ -61,6 +61,44 @@ class ExitTests(unittest.TestCase):
             self.assertEqual(ge.snapshot(0,None)[2],[])
             self.assertEqual(ge.snapshot(0,binary)[2],[helper])
 
+    def test_manager_rechecks_creation_time_and_f8_before_posting(self):
+        original=(51,88,1000.)
+        replacement=(51,88,2000.)
+        for stop,identities,reason in ((True,[],'取消'),(False,[replacement],'窗口变化'),
+                                      (False,[original,replacement],'窗口变化')):
+            job=ge.ManagedExit(original,None)
+            job.stop=Mock()
+            job.stop.wait.return_value=False
+            with (self.subTest(stop=stop,identities=identities),patch('actions.down',return_value=stop),
+                  patch.object(ge,'game_identity',side_effect=identities),
+                  patch.object(ge,'owner',return_value=original[:2]),patch.object(ge,'is_game',return_value=True),
+                  patch.object(ge,'read_only',return_value=False),patch.object(ge,'w') as windows,
+                  patch.object(ge,'snapshot',return_value=(Mock(),1,[])) as snapshot,
+                  patch.object(ge,'cleanup') as cleanup):
+                job.run()
+                self.assertIn(reason,job.result)
+                windows.PostMessage.assert_not_called()
+                cleanup.assert_not_called()
+                self.assertEqual(snapshot.call_count,int(len(identities)>1))
+
+    def test_manager_waits_for_window_to_disappear_before_cleaning_helpers(self):
+        original=(51,88,1000.)
+        for remains in (True,False):
+            job=ge.ManagedExit(original,None)
+            job.stop=Mock()
+            job.stop.wait.return_value=False
+            with (self.subTest(remains=remains),patch('actions.down',return_value=False),
+                  patch.object(ge,'game_identity',return_value=original),
+                  patch.object(ge,'owner',return_value=original[:2]),patch.object(ge,'is_game',return_value=True),
+                  patch.object(ge,'read_only',return_value=False),patch.object(ge,'w') as windows,
+                  patch.object(ge,'snapshot',return_value=(Mock(),1,[])),
+                  patch.object(ge,'cleanup',return_value='') as cleanup):
+                windows.IsWindow.return_value=remains
+                job.run()
+                windows.PostMessage.assert_called_once_with(51,0x0010,0,0)
+                self.assertEqual(bool(job.result),remains)
+                self.assertEqual(cleanup.call_count,0 if remains else 1)
+
     def test_cancel_reopened_game_and_pid_reuse(self):
         game,helper=Mock(),Mock()
         targets=(game,1,[helper])

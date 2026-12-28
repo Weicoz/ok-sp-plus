@@ -31,6 +31,21 @@ class ClientWindows(unittest.TestCase):
         self.proc.create_time.return_value=100
         self.proc.is_running.return_value=True
         self.proc.status.return_value='running'
+        self.session=self.enterContext(patch.object(screen.win32ts,'ProcessIdToSessionId',return_value=3))
+
+    def test_bound_window_in_parent_session_is_rejected_without_adopting_other_client(self):
+        self.handles.append(2)
+        self.session.side_effect=lambda pid:8 if pid==12 else 3
+        self.assertEqual(screen.locate(),1)
+        self.assertIsNone(screen.game_identity(2))
+        screen.bind_game((2,12,100))
+        self.assertFalse(screen.locate())
+        self.assertIn('当前 Windows 会话',screen.game_window_issue({11,12}))
+        self.assertEqual(screen.game_windows(),[(1,(1,11,100))])
+        self.session.side_effect=PermissionError('private')
+        self.assertFalse(screen.locate())
+        self.assertIn('权限',screen.game_window_issue({11,12}))
+        self.assertNotIn('private',screen.game_window_issue({11,12}))
 
     def test_child_session_excludes_parent_and_exited_processes(self):
         from types import SimpleNamespace
@@ -85,6 +100,7 @@ class ClientWindows(unittest.TestCase):
         self.assertIn('多个',screen.game_window_issue({11,12}))
         screen.bind_game((2,12,100))
         self.assertEqual(screen.locate(),2)
+        self.assertEqual(screen.game_window_issue({11,12}),'')
         self.proc.create_time.return_value=101
         self.assertEqual(screen.locate(),0)
         self.assertIn('重新绑定',screen.game_window_issue({11,12}))

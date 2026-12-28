@@ -2,6 +2,7 @@
 from pathlib import Path
 from project_paths import ROOT
 import re
+import i18n
 from PySide6.QtCore import Qt,QUrl,QSize
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QLabel,QVBoxLayout,QGridLayout,QMessageBox,QHBoxLayout
@@ -29,7 +30,7 @@ def notes_by_version(path):
     tag=None
     for line in lines:
         if line.startswith('## '):
-            match=re.match(r'## OK-SP (v\d+\.\d+\.\d+)\b',line)
+            match=re.match(r'## OK-SP (v\d+\.\d+\.\d+(?:\.dev\d+)?)(?=\s|$)',line)
             tag=match.group(1) if match else None
         elif tag and line.startswith('- '):
             entries.setdefault(tag,[]).append(line[2:].replace('**','').replace('`',''))
@@ -44,13 +45,16 @@ def build_about(p,edition,version=None,releases=None):
     body.setAlignment(Qt.AlignTop)
 
     def open_link(target):
+        if callable(target):
+            target=target()
         url=QUrl.fromLocalFile(str(target)) if isinstance(target,Path) else QUrl(target)
         if not QDesktopServices.openUrl(url):
-            QMessageBox.information(p,'无法打开','请检查默认浏览器或文件关联。\n'+str(target))
+            QMessageBox.information(p,i18n.t('无法打开'),i18n.t('请检查默认浏览器或文件关联。\n')+str(target))
 
     def link(title,icon,target):
         btn=Button('secondary',title,icon,lambda:open_link(target),32)
-        btn.setToolTip(str(target))
+        if not callable(target):
+            btn.setToolTip(str(target))
         return btn
 
     def heading(title):
@@ -70,15 +74,35 @@ def build_about(p,edition,version=None,releases=None):
     else:header.addWidget(Glyph(Icon.GAME,'manual',44))
     brand=QVBoxLayout()
     brand.setSpacing(5)
-    brand.addWidget(label('OK-SP',21,True))
-    brand.addWidget(label((version+'  ·  ' if version else '白银之城  ·  ')+edition,13,ink='dim'))
+    brand.addWidget(label('OK-SP',21,True,tr=False))
+    edition_label=label('',13,ink='dim',tr=False)
+    def update_edition():
+        from shiboken6 import isValid
+        if not isValid(edition_label):
+            return
+        ed=i18n.t(edition)
+        edition_label.setText((version+'  ·  ' if version else i18n.t('白银之城  ·  '))+ed)
+    update_edition()
+    p._about_edition_cb=update_edition
+    i18n.on_change(p._about_edition_cb)
+    brand.addWidget(edition_label)
     header.addLayout(brand)
     header.addSpacing(14)
     if releases:
         repo=releases.removesuffix('/releases')
         header.addWidget(link('GitHub',Icon.GITHUB,repo))
         header.addWidget(link('反馈问题',Icon.FEEDBACK,repo+'/issues/new'))
-        header.addWidget(link('常见问题',Icon.HELP,repo+'/blob/main/docs/zh-CN/faq.md'))
+        def faq_url():
+            return repo+('/blob/main/docs/en/faq.md' if i18n.get_language()=='en_US' else '/blob/main/docs/zh-CN/faq.md')
+        faq_btn=link('常见问题',Icon.HELP,faq_url)
+        faq_btn.setToolTip(faq_url())
+        def update_faq_tip():
+            from shiboken6 import isValid
+            if isValid(faq_btn):
+                faq_btn.setToolTip(faq_url())
+        p._about_faq_cb=update_faq_tip
+        i18n.on_change(p._about_faq_cb)
+        header.addWidget(faq_btn)
     header.addWidget(link('使用说明',Icon.DOCUMENT,ROOT/'使用说明.md'))
     header.addStretch()
 
@@ -90,27 +114,29 @@ def build_about(p,edition,version=None,releases=None):
         details.addLayout(tools)
         tools.addWidget(caption('版本'))
         p.history=ComboBox()
-        p.history.setAccessibleName('选择版本，查看说明、更新或回退')
-        p.history.setFixedWidth(146)
+        i18n.bind_attr(p.history, 'setAccessibleName', '选择版本，查看说明、更新或回退')
+        p.history.setMinimumWidth(146)
         tools.addWidget(p.history)
-        p.update_status=caption('可手动检查正式版更新。')
+        p.update_status=caption(i18n.t('可手动检查正式版更新。'),tr=False)
+        p._update_status_raw='可手动检查正式版更新。'
         tools.addWidget(p.update_status,1)
-        p.preview_updates=CheckBox('检查测试版本')
-        p.preview_updates.setToolTip('仅影响本次手动检查，启动时仍只检查正式版')
+        p.preview_updates=CheckBox('')
+        i18n.bind_attr(p.preview_updates, 'setText', '检查测试版本')
+        i18n.bind_attr(p.preview_updates, 'setToolTip', '仅影响本次手动检查，启动时仍只检查正式版')
         tools.addWidget(p.preview_updates)
         p.update_button=Button('secondary','检查更新',Icon.SYNC,lambda:p.updates.check(),34)
         tools.addWidget(p.update_button)
         p.install_choice=Button('go','当前版本',Icon.DOWNLOAD,lambda:p.updates.select_version(),34)
         tools.addWidget(p.install_choice)
         entries=notes_by_version(ROOT/'CHANGELOG.md')
+        fallback_entries={}
         if version=='开发版':
-            entries[version]=['当前从源码运行。请在下拉列表中选择要查看的版本。']
+            fallback_entries[version]='source'
         elif version not in entries and entries:
-            # PyAppify labels untagged checkouts with the commit hash. Show the
-            # latest local notes instead of an empty “未找到本地更新说明” page.
             latest=next(iter(entries))
-            entries[version]=[f'当前源码版本 {version} 还没打版本 tag，以下为最新 {latest} 的更新说明：']+entries[latest]
-        p.history_text=label('',13,wrap=True)
+            fallback_entries[version]=latest
+        p.history_text=label('',13,wrap=True,tr=False)
+        p.history_text.setObjectName('changelog_notes')
         p.history_text.setTextInteractionFlags(Qt.TextSelectableByMouse)
         p.history_text.setAttribute(Qt.WA_TransparentForMouseEvents,False)
         details.addWidget(p.history_text)
@@ -121,36 +147,57 @@ def build_about(p,edition,version=None,releases=None):
         details.addLayout(footer)
 
         def show_notes(*_):
+            from shiboken6 import isValid
+            if not isValid(p) or not isValid(p.history) or not isValid(p.history_text) or not isValid(p.install_choice):
+                return
             tag=p.history.currentData()
             updater=getattr(p,'updates',None)
             remote=updater.available.get(tag) if updater else None
             body_text=notes_text(remote) if remote else ''
-            p.history_text.setText(body_text or '\n'.join('•  '+s for s in entries.get(tag,[]))
-                                   or '暂无本地说明，可前往发布页查看。')
+            if not body_text:
+                if tag in fallback_entries:
+                    marker=fallback_entries[tag]
+                    if marker=='source':
+                        body_text='•  '+i18n.t('当前从源码运行。请在下拉列表中选择要查看的版本。')
+                    else:
+                        head=i18n.t('当前源码版本 {version} 还没打版本 tag，以下为最新 {latest} 的更新说明：',version=tag,latest=marker)
+                        body_text='\n'.join('•  '+i18n.t(s) for s in [head,*entries.get(marker,[])])
+                elif tag in entries:
+                    body_text='\n'.join('•  '+i18n.t(s) for s in entries.get(tag,[]))
+                else:
+                    body_text=i18n.t('暂无本地说明，可前往发布页查看。')
+            p.history_text.setText(body_text)
             allowed=bool(updater and updater.can_select(tag))
             action='当前版本' if tag==version else '下载更新' if allowed else '仅查看'
             if rollback_target(tag) and updater and updater.packaged:
                 action='回退版本' if pyappify.is_package_install() else '启动器管理'
-            p.install_choice.setText(action)
+            i18n.bind_attr(p.install_choice, 'setText', action)
             p.install_choice.setEnabled(allowed)
+            if hasattr(p,'_update_status_raw'):
+                p.update_status.setText(i18n.translate_event(p._update_status_raw))
+            dev_idx=p.history.findData(version)
+            if version=='开发版' and dev_idx>=0:
+                p.history.setItemText(dev_idx,i18n.t(version))
 
         def refresh_versions(tags=(),selected=None):
             p.history.blockSignals(True)
             p.history.clear()
-            for tag in dict.fromkeys([version,*tags,*entries]):
-                p.history.addItem(tag,userData=tag)
+            for tag in dict.fromkeys([version,*tags,*fallback_entries,*entries]):
+                p.history.addItem(i18n.t(tag) if tag=='开发版' else tag,userData=tag)
             p.history.setCurrentIndex(max(0,p.history.findData(selected or version)))
             p.history.blockSignals(False)
             show_notes()
         p.refresh_versions=refresh_versions
         p.history.currentIndexChanged.connect(show_notes)
+        p._about_notes_cb=show_notes
+        i18n.on_change(p._about_notes_cb)
         refresh_versions()
         previous=getattr(pyappify,'app_starting_version',None)
         if previous and previous!=version and pyappify.is_greater_version(version,previous):
             heading(f'更新成功  {previous} → {version}')
             changes=box()
             notes=pyappify.get_update_notes() or entries.get(version,[])
-            changes.addWidget(label('\n'.join(notes) or '已切换到当前版本。',13,wrap=True))
+            changes.addWidget(label('\n'.join(i18n.t(s) for s in notes) or i18n.t('已切换到当前版本。'),13,wrap=True,tr=False))
     else:
         heading('本地版本')
         info=box()
@@ -173,14 +220,14 @@ def build_about(p,edition,version=None,releases=None):
         row=layout(item,True,(16,12,10,12),6)
         text=QVBoxLayout()
         text.setSpacing(3)
-        text.addWidget(label(title,14,True))
-        text.addWidget(label(url.removeprefix('https://'),12,ink='dim',elide=True))
+        text.addWidget(label(title,14,True,tr=False))
+        text.addWidget(label(url.removeprefix('https://'),12,ink='dim',elide=True,tr=False))
         row.addLayout(text,1)
         for icon,desc,target in [(Icon.GITHUB,'源码',url),(Icon.DOWNLOAD,'发布页',url+'/releases')]:
             if icon==Icon.DOWNLOAD and title in ('ok-script','sp-auto-coffee'):continue
             b=link('',icon,target)
             b.setFixedWidth(42)
-            b.setAccessibleName(title+' '+desc)
-            b.setToolTip(hint+' · '+desc)
+            i18n.bind_attr(b, 'setAccessibleName', title+' '+desc)
+            i18n.bind_attr(b, 'setToolTip', hint+' · '+desc)
             row.addWidget(b)
         grid.addWidget(item,i//2,i%2)

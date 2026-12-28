@@ -104,7 +104,13 @@ class Chest:
 
     def reset_room(self):
         self.floor=None
-        self.last_aim=None
+        self.phase=''
+        self._reset_path()
+
+    def _reset_path(self):
+        self.retry_kind=''
+        self.search_started=None
+        self.aim=self.last_aim=None
         self.blocked_turns=0
         self.scans=self.widen_steps=0
         self.strafe_x=None
@@ -112,19 +118,29 @@ class Chest:
         self.obscured_steps=0
         self.still_strafes=self.bypasses=0
         self.turns=self.steps=0
-        self.phase=''
         self.at=self.until=0
         self.interrupt()
+
+    def resume_path(self):
+        """Consume a navigation retry without reopening a claim or resetting the stay."""
+        if (self.retry_kind!='chest_path' or self.phase or self.pending
+                or not self.floor or self.floor in self.done):return False
+        self._reset_path()
+        return True
 
     @property
     def final_room(self):
         return self.floor in ('8/8','12/12')
 
     def interrupt(self):
+        # Hotel interrupts inputs before resuming. The reason survives until
+        # resume_path() or the next observation, never an old proposed action.
         self.last=self.pending=None
         self.halt=False
 
-    def stop(self,text):
+    def stop(self,text,*,path=False):
+        self.retry_kind='chest_path' if (path and not self.phase and not self.pending
+                and self.floor and self.floor not in self.done) else ''
         self.halt=True
         self.last=None
         self.phase=''
@@ -193,6 +209,7 @@ class Chest:
 
     def observe(self,v,img,g,stage,cfg,now):
         from daily_vision import has
+        self.retry_kind=''
         self.halt=False
         self.pending=None
         if now<self.until:return Seen(PREFIX+'等待画面更新')
@@ -239,10 +256,11 @@ class Chest:
             self.reset_room()
             if not optional_reward(v,img) and not chest_prompt(v,img):return None
             self.floor=progress
+        if self.search_started is None:
             self.at=now
             self.search_started=now
         if self.turns>=72 or self.steps-self.widen_steps>=34 or now-self.search_started>70:
-            return self.stop('未能靠近宝箱，未消耗体力')
+            return self.stop('未能靠近宝箱，未消耗体力',path=True)
         if chest_prompt(v,img):
             return self.confirm('open','查看领取费用','F',(632,375))
         target=marker(v,img)
@@ -264,7 +282,7 @@ class Chest:
             # No save/re-enter at the end. Widen the view in short steps,
             # and require the interaction prompt as usual before opening.
             if cfg.get('background') and stage=='finish' and self.final_room and self.scans>=2:
-                if self.widen_steps>=40:return self.stop('未找到通关宝箱，请手动对准，未退房')
+                if self.widen_steps>=40:return self.stop('未找到通关宝箱，请手动对准，未退房',path=True)
                 move='back' if self.widen_steps<14 else 'left' if self.widen_steps<24 else 'right'
                 return self.confirm('widen','调整位置寻找通关宝箱',move,(640,360))
             return self.confirm('scan','寻找住宿激励','turn_right',(844,180))
@@ -280,7 +298,7 @@ class Chest:
             if cfg.get('background') and (self.final_room or self.blocked_turns>=2):
                 self.aim=x
                 if self.final_room and self.still_strafes>=2 and abs(x-self.strafe_x)<8:
-                    if self.bypasses>=5:return self.stop('侧移受阻，请手动对准通关宝箱，未退房')
+                    if self.bypasses>=5:return self.stop('侧移受阻，请手动对准通关宝箱，未退房',path=True)
                     return self.confirm('bypass','侧移受阻，向前绕开障碍','near',target)
                 return self.confirm('strafe','侧移对准宝箱','left' if x<585 else 'right',target)
             self.aim=x

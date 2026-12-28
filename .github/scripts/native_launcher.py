@@ -11,7 +11,14 @@ def prepare(action_dir):
     if source.count(build) != 1 or source.count(cmd) != 1:
         raise RuntimeError("PyAppify action changed. Review the native launcher hooks.")
     # Keep the upstream build, NSIS stamping and package manifests on one EXE.
-    source = source.replace(build, """await exec.exec('git', ['-C', buildDir, 'apply',
+    source = source.replace(build, """for (const name of ['icon.ico', 'icon.png']) {
+                const original = fs.readFileSync(path.resolve('icons', name));
+                const embedded = fs.readFileSync(path.join(buildDir, 'src-tauri', 'icons', name));
+                if (!original.length || !original.equals(embedded)) {
+                    throw new Error('OK-SP launcher icon mismatch: ' + name);
+                }
+            }
+            await exec.exec('git', ['-C', buildDir, 'apply',
                 path.resolve('.github/scripts/pyappify-windows.patch')]);
             """ + build)
     # A CMD launched by a person follows the same route as the desktop shortcut.

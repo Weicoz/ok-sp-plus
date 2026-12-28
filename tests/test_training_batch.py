@@ -48,6 +48,7 @@ class Materials(TestCase):
         r.select=Mock(side_effect=select)
         def stable(read,message,*args,**kwargs):
             if '奖励档位' in message:
+                self.assertIs(kwargs.get('still'),dv.claim_balance)
                 unit=r.plan.unit
                 available=balance-r.book.confirmed
                 mult=1 if unit==60 else 2
@@ -212,12 +213,12 @@ class Materials(TestCase):
         self.add('资金筹集',target=2,remaining=3)
         r=self.route(90)
         regular=r.stable.side_effect
-        def stable(read,message,*args):
+        def stable(read,message,*args,**kwargs):
             if '未见历练结算' in message and r.plan.name=='燃烧实验':
                 with patch('daily.dv.receipt',return_value=(30,2)):
                     read(None)
                     return read(None)
-            return regular(read,message,*args)
+            return regular(read,message,*args,**kwargs)
         r.reader.words.return_value=[('初始高温原液 × 5',384,313),('×2',334,236)]
         r.stable.side_effect=stable
         r.execute()
@@ -247,9 +248,9 @@ class Materials(TestCase):
         self.add('动机分析',target=1,remaining=3)
         r=self.route()
         regular=r.stable.side_effect
-        def fail(read,message,*args):
+        def fail(read,message,*args,**kwargs):
             if '未见历练结算' in message and r.plan.name=='资金筹集':raise RuntimeError('结算中断')
-            return regular(read,message,*args)
+            return regular(read,message,*args,**kwargs)
         r.stable.side_effect=fail
         with self.assertRaises(ReviewRequired):r.execute()
         with self.assertRaises(ReviewRequired):r.execute()

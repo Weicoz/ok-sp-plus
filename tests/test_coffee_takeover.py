@@ -6,7 +6,7 @@ from unittest.mock import Mock,call,patch
 import cv2
 import numpy as np
 
-from affairs import Affairs,Plan,CafeBot,T,core,coffee_skip_prompt,order_progressed
+from affairs import Affairs,Bill,LeisureLedgerError,Plan,CafeBot,T,core,coffee_skip_prompt,order_progressed
 from coffee import CONFIG
 from screen import StaleFrame
 from tests.test_coffee_entry import scene,counter
@@ -132,6 +132,28 @@ class Takeover(TestCase):
         self.assertEqual(self.task.finish_session()[0],'claim')
         self.b.click.assert_not_called()
 
+    def test_score_changes_at_the_direct_press_boundary(self):
+        from coffee import Bridge
+        score=scene('complete','score_label','score_orders','score_continue')
+        claim=reward()
+        for bg,sync in ((False,False),(False,True),(True,False)):
+            for changed in (False,True):
+                with (self.subTest(background=bg,sync=sync,changed=changed),
+                      patch('coffee.Capture'),patch('coffee.is_game',return_value=True),
+                      patch('coffee.win32process.GetWindowThreadProcessId',return_value=(1,2)),
+                      patch('coffee.perform',return_value=True) as send,
+                      patch('coffee.background_input',return_value=True) as post):
+                    b=Bridge(1,self.b.config,self.b.stop,True,Mock(),cursor_sync=sync)
+                    b.check=Mock(return_value=bg)
+                    b.dims=(720,1280)
+                    b.coffee_click=True
+                    b.grab=Mock(side_effect=[score,claim if changed else score,claim,claim,claim])
+                    self.task.bridge=b
+                    self.assertEqual(self.task.continue_score()[0],'claim')
+                    self.assertEqual(send.call_count+post.call_count,0 if changed else 1)
+                    if not changed:
+                        self.assertEqual((post if bg else send).call_args.args[2].point,(1280,1108))
+
     def test_score_on_start_skips_old_reward_then_reopens_selected_mode(self):
         score=scene('complete','score_label','score_orders','score_continue')
         self.task.plan=Plan('peak',1,0,retry_cursor=True)
@@ -144,10 +166,24 @@ class Takeover(TestCase):
         score=scene('complete','score_label','score_orders','score_continue')
         self.task.plan=Plan('peak',1,0)
         self.b.grab.return_value=score
+        self.b.stop.wait.side_effect=lambda delay:delay==3
         with patch('affairs.time.monotonic',side_effect=count(0,1)):
-            with self.assertRaisesRegex(core.BotError,'未进入奖励页'):self.task.finish_session()
+            with self.assertRaises(core.AbortRequested):self.task.finish_session()
+        self.assertIn('未进入奖励页',self.task.report.call_args.args[0])
         self.assertEqual(self.clicks(),[(640,554)]*2)
         for c in self.b.click.call_args_list:self.assertFalse(c.kwargs.get('retry_check'))
+
+    def test_background_daily_retries_score_but_never_clicks_claim(self):
+        self.task.plan=Plan('peak',1,10,daily_activity=True)
+        score=scene('complete','score_label','score_orders','score_continue')
+        self.b.last_background=True
+        self.b.grab.return_value=score
+        self.task.result_click('score',(640,554))
+        self.assertEqual(self.clicks(),[(640,554)]*2)
+        self.b.click.reset_mock()
+        self.b.grab.return_value=reward()
+        self.task.result_click('score',(640,554))
+        self.b.click.assert_not_called()
 
     def test_no_skip_retry_if_prompt_becomes_a_charge(self):
         self.task.plan=Plan('peak',2,0,retry_cursor=True)
@@ -228,6 +264,19 @@ class Takeover(TestCase):
                 self.task.enter()
         self.b.click.assert_not_called()
 
+    def test_skip_prompt_rejects_competing_dialog_fragments_below_the_question(self):
+        from vine import skip_dialog
+        clean=[('是否放弃本次奖励？',640,306),('取消',492,478),('确认',762,478)]
+        self.assertEqual(skip_dialog(clean),('skip',762,478))
+        for risk in ('付款','使用精力','确认交易','更换账号','同意协议','获得道具','重新挑战',
+                     'Purchase','Use Energy','Confirm Order','Exit Game','Sign In'):
+            with self.subTest(risk=risk):
+                mid=len(risk)//2
+                rows=clean+[(risk[:mid],423,420),(risk[mid:],566,420)]
+                self.v.words.return_value=rows
+                self.assertIsNone(skip_dialog(rows))
+                self.assertIsNone(coffee_skip_prompt(dialog(),dialog(),self.v))
+
     def test_changed_skip_or_confirm_page_stops_before_press(self):
         for initial in (dialog(),reward()):
             with self.subTest(dialog=initial.max()<150):
@@ -270,6 +319,71 @@ class Takeover(TestCase):
             with patch('affairs.time.monotonic',side_effect=count(0,1)):
                 with self.assertRaises(core.BotError):self.task.run()
         self.b.click.assert_not_called()
+
+    def pending_payment(self):
+        self.task.plan=Plan('daily',1,20)
+        self.b.background=True
+        self.b.payment_check=None
+        self.task.ledger=Mock()
+        self.b.grab.return_value=reward()
+        self.charge=Bill(42,1,1,20,20000,False)
+        self.bill=self.enterContext(patch('affairs.bill',return_value=self.charge))
+        self.enterContext(patch('affairs.digits',return_value='20000'))
+        self.after=self.enterContext(patch('affairs.balance',return_value=22))
+        self.uid=self.enterContext(patch('account_vision.read_uid',return_value='first'))
+        self.enterContext(patch('affairs.time.monotonic',side_effect=count(0,1)))
+        def send(point,*,entry_check):
+            if point==(864,660):
+                self.assertTrue(self.b.payment_check(self.b.grab()))
+                self.assertTrue(entry_check())
+                self.b.grab.side_effect=StaleFrame()
+        self.b.click.side_effect=send
+
+    def test_stale_payment_receipt_waits_read_only_then_commits_original_once(self):
+        self.pending_payment()
+        delays=[]
+        def wait(delay):
+            if delay>=3:
+                delays.append(delay)
+                self.task.ledger.commit.assert_not_called()
+                if delay==8:
+                    self.b.grab.side_effect=None
+                    self.b.grab.return_value=self.paid
+            return len(delays)>3
+        self.b.stop.wait.side_effect=wait
+        self.assertEqual(self.task.collect(),22)
+        self.assertEqual(delays,[3,5,8])
+        self.assertEqual(self.clicks(),[(864,660),(469,660)])
+        self.assertIsNone(self.b.payment_check)
+        self.task.ledger.reserve.assert_called_once_with('leisure',20)
+        self.task.ledger.commit.assert_called_once_with('leisure',20)
+        self.assertEqual((self.task.spent,self.task.done,self.task.coins),(20,1,20000))
+
+    def test_changed_payment_context_or_f8_keeps_pending_and_never_replays(self):
+        for reason in ('account','window','order','receipt','menu','F8'):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.pending_payment()
+                def wait(delay):
+                    if delay==3:
+                        self.b.grab.side_effect=None
+                        self.b.grab.return_value=self.paid
+                        if reason=='account':self.uid.return_value='second'
+                        if reason=='window':self.b.owner=(7,9)
+                        if reason=='order':
+                            self.b.grab.return_value=reward()
+                            self.bill.return_value=Bill(52,1,1,20,20000,False)
+                        if reason=='receipt':self.after.return_value=31
+                        if reason=='menu':self.b.grab.return_value=self.daily
+                        if reason=='F8':return True
+                    return delay>=5
+                self.b.stop.wait.side_effect=wait
+                with self.assertRaises(LeisureLedgerError) as failure:self.task.collect()
+                self.assertTrue(failure.exception.final)
+                self.assertEqual(self.clicks(),[(864,660)])
+                self.assertIsNone(self.b.payment_check)
+                self.task.ledger.commit.assert_not_called()
+                self.assertEqual((self.task.spent,self.task.done),(0,0))
 
     def test_mid_order_counts_and_next_round_goes_through_selected_menu(self):
         self.task.plan=Plan('peak',2,0)
@@ -367,12 +481,92 @@ class Takeover(TestCase):
         bot,order=self.missed_cup()
         alt=bot._card_click(order.target_matches[1].candidate)
         bot.analyzer.analyze.return_value=order
+        self.b.stop.wait.side_effect=lambda delay:delay==8
         with patch('affairs.time.monotonic',side_effect=count(0,1)):
-            with self.assertRaisesRegex(core.BotError,'未确认进展'):
+            with self.assertRaises(core.AbortRequested):
                 self.task.finish_session()
+        self.assertEqual([c.args[0] for c in self.b.stop.wait.call_args_list if c.args[0]>=3],[3,5,8])
+        self.assertIn('未确认进展',self.task.report.call_args.args[0])
         self.assertEqual(self.clicks(),[alt,alt,alt])
         self.b.press.assert_not_called()
         self.assertEqual((self.task.done,self.task.spent),(0,0))
+
+    def test_material_timeout_waits_for_late_settlement_in_original_session(self):
+        bot,order=self.missed_cup()
+        bot.analyzer.analyze.return_value=order
+        def wait(delay):
+            if delay==3:self.b.grab.return_value=reward()
+            return delay==5
+        self.b.stop.wait.side_effect=wait
+        with patch('affairs.time.monotonic',side_effect=count(0,1)):
+            self.assertEqual(self.task.finish_session()[0],'claim')
+        self.assertEqual(self.clicks(),[bot._card_click(order.target_matches[1].candidate)]*3)
+        self.b.press.assert_not_called()
+        self.b.interact.assert_not_called()
+
+    def test_daily_material_timeout_then_late_score_retries_only_blank_space(self):
+        bot,order=self.missed_cup()
+        self.task.plan=Plan('peak',1,30,daily_activity=True)
+        self.b.last_background=True
+        score=scene('complete','score_label','score_orders','score_continue')
+        bot.analyzer.analyze.return_value=order
+        bot.analyzer.pending_selection.return_value=None
+        pauses=[]
+        def wait(delay):
+            if delay>=3:
+                pauses.append(delay)
+                self.b.grab.return_value=score
+            return len(pauses)>1
+        self.b.stop.wait.side_effect=wait
+        def dropped(*args,**kwargs):
+            if self.b.click.call_count==3:self.b.grab.return_value=reward()
+        self.b.click.side_effect=dropped
+        with patch('affairs.time.monotonic',side_effect=count(0,.25)):
+            self.assertEqual(self.task.finish_session()[0],'claim')
+        self.assertEqual(pauses,[3])
+        self.assertEqual(self.clicks(),[bot._card_click(order.target_matches[1].candidate)]+[(640,554)]*2)
+        self.assertEqual((self.task.done,self.task.spent),(0,0))
+        self.b.press.assert_not_called()
+        self.b.interact.assert_not_called()
+
+    def test_unknown_entry_waits_until_stop_without_any_input(self):
+        from affairs import CafePageTimeout
+        self.task.wait=Mock(side_effect=CafePageTimeout('unknown'))
+        self.b.stop.wait.side_effect=lambda delay:delay==8
+        with self.assertRaises(core.AbortRequested):self.task.enter()
+        self.assertEqual(self.b.stop.wait.call_args_list,[call(3),call(5),call(8)])
+        self.b.click.assert_not_called()
+        self.b.interact.assert_not_called()
+
+    def test_permission_change_during_unknown_entry_wait_stops_before_login_or_input(self):
+        from affairs import CafePageTimeout
+        self.b.h=42
+        task=Affairs(self.b,self.bot,Mock(),self.task.plan,self.v)
+        task.wait=Mock(side_effect=CafePageTimeout('unknown'))
+        with patch('screen.read_only',return_value=True) as permission:
+            with self.assertRaisesRegex(core.AbortRequested,'权限'):task.enter()
+        permission.assert_called_once_with(42)
+        task.wait.assert_called_once()
+        self.b.interact.assert_not_called()
+        self.b.click.assert_not_called()
+
+    def test_bill_change_across_capture_gap_never_authorizes_payment(self):
+        self.task.plan=Plan('daily',1,20)
+        self.b.grab.side_effect=[reward(),StaleFrame(),reward()]
+        with patch('affairs.bill',side_effect=[Bill(42,1,1,20,20000,False),Bill(72,1,1,20,20000,False)]):
+            with self.assertRaisesRegex(LeisureLedgerError,'账单已变化'):self.task.collect()
+        self.b.click.assert_not_called()
+
+    def test_reconnect_keeps_consecutive_failure_cutoff(self):
+        self.task.plan=Plan('peak',None,100)
+        self.task.consecutive_failures=1
+        self.task.enter=Mock(return_value='peak')
+        self.task.finish_session=Mock(return_value=('failed',None))
+        self.task.run()
+        self.task.enter.assert_called_once()
+        self.task.finish_session.assert_called_once()
+        self.assertEqual(self.task.consecutive_failures,2)
+        self.b.click.assert_not_called()
 
     def test_late_success_resumes_session_without_clicking_again(self):
         bot,order=self.missed_cup()

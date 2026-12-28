@@ -2,7 +2,7 @@
 from datetime import datetime
 import math
 import time
-from queue_ledger import RESOURCES, ALLOWED, amounts
+from queue_ledger import RESOURCES, ALLOWED, amounts, BY_BALANCE
 
 FIELDS={'repeat':(1,99),'interval':(0,86400),'cooldown':(0,86400)}
 
@@ -84,7 +84,7 @@ class Cycles:
 
     def remaining(self,key,caps):
         used=self.used.get(key,{})
-        return {r:max(0,n-used.get(r,0)) for r,n in caps.items()}
+        return {r:BY_BALANCE if n==BY_BALANCE else max(0,n-used.get(r,0)) for r,n in caps.items()}
 
     def summary(self,tasks):
         if not self.history:return '暂无任务记录'

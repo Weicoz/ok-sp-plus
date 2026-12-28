@@ -4,15 +4,18 @@ from project_paths import ASSETS
 import cv2
 import numpy as np
 from vision import Seen,interaction_badge,interaction_label
-from hotel_route import NAV_RECHECK_MAX,Route,card_row,PhoneEvent
+from hotel_route import CARD_ROUNDS,NAV_RECHECK_MAX,WAIT_TIMEOUT,Route,card_row,PhoneEvent,recast_page
 from hotel_chest import Chest,offer,chest_prompt,panel
 from hotel_setup import StaySetup,StayRetry,header,TIERS
 from hotel_resume import DoorRecovery,PAUSE_LABEL,weekly_overlay
+from hotel_sprint import Sprint,hall_score,saved
+from hotel_timer import HotelTimer
+from ui_guard import ClickHistory,trace_ui
 
 with np.load(ASSETS / 'hotel_hud.npz',allow_pickle=False) as data:
     T={k:data[k] for k in data}
 
-MENU={'result':'退房离店','cards':'催化剂选择','gift':'礼宾卡选择','souvenir':'纪念品选择','shop':'商店','buy':'补给商店',
+MENU={'result':'退房离店','cards':'催化剂选择','recast':'催化剂重塑','gift':'礼宾卡选择','souvenir':'纪念品选择','shop':'商店','buy':'补给商店',
       'shop_exit':'补给商店出口','card_notice':'获得礼宾卡','finish':'已通关，请手动结算',
       'doors':'选择下一个房间','lobby':'等待房间交互','start':'开启战斗','approach':'靠近沙漏',
       'event':'随机事件电话'}
@@ -52,7 +55,7 @@ def score(g,key):
 
 
 # 选择角色 and 选择办理入住的房间 are not card pages.
-CARD_TITLES={'催化剂选择':'cards','礼宾卡选择':'gift','纪念品选择':'souvenir'}
+CARD_TITLES={'催化剂选择':'cards','催化剂重塑':'recast','礼宾卡选择':'gift','纪念品选择':'souvenir'}
 
 
 def selecting(v,img):
@@ -91,6 +94,7 @@ def close_hint(v,img):
 
 def room(g):
     if score(g,'result')>.78 and score(g,'trophies')>.76:return 'result'
+    if recast_page(g):return 'recast'
     for k in ('cards','gift','shop'):
         if score(g,k)>.78:
             return k
@@ -117,6 +121,9 @@ def room(g):
 
 def room_objective(g,v,img):
     stage=room(g)
+    # OCR may classify the page, but never authorizes a click by itself.
+    if stage=='cards' and v is not None and not card_row(g,'cards'):
+        if recast_page(g,v,img) or selecting(v,img)=='催化剂重塑':return 'recast'
     # A different letter can still correlate with the border of the F template.
     if stage=='start' and interaction_label()!='F':
         return 'start' if interaction_badge(img,v) else 'lobby'
@@ -367,7 +374,8 @@ class Approach:
 
 class Entry:
     """Latch the first stay. Only unchanged tabs and stay buttons can retry."""
-    def __init__(self):
+    def __init__(self,sprint=None):
+        self.sprint=sprint
         self.clicked=False
         self.at=self.probed=-100.
         self.word=''
@@ -380,6 +388,7 @@ class Entry:
         self.tab_origin=None
         self.blocked=''
         self.halted=False
+        self.retry_kind=''
         self.until=0.
 
     def interrupt(self):
@@ -388,14 +397,20 @@ class Entry:
         self.target=None
         self.blocked=''
         self.halted=False
+        self.retry_kind=''
 
     def candidate(self,img,v,g,cfg):
+        sprint=cfg.get('hotel_mode','full')!='full'
+        if sprint and v is not None and saved(v,img):
+            return self.setup.block('速刷检测到已有存档，未续订或终止')
         blank=weekly_overlay(v,img)
         if blank:
             self.setup.reason=''
             return '点击空白处关闭每周报酬',blank
         resume=cfg.get('queue_resume_stay')
         found=self.setup.choose(v,img,g,cfg,self.sent,'' if resume else self.drops)
+        if sprint and found and found[0]=='续订客房':
+            return self.setup.block('速刷检测到已有存档，未续订或终止')
         if resume and found:
             word=found[0]
             if word!='续订客房' and not (word in TIERS and word==cfg.get('hotel_level')):
@@ -406,12 +421,18 @@ class Entry:
         # The queue has already checkpointed this press. Only this in-memory
         # latch may retry it. A new controller must still obey resume-only.
         if not self.setup.context or not self.retry.point:return
+        if cfg.get('hotel_mode','full')!='full' and saved(v,img):return
         drops=self.drops if self.word=='登记入住' else ''
         found=self.setup.choose(v,img,g,cfg,self.sent,drops)
         if found and found[0]==self.word:return found[1]
 
     def still_valid(self,img,v,cfg):
         if self.target is None:return False
+        sprint=self.sprint
+        if sprint and (not sprint.current() or sprint.mode!=cfg.get('hotel_mode')
+                       or sprint.phase!=('room' if self.clicked else 'entry')
+                       or sprint.owned!=self.clicked or sprint.post or not sprint.before
+                       or sprint.before[0]>=sprint.before[1]):return False
         g=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
         if self.clicked:
             point=self.retry_point(img,v,g,cfg)
@@ -424,8 +445,15 @@ class Entry:
             if self.selecting_tab and not self.same_tab(found):
                 self.tab_retry.cancel()
                 return False
-        return bool(found and found[0]==self.target[0] and
-                    max(abs(a-b) for a,b in zip(found[1],self.target[1]))<=6)
+        if not found or found[0]!=self.target[0] or max(abs(a-b) for a,b in zip(found[1],self.target[1]))>6:
+            return False
+        # Sprint.poll accepted the previous hall. Verify this dispatch frame
+        # independently, including any delay spent on the final OCR scan.
+        if sprint and found[0] in TIERS and hall_score(v,img)!=sprint.before:
+            self.target=None
+            self.tab_retry.cancel()
+            return False
+        return not sprint or sprint.current()
 
     @property
     def selecting_tab(self):
@@ -440,6 +468,7 @@ class Entry:
             if now-self.at>=25:
                 self.retry.cancel()
                 self.halted=True
+                self.retry_kind='enter_wait'
                 return Seen(PREFIX+self.word+'后未确认房间，已暂停，请手动检查')
             point=self.retry.poll(now,lambda:self.retry_point(img,v,g,cfg))
             if point:
@@ -476,7 +505,10 @@ class Entry:
                     self.target=found
                     return Seen(PREFIX+word,'click',tuple(2*n for n in point))
                 return Seen(PREFIX+'等待'+word+'生效')
-            if self.selecting_tab and self.word==word:self.halted=True
+            if self.selecting_tab and self.same_tab(found):
+                self.halted=True
+                self.retry_kind='tab'
+            elif self.selecting_tab and self.word==word:self.halted=True
             return Seen(PREFIX+word+'后页面未变化，请手动检查')
         self.target=found
         if prior and prior[0]==word and max(abs(a-b) for a,b in zip(prior[1],point))<=6:
@@ -511,9 +543,11 @@ def checkout_portal(img):
 class Checkout:
     """One way out. Never re-enter setup while the result is loading."""
     def __init__(self):
+        self.sprint=None
         self.recovery=DoorRecovery()
         self.phase=''
         self.halted=False
+        self.retry_kind=''
         self.sent=set()
         self.steps=self.turns=self.backs=0
         self.align_origin=None
@@ -530,8 +564,9 @@ class Checkout:
         self.deadline=now+(90 if stage=='finish' else 25)
         return Seen(PREFIX+'已通关，准备退房')
 
-    def stop(self,text):
+    def stop(self,text,*,retry_kind=''):
         self.halted=True
+        self.retry_kind=retry_kind
         return Seen(PREFIX+text)
 
     def confirm(self,key,text,move,point):
@@ -566,7 +601,7 @@ class Checkout:
 
     def approach(self,v,img):
         if chest_prompt(v,img):
-            if self.backs>=9:return self.stop('宝箱挡住退房门，请手动退房')
+            if self.backs>=9:return self.stop('宝箱挡住退房门，请手动退房',retry_kind='checkout_path')
             return self.confirm('back','后退离开宝箱','back',(640,375))
         if any(s=='退房离店' and abs(x-718)<45 and abs(y-375)<12
                for s,x,y in v.words(img,642,346,794,404,.75,2)):
@@ -574,7 +609,7 @@ class Checkout:
                 self.last=None
                 return Seen(PREFIX+'等待核对退房交互键')
             return self.confirm('door','退房离店','F',(632,375))
-        if self.turns>=65 or self.steps>=37:return self.stop('未能靠近退房门，请手动退房')
+        if self.turns>=65 or self.steps>=37:return self.stop('未能靠近退房门，请手动退房',retry_kind='checkout_path')
         # A distant, partially visible caption can guide the camera only.
         doors=[(x,y) for s,x,y in v.words(img,0,0,1280,440,.61,1.55)
                if s.startswith('退房') or s.endswith('房离店')]
@@ -599,7 +634,7 @@ class Checkout:
                 self.scanned=False
                 self.scan_view=view
                 if self.still_scans>=2:
-                    if self.scan_steps>=14:return self.stop('未找到退房门，请手动对准')
+                    if self.scan_steps>=14:return self.stop('未找到退房门，请手动对准',retry_kind='checkout_path')
                     move='back' if self.scan_steps<6 else 'left'
                     return self.confirm('widen','后退寻找退房门' if move=='back' else '侧移寻找退房门',
                                         move,(640,360))
@@ -619,7 +654,7 @@ class Checkout:
                 self.still_turns=self.still_turns+1 if unchanged else 0
                 self.align_origin=None
             if self.background and self.still_turns>=2 and 20<x<1260:
-                if self.strafes>=8:return self.stop('退房门方向未改善，请手动靠近')
+                if self.strafes>=8:return self.stop('退房门方向未改善，请手动靠近',retry_kind='checkout_path')
                 return self.confirm('strafe','侧移靠近退房门','left' if x<532 else 'right',point)
             return self.confirm('align','对准退房门','turn_left' if x<532 else 'turn_right',point)
         self.still_turns=0
@@ -627,7 +662,7 @@ class Checkout:
 
     def observe(self,v,img,stage,now):
         from daily_vision import navigation
-        if now>=self.deadline:return self.stop('未确认退房进度，请手动检查')
+        if now>=self.deadline:return self.stop('未确认退房进度，请手动检查',retry_kind='checkout_wait')
         if now<self.until or v is None:return Seen(PREFIX+'等待退房画面更新')
         if self.phase=='finish' and stage=='finish':return self.approach(v,img)
         if self.phase!='return' and (self.phase=='result' or stage=='result'):
@@ -653,6 +688,9 @@ class Checkout:
 class Hotel:
     def __init__(self,chest=None,checkout=None):
         self.name = '希尔伯特旅馆'
+        self.timer=HotelTimer(T)
+        self.menu_history=ClickHistory()
+        self.ui_step=''
         self.next_defeat_check=0.
         self.chest=chest or Chest()
         self.verified_until=-100.
@@ -673,6 +711,11 @@ class Hotel:
         self.phone=PhoneEvent()
         self.entry=Entry()
         self.checkout=checkout or Checkout()
+        self.sprint=self.checkout.sprint or Sprint()
+        if self.sprint.phase!='idle':
+            # A timeout may already have halted the previous controller with
+            # a pending soft retry. A new controller cannot resume that stay.
+            self.sprint.revoke('速刷期间窗口或任务已重建，请重新核对进度')
         self.recovery=self.checkout.recovery
         self.start_at=-100.
         self.start_attempts=0
@@ -680,6 +723,8 @@ class Hotel:
         self.session_seen=False
         self.attack_blocked=False
         self.last_retry=-100.
+        self.wave_steps=0
+        self.last_step=-100.
         self.hp_read_at=-100.
         self.reward_page=False
         self.bill=None
@@ -687,6 +732,34 @@ class Hotel:
         self.saved_floor=0
         self.floor_candidate=None
         self.interrupt()
+
+    def settings(self,cfg):
+        if cfg.get('hotel_mode','full')=='full':return cfg
+        return dict(cfg,hotel_claim=False,hotel_budget=0,hotel_double=False,hotel_drops='',
+                    hotel_level=self.sprint.tier or cfg.get('hotel_level',''),
+                    queue_resume_stay=bool(cfg.get('queue_resume_stay') and not self.sprint.done))
+
+    def prepare_stay(self):
+        # A receipt starts a new navigation and battle history. Keep the worker's
+        # shared checkout, chest, capture mode and cumulative sprint limits.
+        self.interrupt()
+        route=Route()
+        route.background,route.client_size=self.route.background,self.route.client_size
+        route.window=self.route.window
+        self.route=route
+        self.menu_history.reset()
+        self.path=Approach()
+        self.phone=PhoneEvent()
+        self.entry=Entry(self.sprint)
+        self.recovery=self.checkout.recovery=DoorRecovery()
+        self.chest.reset_room()
+        self.session_seen=self.started=False
+        self.start_attempts=self.wave_steps=self.saved_floor=0
+        self.count=self.next_count=self.boss_low=self.capture_sample=self.crossed_sample=None
+        self.kind=''
+        self.hp_samples.clear()
+        self.verified_until=self.crossed_until=self.last_valid=self.start_at=self.until=-100.
+        self.sprint.need_reset=False
 
     def budget_config(self,cfg,ledger):
         # A recovered task has a fresh Chest. Cap just this observation,
@@ -742,6 +815,10 @@ class Hotel:
         return True
 
     def interrupt(self,*,slow_frame=False):
+        self.timer.reset()
+        self.sprint.interrupt()
+        self.ui_step=''
+        self.last_warning=-100.
         self.floor_candidate=None
         self.route.interrupt()
         if slow_frame and not self.recovery.phase and self.recovery.since is not None:
@@ -767,10 +844,84 @@ class Hotel:
     def manual_finish(self):
         return self.result_hits>=2 and not self.checkout.phase
 
+    def retry_reason(self,seen,now):
+        """Only request a soft pause. An action is never carried across it."""
+        if self.bill is not None or seen.action or self.manual_finish:return ''
+        if self.reward_page:
+            return getattr(self.chest,'retry_kind','') if self.stage=='chest' else ''
+        for item in (self.sprint,self.recovery,self.checkout,self.entry):
+            if item.halted:return item.retry_kind
+        if self.stage=='start' and self.started and now-self.start_at>=3 and self.start_attempts>=2:
+            return 'start'
+        if self.stage=='approach' and (self.path.steps>=16 or self.path.stalled>=3 or
+                self.started and now-self.start_at>=3):
+            return 'approach'
+        if self.stage=='event' and (self.phone.steps>=15 or self.phone.presses>=2):
+            return 'phone'
+        if self.stage=='card_notice' and self.route.notices>=3:return 'notice'
+        if self.stage in ('cards','recast','gift','souvenir'):
+            if max(self.route.card_clicks,self.route.card_rounds)>=CARD_ROUNDS:return 'pick'
+            if self.route.waiting and now-self.route.wait_since>=WAIT_TIMEOUT:return 'card_wait'
+        return ''
+
+    def resume_stage(self,reason,now):
+        """Keep ownership, verified payments and one-shot history across a pause."""
+        self.interrupt()
+        self.reward_page=False
+        if reason=='chest_path':
+            self.chest.resume_path()
+        if reason in ('recovery','route','weekly_overlay'):
+            r=self.recovery
+            r.retry_kind=''
+            r.halted=False
+            r.candidate=None
+            if reason=='route':
+                # Start a fresh observation. Do not clear the save/renew caps.
+                self.route=self.route.renewed()
+            else:
+                r.deadline=now+(20 if r.phase=='pause' else 60)
+                if reason=='weekly_overlay':r.weekly_closed=False
+        if reason in ('checkout_wait','checkout_path','menu') and self.checkout.halted:
+            c=self.checkout
+            c.halted=False
+            c.retry_kind=''
+            c.deadline=now+(90 if c.phase=='finish' else 25)
+            if reason=='checkout_path':
+                c.steps=c.turns=c.backs=c.strafes=c.scan_steps=c.still_scans=0
+                c.scan_view=None
+                c.scanned=False
+        if reason in ('sprint_timeout','menu') and self.sprint.halted and self.sprint.retry_kind==reason:
+            s=self.sprint
+            s.halted=False
+            s.retry_kind=''
+            s.last_message=''
+            # Keep the exact phase. Never re-register, re-confirm checkout or
+            # issue a second gift while receipt verification is outstanding.
+            if reason=='sprint_timeout':
+                s.set_timeout(now,{'entry':100,'room':1200}.get(s.phase,30))
+        if reason=='menu':self.menu_history.reset()
+        if reason=='enter_wait':
+            self.entry.at=now
+        elif reason=='tab':
+            self.entry.sent.discard(self.entry.word)
+        elif reason in ('approach','start'):
+            self.path=Approach()
+            self.started=False
+            self.start_at=-100.
+            self.start_attempts=0
+        elif reason=='phone':
+            self.phone.steps=self.phone.presses=0
+        elif reason=='notice':
+            self.route.notices=0
+        elif reason=='pick':
+            self.route.card_rounds=self.route.card_clicks=0
+        # All action paths must acquire another pair of fresh frames.
+        self.last_frame=now
+
     def retry_hold(self,now):
-        # A posted button can be lost across a room load or a stagger. Only
+        # A held button can be lost across a room load or a stagger. Only
         # re-arm on a fresh timed battle with a confirmed count or boss HP.
-        if self.attack_blocked or self.last_valid!=now or now-max(self.changed,self.last_retry)<8:
+        if self.attack_blocked or self.last_valid!=now or now-max(self.changed,self.last_retry,self.last_step)<8:
             return False
         if self.kind=='boss':
             if not self.boss_low or self.hp_read_at!=now:return False
@@ -779,6 +930,22 @@ class Hotel:
             return False
         self.last_retry=now
         return True
+
+    def wave_step(self,cfg,now):
+        # No kill alone does not imply a corner. Only try a short strafe
+        # after a recent enemy cue and two fresh, matching multi-enemy reads.
+        if not (cfg.get('hotel_start') and cfg.get('hotel_route')
+                and self.wave_steps<2 and self.hits>=2 and self.current==self.count
+                and now-self.changed>=16 and now-self.last_step>=12
+                and self.last_warning>max(self.changed,self.last_step)
+                and .8<=now-self.last_warning<=8 and now>=self.until):
+            return ''
+        # Consume the attempt even if a stale frame or user input prevents
+        # dispatch. Do not repeat a movement on the next video frame.
+        move=('left','right')[self.wave_steps]
+        self.wave_steps+=1
+        self.last_step=now
+        return move
 
     def battle_obscured(self,now):
         # A combat HUD can be briefly covered while the room HUD stays visible.
@@ -801,6 +968,24 @@ class Hotel:
             self.changed=now
 
     def observe(self,img,battle,v,cfg,now):
+        self.ui_step=''
+        seen=self._observe(img,battle,v,self.settings(cfg),now)
+        if not seen.action:return seen
+        if self.sprint.pending:self.ui_step=self.sprint.pending[0]
+        elif seen.action=='click':
+            if self.route.pending=='recast':self.ui_step='recast'
+            elif self.checkout.phase:self.ui_step='checkout_'+self.checkout.phase
+            elif self.stage=='card_notice':self.ui_step='card_notice'
+        if self.ui_step:
+            reason=self.menu_history.blocked(self.ui_step)
+            if reason:
+                trace_ui('hotel',self.ui_step,'blocked')
+                self.ui_step=''
+                return (self.sprint.stop(reason,retry_kind='menu') if self.sprint.phase!='idle'
+                        else self.checkout.stop(reason,retry_kind='menu'))
+        return seen
+
+    def _observe(self,img,battle,v,cfg,now):
         self.attack_blocked=True
         self.reward_page=False
         if img is None:
@@ -814,14 +999,44 @@ class Hotel:
             self.interrupt(slow_frame=True)
         self.last_frame=now
         g=cv2.cvtColor(img,cv2.COLOR_BGR2GRAY)
+        if cfg.get('hotel_mode','full')!='full':
+            self.checkout.sprint=self.sprint
+            self.sprint.meter.observe(self.route.background,now)
+            previous_claims=len(self.sprint.claimed)
+            decision=self.sprint.poll(v,img,battle,cfg,now,recovery=self.recovery.phase)
+            if len(self.sprint.claimed)>previous_claims:self.menu_history.reset()
+            if self.sprint.need_reset:self.prepare_stay()
+            if decision is not None:
+                self.stage='sprint'
+                self.entry.target=None
+                return decision
+            if self.sprint.phase=='entry':
+                # Reading the hall score did not acquire a room. An OCR-only
+                # objective, card or phone must never enter the takeover path
+                # while we are still waiting for our own registration click.
+                if (self.session_seen or self.entry.clicked or self.recovery.phase
+                        or self.checkout.phase or self.chest.phase or self.bill is not None
+                        or room_objective(g,v,img)):
+                    return self.sprint.stop('检测到已有房间，速刷未接管')
+                self.stage=''
+                self.route.interrupt()
+                self.entry.drops=''
+                start=self.entry.observe(img,v,now,g,cfg)
+                if self.entry.target and self.entry.target[0]=='登记入住':
+                    self.sprint.meter.sample(v,img,'tier',now)
+                return start
+        elif self.sprint.phase!='idle':
+            return self.sprint.stop('旅馆模式发生变化，请重新启动任务')
         if battle:
             self.phone.pending=self.phone.target=None
         if self.recovery.phase:
             if battle:return self.recovery.stop('恢复期间出现战斗，请手动核对进度')
+            if self.recovery.phase=='pause' and not self.route.background:
+                self.recovery.unstuck_allowed=False
             stage=room_objective(g,v,img)
             # A returned room can already be waiting at the exit. Use the
             # same text verification as the normal post-battle route.
-            if (self.recovery.phase=='renew' and stage in ('lobby','buy','')
+            if (self.recovery.phase in ('renew','unstuck') and stage in ('lobby','buy','')
                     and (stage or score(g,'level')>.76) and not timed_battle(g)
                     and door_objective(v,img,g)):
                 stage='doors'
@@ -831,9 +1046,7 @@ class Hotel:
                 if self.chest.floor and not self.chest.phase:
                     # Loading the saved room is not time spent walking to its chest.
                     self.chest.reset_room()
-                attempted=self.route.grapple_floors
-                self.route=Route(self.route.build)
-                self.route.grapple_floors=attempted
+                self.route=self.route.renewed()
                 self.path=Approach()
                 self.started=False
                 self.start_attempts=self.start_hits=0
@@ -855,7 +1068,13 @@ class Hotel:
             self.result_hits=0
             self.stage=''
         if not battle:
+            self.last_warning=-100.
             stage=room_objective(g,v,img) if cfg.get('hotel_start') else room(g)
+            # Controlled save/renew is handled above. A missing HUD alone
+            # isn't a lost stay, but a verified hall or saved room is.
+            if not stage and self.sprint.phase=='room':
+                conflict=self.sprint.conflicting_stay(v,img)
+                if conflict:return conflict
             if not stage and now>=self.next_defeat_check and cfg.get('hotel_route'):
                 self.next_defeat_check=now+1.
                 if defeat_page(v,img):
@@ -884,11 +1103,13 @@ class Hotel:
                     self.route.interrupt()
                     return event
             else:self.phone.pending=None
-            if (stage not in ('result','finish','cards','gift','souvenir','shop','card_notice')
-                    and self.battle_obscured(now)):
+            if (stage not in ('result','finish','cards','recast','gift','souvenir','shop','card_notice')
+                    and (self.battle_obscured(now) or (self.timer.protects(now,kind=self.kind)
+                         and not (self.count and self.count[0]>=self.count[1])))):
                 self.recheck_count=None
                 self.route.interrupt()
                 return Seen(PREFIX+'战斗画面被遮挡，等待恢复')
+            if stage:self.timer.reset()
             self.recheck_count=None
             if stage in ('lobby','buy') and cfg.get('hotel_route') and (
                     score(g,'doors')>.74 or door_objective(v,img,g)):
@@ -909,7 +1130,8 @@ class Hotel:
                         and chest.label.endswith('寻找住宿激励') and not timed_battle(g)):
                     floor=int(self.chest.floor.split('/')[0])
                     recovery=self.recovery.watch(floor,score(g,'doors')>.80 or door_objective(v,img,g),
-                        now,reader=v,img=img,entry=self.entry.setup.context if self.entry.clicked else None)
+                        now,total_rooms=int(self.chest.floor.split('/')[1]) if '/' in self.chest.floor else None,
+                        reader=v,img=img,entry=self.entry.setup.context if self.entry.clicked else None)
                     if recovery:return recovery
                 elif not chest.label.endswith('等待画面更新'):
                     self.recovery.interrupt()
@@ -932,6 +1154,13 @@ class Hotel:
             # card or confirmation key. The blank-area hint takes precedence.
             if stage in ('cards','gift','souvenir') and cfg.get('hotel_route') and close_hint(v,img):
                 stage='card_notice'
+            if self.sprint.phase=='room':
+                decision=self.sprint.before_route(v,img,stage,now)
+                if decision is not None:
+                    self.stage='sprint'
+                    self.route.interrupt()
+                    self.recovery.interrupt()
+                    return decision
             if stage!=self.stage:self.result_hits=0
             self.stage=stage
             if stage:
@@ -940,7 +1169,7 @@ class Hotel:
                 self.session_seen=True
                 self.crossed_until=-100.
                 self.crossed_sample=None
-            if stage in ('cards','gift','souvenir','shop','doors','shop_exit','result','buy'):
+            if stage in ('cards','recast','gift','souvenir','shop','doors','shop_exit','result','buy'):
                 self.started=False
                 self.start_attempts=0
                 self.path=Approach()
@@ -983,6 +1212,12 @@ class Hotel:
                         not timed_battle(g) and
                         ((not shop and score(g,'doors')>.80) or door_objective(v,img,g)),now,
                         approaching=self.route.observed_marker,progress=self.route.door_progress,reader=v,img=img,
+                        total_rooms=self.route.confirmed_room[1] if self.route.confirmed_room else None,
+                        stalled=self.route.recovery_reason,
+                        allow_unstuck=bool(self.route.background and not shop and stage=='doors'
+                                           and self.route.confirmed_room and not self.route.vendor
+                                           and self.route.observed_floor==self.route.confirmed_room[0]),
+                        finishing=self.route.finishing_crossing(now),
                         entry=self.entry.setup.context if self.entry.clicked else None)
                     if recovery:return recovery
                 if route:return route
@@ -1006,6 +1241,7 @@ class Hotel:
         self.path.last=None
         kind=timed_battle(g)
         if not kind:
+            self.last_warning=-100.
             self.recheck_count=None
             self.hits=0
             self.current=None
@@ -1069,12 +1305,21 @@ class Hotel:
         self.session_seen=True
         self.started=False
         self.start_attempts=0
-        self.route.reset_door()
+        # A normal approach can enter the next fight before we see a doorway
+        # close-up. Only arm a provisional elite upon actual battle evidence.
+        passage=self.route.passage
+        first_battle=passage is not None and passage.battle is None
+        self.route.battle_seen(now)
+        if (first_battle and self.route.passage is passage and passage.room==(4,12)
+                and passage.marker and passage.marker[0]=='hard'
+                and self.sprint.assigned!=(5,12) and not self.sprint.crossed_elite):
+            self.sprint.crossed(passage.room,'hard')
         self.route.card=self.route.card_action=self.route.card_stage=''
         self.route.card_clicks=self.route.card_rounds=0
         self.verified_until=now+8
         if self.kind!=kind or (now-self.last_valid>4 and not recovered):
             self.kind=kind
+            self.wave_steps=0
             self.current=self.count=self.next_count=self.boss_low=None
             self.hp_samples.clear()
             self.hits=0
@@ -1086,6 +1331,7 @@ class Hotel:
         if title!='战斗中':
             # Give visual warnings priority over basic attacks.
             move=react if react in ('guard','dodge') and cfg.get(react) else ''
+            if move:self.last_warning=now
             return Seen(PREFIX+title,move,point)
         if kind=='boss':
             hp=boss_health(g)
@@ -1094,16 +1340,20 @@ class Hotel:
             self.track_health(hp,now)
             label=PREFIX+f'雷可司·督察 · 约 {hp}%'
         else:
+            repeated=False
             if self.current is None or now-self.read_at>=.32:
                 self.read_at=now
+                previous=self.current
                 self.current=read_count(v,img)
                 if self.current is not None:
                     # Effects can briefly turn 0/24 into 9/24. Never advance
                     # the watchdog's high-water mark on a single OCR result.
                     if self.current==self.next_count and (self.count is None or self.current[1]!=self.count[1] or self.current[0]>self.count[0]):
                         self.changed=now
+                        self.wave_steps=0
                         self.count=self.current
                     self.next_count=self.current
+                    repeated=previous==self.current
             if self.current is None:
                 return Seen(PREFIX+'等待确认击败计数')
             done,total=self.current
@@ -1114,6 +1364,15 @@ class Hotel:
             if done==total:
                 self.attack_blocked=True
                 return Seen(label+' · 已完成')
+            if total>1 and repeated:
+                step=self.wave_step(cfg,now)
+                if step:
+                    side='左' if step=='left' else '右'
+                    return Seen(label+f' · 长时间无进展，向{side}短移',step)
+        if self.hits>=2:
+            self.menu_history.reset()
+            self.timer.observe(g,now,v,kind=kind)
+            if kind=='boss' or self.current==self.count:self.sprint.battle(kind,self.count)
         long_fight=kind=='boss' or total==1 or total>=10
         limit=42 if cfg.get('hotel_route') and long_fight else 18
         if now-self.changed>limit:
@@ -1121,12 +1380,31 @@ class Hotel:
                 # No kill during a long wave is not proof combat has ended.
                 # The worker still requires a live combat HUD and fresh input.
                 return Seen(label+' · 暂无进展，继续普攻')
-            self.attack_blocked=True
-            return Seen(label+' · 无进展，等待手动接管')
+            # The click path needs an explicit attack action. Keep its normal
+            # debounce and require an unfinished, confirmed objective.
+            confirmed=(self.boss_low is not None if kind=='boss' else self.current==self.count)
+            if not (cfg.get('hotel_start') and cfg.get('hotel_route') and confirmed):
+                self.attack_blocked=True
+                return Seen(label+' · 无进展，等待手动接管')
+            label+=' · 暂无进展，继续连点'
         if self.hits<2 or now<self.until:return Seen(label)
         return Seen(label+' · 普攻','attack')
 
     def record(self,seen,now):
+        if self.ui_step:
+            self.menu_history.record(self.ui_step)
+            if not self.sprint.pending:trace_ui('hotel',self.ui_step,'dispatched')
+            self.ui_step=''
+        if self.sprint.pending and seen==self.sprint.pending[3]:
+            if self.sprint.pending[0]=='pause':
+                self.sprint.meter.recoveries=len(self.recovery.used)+len(self.recovery.repeated)
+                self.sprint.meter.unstuck_attempts=len(self.recovery.unstuck_sent)
+            self.sprint.record(now)
+            self.last_frame=now
+            return
+        if self.wave_steps and self.last_step==self.last_frame and seen.action in ('left','right'):
+            self.until=now+.16
+            return
         if seen.label==PAUSE_LABEL or self.recovery.phase:
             self.recovery.record(now)
             self.route.interrupt()
@@ -1150,12 +1428,18 @@ class Hotel:
         if seen.action=='click' and self.entry.word and seen.label==PREFIX+self.entry.word:
             if self.entry.word=='登记入住' and not self.entry.clicked:
                 self.chest.new_stay(self.entry.drops)
+                self.menu_history.reset()
+                self.sprint.registered(self.entry.setup.context,now)
             self.entry.record(now)
             self.last_frame=now
             return
         crossing=self.route.pending=='cross' and seen.action=='walk'
+        elite_walk=(self.sprint.phase=='room' and self.sprint.mode=='elite'
+                    and self.route.pending in ('leaf_walk','leaf_diagonal') and seen.action=='walk'
+                    and self.route.confirmed_room==(4,12) and self.route.focus_kind=='hard')
         if self.route.record(seen.action,now):
-            if crossing:
+            if crossing or elite_walk:
+                self.sprint.crossed(self.route.confirmed_room,self.route.focus_kind)
                 self.crossed_until=now+60
                 self.crossed_sample=None
             # A walk itself takes 460 ms. Measure capture gaps from mouse/key release.

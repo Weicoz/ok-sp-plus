@@ -449,6 +449,9 @@ class RoomHandoff(unittest.TestCase):
 
     def test_shop_transition_masks_merchant_until_next_floor(self):
         r=self.h.route
+        self.cfg['background']=r.background=True
+        rng=np.random.default_rng(7)
+        self.img[:]=cv2.resize(rng.integers(16,170,(180,320),dtype=np.uint8),(1280,720))[:,:,None]
         r.floor=6
         r.focus_kind='supply'
         r.approaching=True
@@ -462,7 +465,22 @@ class RoomHandoff(unittest.TestCase):
             self.assertFalse(self.see(2).action)
             self.assertEqual(self.see(2.4).action,'walk')
             self.words[19]=[('8/12',55,111)]
-            self.see(3.)
+            self.assertFalse(self.see(3.).action)
+            self.assertTrue(r.inside_shop)
+            self.words[19]=[('7/12',55,111)]
+            marker.return_value=('normal',580,140)
+            self.assertFalse(self.see(3.4).action)
+            step=self.see(3.8)
+            self.assertEqual(step.action,'walk')
+            self.h.record(step,3.8)
+            self.words[19]=[('8/12',55,111)]
+            marker.return_value=('hard',610,180)
+            self.img=np.roll(self.img,68,axis=1)
+            self.assertFalse(self.see(4.4).action)
+            self.assertTrue(r.inside_shop)
+            self.img=np.roll(self.img,16,axis=1)
+            self.assertEqual(self.see(4.8).action,'walk')
+            self.assertEqual(r.confirmed_room,(8,12))
             self.assertFalse(r.inside_shop)
 
     def test_supply_room_timeout_requires_explicit_door_objective(self):
@@ -473,7 +491,9 @@ class RoomHandoff(unittest.TestCase):
             for t in range(13):self.assertNotEqual(self.see(t).action,'menu')
             self.words[33]=[('选择一扇门进入下一房间',125,204)]
             for t in range(13,24):self.assertNotEqual(self.see(t).action,'menu')
-            self.assertEqual(self.see(23.5).action,'menu')
+            self.assertFalse(self.see(23.5).action)
+            self.img[295:359,490:555]=40
+            self.assertEqual(self.see(23.8).action,'menu')
 
     def test_recovery_only_extends_search_for_an_actual_marker(self):
         with patch('hotel.room',return_value='doors'),patch('hotel.score',return_value=.96), \
